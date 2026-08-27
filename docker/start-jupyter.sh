@@ -40,4 +40,6 @@ exec jupyter lab \
   --ServerApp.port=8888 \
   --ServerApp.token="${JUPYTER_TOKEN}" \
   --ServerApp.password='' \
+  --ServerApp.trust_xheaders=True \
+  --ServerApp.allow_origin_pat='^https://[a-z0-9-]+-[0-9]+\\.proxy\\.runpod\\.net$' \
   --ServerApp.root_dir="${DGKV_WORKSPACE}"
