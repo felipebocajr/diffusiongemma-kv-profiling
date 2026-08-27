@@ -17,8 +17,10 @@ from pathlib import Path
 
 import torch
 
-if sys.version_info[:2] != (3, 11):
-    raise SystemExit(f"Python 3.11 is required; found {sys.version.split()[0]}")
+if sys.version_info[:2] not in {(3, 11), (3, 12)}:
+    raise SystemExit(
+        f"Python 3.11 or 3.12 is required; found {sys.version.split()[0]}"
+    )
 if not torch.cuda.is_available():
     raise SystemExit("PyTorch CUDA is unavailable")
 if torch.cuda.device_count() != 1:

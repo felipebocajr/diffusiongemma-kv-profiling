@@ -9,6 +9,29 @@ LLAMA_REPOSITORY="https://github.com/danielhanchen/llama.cpp.git"
 LLAMA_REVISION="ec5fbb4172905febe87edf2e5119eee4e2e80f85"
 BUILD_DIR="${LLAMA_ROOT}/build-dgkv"
 
+if [[ -n "${DGKV_CUDA_ARCHITECTURES:-}" ]]; then
+  CUDA_ARCHITECTURES="${DGKV_CUDA_ARCHITECTURES}"
+else
+  CUDA_CAPABILITY="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d '[:space:].')"
+  CUDA_ARCHITECTURES="${CUDA_CAPABILITY}"
+fi
+if [[ ! "${CUDA_ARCHITECTURES}" =~ ^[0-9]+$ ]]; then
+  echo "Unable to determine CUDA architectures: ${CUDA_ARCHITECTURES}" >&2
+  exit 2
+fi
+
+if [[ -n "${CUDACXX:-}" ]]; then
+  CUDA_COMPILER="${CUDACXX}"
+elif [[ -x /usr/local/cuda/bin/nvcc ]]; then
+  CUDA_COMPILER=/usr/local/cuda/bin/nvcc
+else
+  CUDA_COMPILER="$(find /usr/local -maxdepth 3 -path '*/bin/nvcc' -type f -print -quit)"
+fi
+if [[ -z "${CUDA_COMPILER}" || ! -x "${CUDA_COMPILER}" ]]; then
+  echo "CUDA compiler (nvcc) is unavailable; install a CUDA development image." >&2
+  exit 2
+fi
+
 if [[ "${WORKSPACE_ROOT}" != /* ]]; then
   echo "DGKV_WORKSPACE must be absolute" >&2
   exit 2
@@ -47,7 +70,8 @@ install -m 0644 "${PROJECT_ROOT}/native/dgkv-memory.cpp" "${LLAMA_ROOT}/examples
 cmake -S "${LLAMA_ROOT}" -B "${BUILD_DIR}" \
   -DGGML_CUDA=ON \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=120
+  -DCMAKE_CUDA_COMPILER="${CUDA_COMPILER}" \
+  -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}"
 cmake --build "${BUILD_DIR}" --parallel --target llama-dgkv-profiler llama-dgkv-memory
 
 printf 'Native binaries:\n  %s\n  %s\n' \

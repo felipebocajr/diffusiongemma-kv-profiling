@@ -15,7 +15,10 @@ if ! command -v uv >/dev/null 2>&1; then
   python3 -m pip install --disable-pip-version-check --no-cache-dir 'uv==0.11.7'
 fi
 
-uv venv --python python3 "${VENV_DIR}"
+# Reuse the CUDA-enabled PyTorch bundled by the RunPod base image.  A plain
+# venv would hide it and cause the GPU validation to fail (or force a second,
+# multi-gigabyte PyTorch download).
+uv venv --system-site-packages --python python3 "${VENV_DIR}"
 export VIRTUAL_ENV="${VENV_DIR}"
 export PATH="${VENV_DIR}/bin:${PATH}"
 uv sync --project "${PROJECT_ROOT}" --active --extra dev --extra notebook

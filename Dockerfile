@@ -22,7 +22,7 @@ COPY pyproject.toml README.md LICENSE .python-version ./
 COPY src ./src
 ENV VIRTUAL_ENV=/opt/dgkv/venv \
     PATH=/opt/dgkv/venv/bin:${PATH}
-RUN uv venv --python python3 /opt/dgkv/venv \
+RUN uv venv --system-site-packages --python python3 /opt/dgkv/venv \
     && uv sync --project /opt/dgkv --active --extra dev --extra notebook
 
 COPY . .
