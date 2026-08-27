@@ -9,6 +9,7 @@ RUN apt-get update \
         git \
         git-lfs \
         openssh-client \
+        openssh-server \
         rsync \
         zstd \
     && rm -rf /var/lib/apt/lists/* \
@@ -27,6 +28,6 @@ ENV DGKV_SOURCE=/opt/dgkv \
     DGKV_WORKSPACE=/workspace/diffusiongemma-kv-profiling \
     PYTHONUNBUFFERED=1
 
-EXPOSE 8888
+EXPOSE 22 8888
 WORKDIR /workspace
 ENTRYPOINT ["/opt/dgkv/docker/start-jupyter.sh"]

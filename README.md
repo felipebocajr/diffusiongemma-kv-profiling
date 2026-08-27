@@ -54,9 +54,8 @@ By default the notebooks only render existing artifacts. Set `DGKV_RUN_NATIVE=1`
 
 Use a single RTX PRO 6000 Blackwell Workstation Edition (96 GB) pod and preserve `/workspace` long enough to retrieve the artifacts. The Q8_0 model is large and native build/model download can take substantial time; the planned image contains tooling, not model weights.
 
-1. Build and publish the private image described by [`Dockerfile`](Dockerfile), or use the source checkout directly in a PyTorch RunPod pod. Fill in secrets only at pod creation; [`configs/pod.env.example`](configs/pod.env.example) contains placeholders.
-2. Clone or mount this repository at `/workspace/diffusiongemma-kv-profiling`.
-3. In the pod, run the following commands in order:
+1. Build and publish the private image described by [`Dockerfile`](Dockerfile), or use the source checkout directly in a PyTorch RunPod pod. The image starts both JupyterLab and SSH, copies the versioned project into `/workspace/diffusiongemma-kv-profiling`, and already contains the Python dependencies, CMake, Git, and archive tooling. Supply only a fresh `JUPYTER_TOKEN` at pod creation; [`configs/pod.env.example`](configs/pod.env.example) contains the non-secret layout defaults.
+2. In the pod, run the following commands in order:
 
    ```bash
    ./scripts/bootstrap_runpod.sh
@@ -66,7 +65,7 @@ Use a single RTX PRO 6000 Blackwell Workstation Edition (96 GB) pod and preserve
    ./scripts/run_experiments.sh
    ```
 
-4. Retrieve the verified archive manually from the pod. `run_experiments.sh` calls `scripts/package_results.sh`, which verifies `outputs/SHA256SUMS` before creating an archive. From the local workstation:
+3. Retrieve the verified archive manually from the pod. `run_experiments.sh` calls `scripts/package_results.sh`, which verifies `outputs/SHA256SUMS` before creating an archive. From the local workstation:
 
    ```bash
    ./scripts/fetch_from_pod.sh HOST PORT SSH_KEY \

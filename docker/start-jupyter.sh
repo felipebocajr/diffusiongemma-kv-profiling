@@ -3,6 +3,25 @@ set -Eeuo pipefail
 
 : "${JUPYTER_TOKEN:?Set JUPYTER_TOKEN when creating the pod.}"
 
+if ! command -v sshd >/dev/null 2>&1; then
+  echo "The image is missing openssh-server; rebuild the RunPod image." >&2
+  exit 1
+fi
+
+# RunPod injects an account key before the container starts.  When PUBLIC_KEY is
+# explicitly supplied by a pod configuration, install it without replacing an
+# injected key otherwise.  SSH is used only to retrieve the final archive.
+install -d -m 0755 /run/sshd
+if [[ -n "${PUBLIC_KEY:-}" ]]; then
+  install -d -m 0700 /root/.ssh
+  printf '%s\n' "${PUBLIC_KEY}" > /root/.ssh/authorized_keys
+  chmod 0600 /root/.ssh/authorized_keys
+fi
+ssh-keygen -A
+if ! pgrep -x sshd >/dev/null 2>&1; then
+  /usr/sbin/sshd
+fi
+
 mkdir -p "${DGKV_WORKSPACE}" "${DGKV_WORKSPACE}/outputs"
 rsync --archive --ignore-existing \
   --exclude '.git/' \
