@@ -1,0 +1,2 @@
+# Unified-diff context lines representing blank source lines are a single space by definition.
+patches/*.patch whitespace=-trailing-space

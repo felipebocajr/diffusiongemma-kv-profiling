@@ -1,0 +1,14 @@
+{
+  "name": "diffusiongemma-kv-profiling",
+  "gpuTypeId": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+  "gpuCount": 1,
+  "containerDiskInGb": 40,
+  "volumeInGb": 0,
+  "volumeMountPath": "/workspace",
+  "ports": ["8888/http", "22/tcp"],
+  "env": {
+    "JUPYTER_TOKEN": "SET_AT_CREATION_TIME",
+    "DGKV_WORKSPACE": "/workspace/diffusiongemma-kv-profiling"
+  },
+  "image": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling:SET_IMAGE_DIGEST_AT_DEPLOYMENT"
+}

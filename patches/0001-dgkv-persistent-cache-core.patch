@@ -1,0 +1,276 @@
+diff --git a/examples/diffusion/diffusion.cpp b/examples/diffusion/diffusion.cpp
+index 73649473f..1c921f9fd 100644
+--- a/examples/diffusion/diffusion.cpp
++++ b/examples/diffusion/diffusion.cpp
+@@ -492,7 +492,10 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
+     // canvas, reading the cached prefix - instead of re-decoding [prompt|canvas] every step. The packed
+     // canvas logits then start at row 0 (cached) instead of row n_input (unified).
+     const int32_t logit_off = params.kv_cache ? 0 : n_input;
+-    if (params.kv_cache) {
++    if (params.kv_cache && !params.kv_cache_prepared) {
++        // A reused model may still have a previous store. Reset its valid frontier before constructing the new
++        // prompt; a first run has no allocation yet and will lazily allocate from the first PREFILL graph.
++        llama_diffusion_pkv_reset(model);
+         llama_diffusion_set_sc(model, nullptr, 0.0f, 1.0f, false);
+         // Chunked causal PREFILL: feed the prompt in ubatch-sized chunks, each writing its K/V to the store and
+         // attending causally over the prefix. Keeps n_tokens <= n_ubatch, so the buffer tracks the chunk, not the prompt.
+@@ -513,6 +516,12 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
+             if (llama_decode(ctx, batch) != 0) {
+                 LOG_ERR("%s: PREFILL chunk [%d,%d) decode failed\n", __func__, s, s + u);
+                 prefill_ok = false;
++            } else {
++                llama_synchronize(ctx);
++                if (!llama_diffusion_pkv_commit(model, s + u)) {
++                    LOG_ERR("%s: failed to commit PREFILL chunk [%d,%d)\n", __func__, s, s + u);
++                    prefill_ok = false;
++                }
+             }
+         }
+         if (!prefill_ok) {
+diff --git a/examples/diffusion/diffusion.h b/examples/diffusion/diffusion.h
+index a7f305e29..1f91c0f62 100644
+--- a/examples/diffusion/diffusion.h
++++ b/examples/diffusion/diffusion.h
+@@ -75,6 +75,9 @@ struct diffusion_eb_params {
+     int32_t max_length           = 0;      // n_input + canvas_length
+     bool    kv_cache             = false;  // prefix-KV-cache the prompt (PREFILL once, decode canvas-only
+                                            // per step) instead of re-decoding [prompt|canvas] every step
++    // The caller has already causally prefetched and committed exactly n_input prefix tokens. Used by the
++    // profiler to preserve one cache across finalized canvases; default keeps existing standalone behavior.
++    bool    kv_cache_prepared    = false;
+     bool    gpu_sampling         = false;  // device-resident self-conditioning: keep the prev step's canvas
+                                            // logits on-device for SC instead of a per-step 268 MB host upload
+                                            // (exact; the SC math/values are unchanged)
+diff --git a/include/llama.h b/include/llama.h
+index 6ba21406b..eb3a5df4c 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -625,6 +625,68 @@ extern "C" {
+             const struct llama_model * model,
+                               bool      use_f16);
+ 
++    // Persistent DiffusionGemma causal encoder-KV inspection. These APIs deliberately expose only the
++    // committed causal store; canvas denoiser K/V is graph-local and is never reachable here.
++    enum llama_diffusion_pkv_kind {
++        LLAMA_DIFFUSION_PKV_KEY   = 0,
++        LLAMA_DIFFUSION_PKV_VALUE = 1,
++    };
++
++    enum llama_diffusion_pkv_storage_type {
++        LLAMA_DIFFUSION_PKV_STORAGE_UNKNOWN = 0,
++        LLAMA_DIFFUSION_PKV_STORAGE_F16     = 1,
++        LLAMA_DIFFUSION_PKV_STORAGE_F32     = 2,
++    };
++
++    struct llama_diffusion_pkv_info {
++        int32_t  n_layers;
++        int32_t  storage_type;
++        int64_t  capacity_tokens;
++        int64_t  valid_tokens;
++        uint64_t tensor_bytes;
++    };
++
++    struct llama_diffusion_pkv_tensor_info {
++        int32_t  storage_type;
++        int32_t  n_channels;
++        int32_t  n_kv_heads;
++        uint64_t tensor_bytes;
++    };
++
++    // Reserve the full storage capacity before causal prefill. `use_f16` must match Flash Attention.
++    LLAMA_API bool llama_diffusion_pkv_reserve(
++            struct llama_model * model,
++            int32_t              capacity_tokens,
++            bool                 use_f16);
++
++    // Reset the committed boundary without freeing reserved tensor storage.
++    LLAMA_API bool llama_diffusion_pkv_reset(struct llama_model * model);
++
++    // Advance the committed boundary after a synchronized successful causal PREFILL append.
++    LLAMA_API bool llama_diffusion_pkv_commit(
++            struct llama_model * model,
++            int32_t              valid_tokens);
++
++    LLAMA_API bool llama_diffusion_pkv_get_info(
++            const struct llama_model *        model,
++            struct llama_diffusion_pkv_info * out);
++
++    LLAMA_API bool llama_diffusion_pkv_get_tensor_info(
++            const struct llama_model *               model,
++            int32_t                                  layer,
++            struct llama_diffusion_pkv_tensor_info * out);
++
++    // Copy one committed KV head in [token, channel] order, converting F16/F32 storage to host F32.
++    LLAMA_API bool llama_diffusion_pkv_copy_head_f32(
++            const struct llama_model *       model,
++            int32_t                          layer,
++            enum llama_diffusion_pkv_kind    kind,
++            int32_t                          kv_head,
++            int32_t                          token_start,
++            int32_t                          n_tokens,
++            float *                          out,
++            size_t                           out_elements);
++
+     LLAMA_API int32_t llama_model_n_ctx_train  (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
+diff --git a/src/models/diffusion-gemma.cpp b/src/models/diffusion-gemma.cpp
+index e541a2d0c..b159144b3 100644
+--- a/src/models/diffusion-gemma.cpp
++++ b/src/models/diffusion-gemma.cpp
+@@ -366,8 +366,8 @@ llama_model_diffusion_gemma::graph::graph(const llama_model & model, const llm_g
+     // keys span [0, prefill_off + n_tokens) (prior chunks live in the store, this chunk is fresh).
+     const int64_t prefill_off = is_prefill ? dmodel.pkv_prefill_off : 0;
+ 
+-    // Allocate the store on the first PREFILL chunk, sized to the whole prompt (pkv_P). Type follows FA so it
+-    // is precision-neutral: under FA, build_attn casts K,V to F16 regardless. DECODE only reads a prior store.
++    // Allocate the store on the first PREFILL chunk, sized to the full reserved causal-cache capacity (pkv_P).
++    // Type follows FA so it is precision-neutral: under FA, build_attn casts K,V to F16 regardless.
+     if (is_prefill && dmodel.pkv_P > 0) {
+         dg_ensure_pkv_store(dmodel, dmodel.pkv_P, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
+     }
+@@ -377,6 +377,10 @@ llama_model_diffusion_gemma::graph::graph(const llama_model & model, const llm_g
+         const int64_t need = is_prefill ? (prefill_off + n_tokens) : P;
+         GGML_ASSERT(!dmodel.pkv_k.empty() && !dmodel.pkv_v.empty() && dmodel.pkv_cap >= need &&
+                     "DiffusionGemma prompt-KV store not allocated/sized for this phase");
++        if (is_decode) {
++            GGML_ASSERT(dmodel.pkv_valid >= P &&
++                        "DiffusionGemma decode attempted to read uncommitted causal KV tokens");
++        }
+     }
+ 
+     // Canvas input embedding = rms_norm_noscale(embed*sqrt(n_embd) [+ self-conditioning]). Shared by
+@@ -789,6 +793,7 @@ static void dg_ensure_pkv_store(const llama_model_diffusion_gemma & m, int64_t P
+     if (m.pkv_ctx) { ggml_free(m.pkv_ctx); m.pkv_ctx = nullptr; }
+     m.pkv_k.clear();
+     m.pkv_v.clear();
++    m.pkv_valid = 0;
+ 
+     const int     n_layer = (int) m.hparams.n_layer();
+     const int64_t cap     = P;
+@@ -835,6 +840,113 @@ size_t llama_diffusion_pkv_bytes_per_token(const struct llama_model * model, boo
+     return bytes;
+ }
+ 
++static int32_t dg_pkv_storage_type(ggml_type type) {
++    if (type == GGML_TYPE_F16) {
++        return LLAMA_DIFFUSION_PKV_STORAGE_F16;
++    }
++    if (type == GGML_TYPE_F32) {
++        return LLAMA_DIFFUSION_PKV_STORAGE_F32;
++    }
++    return LLAMA_DIFFUSION_PKV_STORAGE_UNKNOWN;
++}
++
++bool llama_diffusion_pkv_reserve(struct llama_model * model, int32_t capacity_tokens, bool use_f16) {
++    auto * dm = dynamic_cast<llama_model_diffusion_gemma *>(model);
++    if (!dm || capacity_tokens <= 0) {
++        return false;
++    }
++    dg_ensure_pkv_store(*dm, capacity_tokens, use_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32);
++    return dm->pkv_buf != nullptr && dm->pkv_cap >= capacity_tokens;
++}
++
++bool llama_diffusion_pkv_reset(struct llama_model * model) {
++    auto * dm = dynamic_cast<llama_model_diffusion_gemma *>(model);
++    if (!dm || dm->pkv_buf == nullptr) {
++        return false;
++    }
++    dm->pkv_valid       = 0;
++    dm->pkv_phase       = llama_model_diffusion_gemma::PKV_UNIFIED;
++    dm->pkv_P           = 0;
++    dm->pkv_prefill_off = 0;
++    return true;
++}
++
++bool llama_diffusion_pkv_commit(struct llama_model * model, int32_t valid_tokens) {
++    auto * dm = dynamic_cast<llama_model_diffusion_gemma *>(model);
++    if (!dm || dm->pkv_buf == nullptr || valid_tokens < dm->pkv_valid || valid_tokens > dm->pkv_cap) {
++        return false;
++    }
++    dm->pkv_valid = valid_tokens;
++    return true;
++}
++
++bool llama_diffusion_pkv_get_info(const struct llama_model * model, struct llama_diffusion_pkv_info * out) {
++    const auto * dm = dynamic_cast<const llama_model_diffusion_gemma *>(model);
++    if (!dm || !out || dm->pkv_buf == nullptr || dm->pkv_k.empty() || dm->pkv_v.empty()) {
++        return false;
++    }
++    uint64_t bytes = 0;
++    for (int il = 0; il < (int) dm->pkv_k.size(); ++il) {
++        bytes += ggml_nbytes(dm->pkv_k[il]);
++        bytes += ggml_nbytes(dm->pkv_v[il]);
++    }
++    out->n_layers        = (int32_t) dm->pkv_k.size();
++    out->storage_type    = dg_pkv_storage_type(dm->pkv_k[0]->type);
++    out->capacity_tokens = dm->pkv_cap;
++    out->valid_tokens    = dm->pkv_valid;
++    out->tensor_bytes    = bytes;
++    return true;
++}
++
++bool llama_diffusion_pkv_get_tensor_info(const struct llama_model * model, int32_t layer,
++                                          struct llama_diffusion_pkv_tensor_info * out) {
++    const auto * dm = dynamic_cast<const llama_model_diffusion_gemma *>(model);
++    if (!dm || !out || layer < 0 || layer >= (int) dm->pkv_k.size() || dm->pkv_k[layer] == nullptr ||
++        dm->pkv_v[layer] == nullptr) {
++        return false;
++    }
++    const ggml_tensor * key = dm->pkv_k[layer];
++    out->storage_type = dg_pkv_storage_type(key->type);
++    out->n_channels   = (int32_t) key->ne[0];
++    out->n_kv_heads   = (int32_t) key->ne[1];
++    out->tensor_bytes = ggml_nbytes(key) + ggml_nbytes(dm->pkv_v[layer]);
++    return true;
++}
++
++bool llama_diffusion_pkv_copy_head_f32(const struct llama_model * model, int32_t layer,
++                                        enum llama_diffusion_pkv_kind kind, int32_t kv_head,
++                                        int32_t token_start, int32_t n_tokens, float * out,
++                                        size_t out_elements) {
++    const auto * dm = dynamic_cast<const llama_model_diffusion_gemma *>(model);
++    if (!dm || !out || layer < 0 || layer >= (int) dm->pkv_k.size() || kv_head < 0 || token_start < 0 ||
++        n_tokens <= 0 || token_start + n_tokens > dm->pkv_valid) {
++        return false;
++    }
++    const ggml_tensor * tensor = kind == LLAMA_DIFFUSION_PKV_KEY ? dm->pkv_k[layer] : dm->pkv_v[layer];
++    if (!tensor || kv_head >= tensor->ne[1] || out_elements != (size_t) n_tokens * tensor->ne[0]) {
++        return false;
++    }
++    const int64_t channels = tensor->ne[0];
++    if (tensor->type == GGML_TYPE_F16) {
++        std::vector<ggml_fp16_t> row(channels);
++        for (int32_t token = 0; token < n_tokens; ++token) {
++            const size_t offset = (size_t) (token_start + token) * tensor->nb[2] + (size_t) kv_head * tensor->nb[1];
++            ggml_backend_tensor_get(tensor, row.data(), offset, row.size() * sizeof(ggml_fp16_t));
++            ggml_fp16_to_fp32_row(row.data(), out + (size_t) token * channels, channels);
++        }
++        return true;
++    }
++    if (tensor->type == GGML_TYPE_F32) {
++        for (int32_t token = 0; token < n_tokens; ++token) {
++            const size_t offset = (size_t) (token_start + token) * tensor->nb[2] + (size_t) kv_head * tensor->nb[1];
++            ggml_backend_tensor_get(tensor, out + (size_t) token * channels, offset,
++                                    (size_t) channels * sizeof(float));
++        }
++        return true;
++    }
++    return false;
++}
++
+ // Public API: select the prompt-KV-caching phase for the next llama_decode (no-op otherwise). UNIFIED =
+ // no-cache forward; PREFILL writes the prompt K,V store chunk at off (P = whole-prompt length, sizes the
+ // store); DECODE reads it. The store itself is allocated lazily from the PREFILL graph (type follows FA).
+diff --git a/src/models/models.h b/src/models/models.h
+index 2ed780ae9..8faeeb4cd 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -915,6 +915,7 @@ struct llama_model_diffusion_gemma : public llama_model_base {
+     mutable int64_t     pkv_P     = 0;   // prompt length of the current block
+     mutable int64_t     pkv_prefill_off = 0;   // PREFILL: global start position of the current prompt chunk
+     mutable int64_t     pkv_cap   = 0;   // allocated capacity (max P) of the store
++    mutable int64_t     pkv_valid = 0;   // causal tokens written and committed after synchronize
+     mutable std::vector<ggml_tensor *> pkv_k;   // per layer [n_embd_head_k(il), n_head_kv(il), pkv_cap]
+     mutable std::vector<ggml_tensor *> pkv_v;
+     mutable ggml_context        * pkv_ctx = nullptr;
