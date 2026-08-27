@@ -9,6 +9,7 @@ LLAMA_REPOSITORY="https://github.com/danielhanchen/llama.cpp.git"
 LLAMA_REVISION="ec5fbb4172905febe87edf2e5119eee4e2e80f85"
 BUILD_DIR="${DGKV_NATIVE_BUILD:-${LLAMA_ROOT}/build-dgkv}"
 BUILD_JOBS="${DGKV_BUILD_JOBS:-$(nproc)}"
+CMAKE_LINKER_ARGS=()
 
 if [[ -n "${DGKV_CUDA_ARCHITECTURES:-}" ]]; then
   CUDA_ARCHITECTURES="${DGKV_CUDA_ARCHITECTURES}"
@@ -27,6 +28,15 @@ fi
 if [[ ! "${BUILD_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "DGKV_BUILD_JOBS must be a positive integer: ${BUILD_JOBS}" >&2
   exit 2
+fi
+if [[ -n "${DGKV_CUDA_STUBS:-}" ]]; then
+  if [[ ! -d "${DGKV_CUDA_STUBS}" ]]; then
+    echo "DGKV_CUDA_STUBS is not a directory: ${DGKV_CUDA_STUBS}" >&2
+    exit 2
+  fi
+  # Hosted Docker builders have nvcc but no NVIDIA driver.  The stub satisfies
+  # the linker's libcuda.so.1 lookup; the real driver is resolved in the Pod.
+  CMAKE_LINKER_ARGS+=("-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,${DGKV_CUDA_STUBS}")
 fi
 
 if [[ -n "${CUDACXX:-}" ]]; then
@@ -80,7 +90,8 @@ cmake -S "${LLAMA_ROOT}" -B "${BUILD_DIR}" \
   -DGGML_CUDA=ON \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER="${CUDA_COMPILER}" \
-  -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}"
+  -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" \
+  "${CMAKE_LINKER_ARGS[@]}"
 cmake --build "${BUILD_DIR}" --parallel "${BUILD_JOBS}" --target llama-dgkv-profiler llama-dgkv-memory
 
 printf 'Native binaries:\n  %s\n  %s\n' \

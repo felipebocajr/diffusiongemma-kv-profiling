@@ -40,13 +40,17 @@ ENV DGKV_SOURCE=/opt/dgkv \
 # checkout is temporary; the build tree retains the executables and their
 # ggml/llama shared libraries.  Limit parallelism because hosted image-build
 # runners have less RAM than the A100 Pod.
-RUN DGKV_WORKSPACE=/opt/dgkv \
+RUN test -f /usr/local/cuda/lib64/stubs/libcuda.so \
+    && mkdir -p /tmp/dgkv-cuda-stubs \
+    && ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/dgkv-cuda-stubs/libcuda.so.1 \
+    && DGKV_WORKSPACE=/opt/dgkv \
     DGKV_LLAMA_ROOT=/tmp/dgkv-llama.cpp \
     DGKV_NATIVE_BUILD=/opt/dgkv/native/build-dgkv \
     DGKV_CUDA_ARCHITECTURES="${DGKV_CUDA_ARCHITECTURES}" \
     DGKV_BUILD_JOBS="${DGKV_NATIVE_BUILD_JOBS}" \
+    DGKV_CUDA_STUBS=/tmp/dgkv-cuda-stubs \
     /opt/dgkv/scripts/build_native.sh \
-    && rm -rf /tmp/dgkv-llama.cpp \
+    && rm -rf /tmp/dgkv-llama.cpp /tmp/dgkv-cuda-stubs \
     && /opt/dgkv/venv/bin/python -m ipykernel install \
         --prefix=/opt/dgkv/venv \
         --name=diffusiongemma-kv \
