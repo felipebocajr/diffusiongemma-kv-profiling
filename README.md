@@ -54,6 +54,12 @@ By default the notebooks only render existing artifacts. Set `DGKV_RUN_NATIVE=1`
 
 Use a single RTX PRO 6000 Blackwell Workstation Edition (96 GB) pod and preserve `/workspace` long enough to retrieve the artifacts. The Q8_0 model is large and native build/model download can take substantial time; the planned image contains tooling, not model weights.
 
+### Prepared private template
+
+The private RunPod template [`DiffusionGemma KV Profiling — prepared`](https://console.runpod.io/hub/template/yrwug9gm2p) (ID `yrwug9gm2p`) is ready for this workload. It pins the project image tag `sha-2b3988a`, uses 50 GiB of container disk, mounts a persistent 100 GiB `/workspace`, exposes Jupyter on `8888/http` and SSH on `22/tcp`, and includes the project, Python packages, CMake, Git, archive tooling, JupyterLab, and `sshd`.
+
+At pod creation, choose exactly one RTX PRO 6000 Blackwell Workstation Edition GPU and provide a fresh `JUPYTER_TOKEN`. The token is deliberately absent from the saved template. The GGUF weights and GPU-specific native build remain under `/workspace` and are the only first-run setup work.
+
 1. Build and publish the private image described by [`Dockerfile`](Dockerfile), or use the source checkout directly in a PyTorch RunPod pod. The image starts both JupyterLab and SSH, copies the versioned project into `/workspace/diffusiongemma-kv-profiling`, and already contains the Python dependencies, CMake, Git, and archive tooling. Supply only a fresh `JUPYTER_TOKEN` at pod creation; [`configs/pod.env.example`](configs/pod.env.example) contains the non-secret layout defaults.
 2. In the pod, run the following commands in order:
 

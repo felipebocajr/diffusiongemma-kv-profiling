@@ -1,14 +1,19 @@
 {
   "name": "diffusiongemma-kv-profiling",
+  "templateId": "yrwug9gm2p",
   "gpuTypeId": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
   "gpuCount": 1,
-  "containerDiskInGb": 40,
-  "volumeInGb": 0,
+  "containerDiskInGb": 50,
+  "volumeInGb": 100,
   "volumeMountPath": "/workspace",
   "ports": ["8888/http", "22/tcp"],
   "env": {
     "JUPYTER_TOKEN": "SET_AT_CREATION_TIME",
-    "DGKV_WORKSPACE": "/workspace/diffusiongemma-kv-profiling"
+    "DGKV_WORKSPACE": "/workspace/diffusiongemma-kv-profiling",
+    "HF_HOME": "/workspace/cache/huggingface",
+    "HF_HUB_CACHE": "/workspace/cache/huggingface/hub",
+    "UV_CACHE_DIR": "/workspace/cache/uv",
+    "PYTHONUNBUFFERED": "1"
   },
-  "image": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling:SET_IMAGE_DIGEST_AT_DEPLOYMENT"
+  "image": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling:sha-2b3988a"
 }
