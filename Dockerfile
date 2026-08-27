@@ -1,9 +1,12 @@
 # syntax=docker/dockerfile:1.7
-# The live RunPod PyTorch 2.8 template supplies CUDA 12.8, which supports the
-# RTX PRO 6000 Blackwell target selected for this experiment.
+# The RunPod PyTorch 2.8 image supplies CUDA 12.8, PyTorch, and nvcc.  Native
+# binaries are compiled below while the image is built, so a fresh A100 Pod
+# does not need to clone/build llama.cpp after it starts.
 FROM runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404
 
 ARG DEBIAN_FRONTEND=noninteractive
+ARG DGKV_CUDA_ARCHITECTURES=80
+ARG DGKV_NATIVE_BUILD_JOBS=2
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -28,7 +31,26 @@ RUN uv venv --system-site-packages --python python3 /opt/dgkv/venv \
 COPY . .
 ENV DGKV_SOURCE=/opt/dgkv \
     DGKV_WORKSPACE=/workspace/diffusiongemma-kv-profiling \
+    DGKV_NATIVE_BUILD=/opt/dgkv/native/build-dgkv \
+    DGKV_RUN_NATIVE=1 \
+    JUPYTER_PATH=/opt/dgkv/venv/share/jupyter \
     PYTHONUNBUFFERED=1
+
+# Build the two CUDA-native experiment binaries into the image.  The source
+# checkout is temporary; the build tree retains the executables and their
+# ggml/llama shared libraries.  Limit parallelism because hosted image-build
+# runners have less RAM than the A100 Pod.
+RUN DGKV_WORKSPACE=/opt/dgkv \
+    DGKV_LLAMA_ROOT=/tmp/dgkv-llama.cpp \
+    DGKV_NATIVE_BUILD=/opt/dgkv/native/build-dgkv \
+    DGKV_CUDA_ARCHITECTURES="${DGKV_CUDA_ARCHITECTURES}" \
+    DGKV_BUILD_JOBS="${DGKV_NATIVE_BUILD_JOBS}" \
+    /opt/dgkv/scripts/build_native.sh \
+    && rm -rf /tmp/dgkv-llama.cpp \
+    && /opt/dgkv/venv/bin/python -m ipykernel install \
+        --prefix=/opt/dgkv/venv \
+        --name=diffusiongemma-kv \
+        --display-name='DiffusionGemma KV (GPU)'
 
 EXPOSE 22 8888
 WORKDIR /workspace

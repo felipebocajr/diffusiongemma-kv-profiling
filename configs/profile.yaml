@@ -23,5 +23,7 @@ runtime:
   llama_cpp_repository: https://github.com/danielhanchen/llama.cpp.git
   llama_cpp_revision: ec5fbb4172905febe87edf2e5119eee4e2e80f85
   gpu_layers: 99
-  cuda_architecture: 120
+  # The prepared image is published for the active A100 Pod (sm_80).  The
+  # publish workflow accepts another architecture when a different GPU is used.
+  cuda_architecture: 80
   single_gpu: true

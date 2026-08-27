@@ -2,6 +2,15 @@ name: Publish private RunPod image
 
 on:
   workflow_dispatch:
+    inputs:
+      cuda_architectures:
+        description: "CUDA architecture(s) for the prebuilt native binaries (A100 = 80)"
+        required: true
+        default: "80"
+      native_build_jobs:
+        description: "Maximum concurrent native compiler jobs"
+        required: true
+        default: "2"
 
 permissions:
   contents: read
@@ -45,3 +54,6 @@ jobs:
           push: true
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
+          build-args: |
+            DGKV_CUDA_ARCHITECTURES=${{ inputs.cuda_architectures }}
+            DGKV_NATIVE_BUILD_JOBS=${{ inputs.native_build_jobs }}

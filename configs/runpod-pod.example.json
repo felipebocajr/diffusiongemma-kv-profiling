@@ -1,7 +1,7 @@
 {
   "name": "diffusiongemma-kv-profiling",
   "templateId": "yrwug9gm2p",
-  "gpuTypeId": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+  "gpuTypeId": "NVIDIA A100 80GB PCIe",
   "gpuCount": 1,
   "containerDiskInGb": 50,
   "volumeInGb": 100,

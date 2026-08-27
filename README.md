@@ -52,23 +52,20 @@ By default the notebooks only render existing artifacts. Set `DGKV_RUN_NATIVE=1`
 
 ## Future RunPod execution
 
-Use a single RTX PRO 6000 Blackwell Workstation Edition (96 GB) pod and preserve `/workspace` long enough to retrieve the artifacts. The Q8_0 model is large and native build/model download can take substantial time; the planned image contains tooling, not model weights.
+Use a single A100 80GB PCIe pod and preserve `/workspace` long enough to retrieve the artifacts. The Q8_0 model is large, so it remains on the persistent volume rather than being copied into every image.
 
 ### Prepared private template
 
-The private RunPod template [`DiffusionGemma KV Profiling — prepared`](https://console.runpod.io/hub/template/yrwug9gm2p) (ID `yrwug9gm2p`) is ready for this workload. It pins the project image tag `sha-2b3988a`, uses 50 GiB of container disk, mounts a persistent 100 GiB `/workspace`, exposes Jupyter on `8888/http` and SSH on `22/tcp`, and includes the project, Python packages, CMake, Git, archive tooling, JupyterLab, and `sshd`.
+The private RunPod template [`DiffusionGemma KV Profiling — prepared`](https://console.runpod.io/hub/template/yrwug9gm2p) (ID `yrwug9gm2p`) is ready for this workload. It uses 50 GiB of container disk, mounts a persistent 100 GiB `/workspace`, exposes Jupyter on `8888/http` and SSH on `22/tcp`, and includes the project, Python packages, CMake, Git, archive tooling, JupyterLab, and `sshd`. Its image tag is updated after each manual image publication.
 
-At pod creation, choose exactly one RTX PRO 6000 Blackwell Workstation Edition GPU and provide a fresh `JUPYTER_TOKEN`. The token is deliberately absent from the saved template. The GGUF weights and GPU-specific native build remain under `/workspace` and are the only first-run setup work.
+At pod creation, choose exactly one A100 80GB PCIe GPU and provide a fresh `JUPYTER_TOKEN`. The token is deliberately absent from the saved template. The optimized image contains the Python environment, Jupyter kernelspec, and CUDA-native profiler/memory binaries compiled for `sm_80`; only the GGUF weights need to be present on the persistent volume.
 
-1. Build and publish the private image described by [`Dockerfile`](Dockerfile), or use the source checkout directly in a PyTorch RunPod pod. The image starts both JupyterLab and SSH, copies the versioned project into `/workspace/diffusiongemma-kv-profiling`, and already contains the Python dependencies, CMake, Git, and archive tooling. Supply only a fresh `JUPYTER_TOKEN` at pod creation; [`configs/pod.env.example`](configs/pod.env.example) contains the non-secret layout defaults.
-2. In the pod, run the following commands in order:
+1. Publish the private image described by [`Dockerfile`](Dockerfile) with the manual **Publish private RunPod image** workflow. Its `cuda_architectures` input defaults to `80` for A100 and its `native_build_jobs` input defaults to `2` to avoid exhausting the hosted build runner. The image starts both JupyterLab and SSH, copies the versioned project into `/workspace/diffusiongemma-kv-profiling`, and already contains the Python dependencies, custom kernelspec, CMake, Git, archive tooling, and the two CUDA-native binaries. Supply only a fresh `JUPYTER_TOKEN` at pod creation; [`configs/pod.env.example`](configs/pod.env.example) contains the non-secret layout defaults.
+2. On an image built for the selected GPU, SSH is only needed to retrieve the final archive. If the model is not already on the persistent volume, download it once with:
 
    ```bash
-   ./scripts/bootstrap_runpod.sh
-   ./scripts/doctor.sh
-   ./scripts/build_native.sh
    ./scripts/download_model.sh
-   ./scripts/run_experiments.sh
+   # Then open the notebook and run all cells.
    ```
 
 3. Retrieve the verified archive manually from the pod. `run_experiments.sh` calls `scripts/package_results.sh`, which verifies `outputs/SHA256SUMS` before creating an archive. From the local workstation:
@@ -83,15 +80,15 @@ At pod creation, choose exactly one RTX PRO 6000 Blackwell Workstation Edition G
 For an interactive run, start Jupyter with the image entrypoint and open port 8888. The notebook calls below are equivalent to the shell workflow:
 
 ```bash
-dgkv profile --native-bin runtime/llama.cpp/build-dgkv/bin/llama-dgkv-profiler \
+dgkv profile --native-bin /opt/dgkv/native/build-dgkv/bin/llama-dgkv-profiler \
   --model models/diffusiongemma-26B-A4B-it-Q8_0.gguf --output-root outputs
 dgkv render --output-root outputs
-dgkv memory --native-bin runtime/llama.cpp/build-dgkv/bin/llama-dgkv-memory \
+dgkv memory --native-bin /opt/dgkv/native/build-dgkv/bin/llama-dgkv-memory \
   --model models/diffusiongemma-26B-A4B-it-Q8_0.gguf --output-root outputs
 dgkv verify --output-root outputs
 ```
 
-`build_native.sh` is deliberately defensive: it clones the exact llama.cpp fork revision, refuses a dirty checkout, runs `git apply --check` for every experiment patch, injects the two versioned C++ runner sources, and builds just the two native targets. It must be run on the GPU pod because this workstation does not provide the required CUDA build/runtime environment.
+`build_native.sh` remains available as a fallback for a different GPU. Set `DGKV_CUDA_ARCHITECTURES` explicitly when `nvidia-smi` is unavailable, and use `DGKV_BUILD_JOBS` to limit compiler parallelism. The prepared A100 image has already run this defensive clone/patch/build sequence during image creation, so the next Pod does not repeat it.
 
 After this repository is pushed as private, the manual **Publish private RunPod image** GitHub Actions workflow publishes `ghcr.io/<owner>/diffusiongemma-kv-profiling`. Keep the resulting GHCR package private and grant the RunPod pull credential access before entering its immutable image digest in [`configs/runpod-pod.example.json`](configs/runpod-pod.example.json). The workflow is intentionally manual: no image is built or published on every source commit.
 

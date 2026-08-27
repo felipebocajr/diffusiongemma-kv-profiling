@@ -7,16 +7,25 @@ WORKSPACE_ROOT="${DGKV_WORKSPACE:-/workspace/diffusiongemma-kv-profiling}"
 LLAMA_ROOT="${DGKV_LLAMA_ROOT:-${WORKSPACE_ROOT}/runtime/llama.cpp}"
 LLAMA_REPOSITORY="https://github.com/danielhanchen/llama.cpp.git"
 LLAMA_REVISION="ec5fbb4172905febe87edf2e5119eee4e2e80f85"
-BUILD_DIR="${LLAMA_ROOT}/build-dgkv"
+BUILD_DIR="${DGKV_NATIVE_BUILD:-${LLAMA_ROOT}/build-dgkv}"
+BUILD_JOBS="${DGKV_BUILD_JOBS:-$(nproc)}"
 
 if [[ -n "${DGKV_CUDA_ARCHITECTURES:-}" ]]; then
   CUDA_ARCHITECTURES="${DGKV_CUDA_ARCHITECTURES}"
-else
+elif command -v nvidia-smi >/dev/null 2>&1; then
   CUDA_CAPABILITY="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d '[:space:].')"
   CUDA_ARCHITECTURES="${CUDA_CAPABILITY}"
+else
+  echo "DGKV_CUDA_ARCHITECTURES is required when nvidia-smi is unavailable" >&2
+  exit 2
 fi
-if [[ ! "${CUDA_ARCHITECTURES}" =~ ^[0-9]+$ ]]; then
+CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES//,/;}"
+if [[ ! "${CUDA_ARCHITECTURES}" =~ ^[0-9]+([;][0-9]+)*$ ]]; then
   echo "Unable to determine CUDA architectures: ${CUDA_ARCHITECTURES}" >&2
+  exit 2
+fi
+if [[ ! "${BUILD_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "DGKV_BUILD_JOBS must be a positive integer: ${BUILD_JOBS}" >&2
   exit 2
 fi
 
@@ -72,7 +81,7 @@ cmake -S "${LLAMA_ROOT}" -B "${BUILD_DIR}" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER="${CUDA_COMPILER}" \
   -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}"
-cmake --build "${BUILD_DIR}" --parallel --target llama-dgkv-profiler llama-dgkv-memory
+cmake --build "${BUILD_DIR}" --parallel "${BUILD_JOBS}" --target llama-dgkv-profiler llama-dgkv-memory
 
 printf 'Native binaries:\n  %s\n  %s\n' \
   "${BUILD_DIR}/bin/llama-dgkv-profiler" \
