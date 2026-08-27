@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1.7
-FROM runpod/pytorch@sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851
+# The live RunPod PyTorch 2.8 template supplies CUDA 12.8, which supports the
+# RTX PRO 6000 Blackwell target selected for this experiment.
+FROM runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404
 
 ARG DEBIAN_FRONTEND=noninteractive
 
@@ -20,7 +22,7 @@ COPY pyproject.toml README.md LICENSE .python-version ./
 COPY src ./src
 ENV VIRTUAL_ENV=/opt/dgkv/venv \
     PATH=/opt/dgkv/venv/bin:${PATH}
-RUN uv venv --python 3.11 /opt/dgkv/venv \
+RUN uv venv --python python3 /opt/dgkv/venv \
     && uv sync --project /opt/dgkv --active --extra dev --extra notebook
 
 COPY . .

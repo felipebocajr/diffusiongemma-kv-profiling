@@ -15,7 +15,7 @@ if ! command -v uv >/dev/null 2>&1; then
   python3 -m pip install --disable-pip-version-check --no-cache-dir 'uv==0.11.7'
 fi
 
-uv venv --python 3.11 "${VENV_DIR}"
+uv venv --python python3 "${VENV_DIR}"
 export VIRTUAL_ENV="${VENV_DIR}"
 export PATH="${VENV_DIR}/bin:${PATH}"
 uv sync --project "${PROJECT_ROOT}" --active --extra dev --extra notebook
