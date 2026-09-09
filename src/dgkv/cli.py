@@ -9,9 +9,15 @@ from pathlib import Path
 from .analysis import analyze_raw_captures, write_artifact_manifest
 from .config import load_profile_config
 from .integrity import verify_sha256sums
-from .memory import plot_memory_composition, write_memory_composition
-from .native import run_memory, run_profile
+from .memory import (
+    plot_int4_memory_comparison,
+    plot_memory_composition,
+    write_int4_memory_comparison,
+    write_memory_composition,
+)
+from .native import run_memory, run_profile, run_quantize
 from .plotting import plot_all_segment_surfaces
+from .quant_report import write_quant_report
 
 
 def _output_path(value: str) -> Path:
@@ -58,12 +64,37 @@ def command_memory(arguments: argparse.Namespace) -> None:
     if bool(arguments.native_bin) != bool(arguments.model):
         raise ValueError("--native-bin and --model must be supplied together")
     if arguments.native_bin and arguments.model:
-        report_path = run_memory(Path(arguments.native_bin), Path(arguments.model), output_root)
+        report_path = run_memory(
+            Path(arguments.native_bin),
+            Path(arguments.model),
+            output_root,
+            cache_mode=arguments.cache_mode,
+        )
     else:
         report_path = Path(arguments.report).resolve()
-    _, csv_path = write_memory_composition(report_path, output_root)
-    figure_path = plot_memory_composition(report_path, output_root)
+    if arguments.cache_mode == "int4_canvas256":
+        baseline = Path(arguments.f16_baseline).resolve()
+        _, csv_path = write_int4_memory_comparison(report_path, baseline, output_root)
+        figure_path = plot_int4_memory_comparison(report_path, baseline, output_root)
+    else:
+        _, csv_path = write_memory_composition(report_path, output_root)
+        figure_path = plot_memory_composition(report_path, output_root)
     write_artifact_manifest(output_root, [*_all_artifacts(output_root), csv_path, figure_path])
+
+
+def command_quantize(arguments: argparse.Namespace) -> None:
+    config = load_profile_config(Path(arguments.config))
+    output_root = _output_path(arguments.output_root)
+    run_quantize(Path(arguments.native_bin), Path(arguments.model), output_root, config)
+    paths = write_quant_report(output_root, output_root)
+    write_artifact_manifest(output_root, [*_all_artifacts(output_root), *paths])
+
+
+def command_quant_report(arguments: argparse.Namespace) -> None:
+    input_root = _output_path(arguments.input_root)
+    output_root = _output_path(arguments.output_root)
+    paths = write_quant_report(input_root, output_root)
+    write_artifact_manifest(output_root, [*_all_artifacts(output_root), *paths])
 
 
 def command_verify(arguments: argparse.Namespace) -> None:
@@ -102,7 +133,32 @@ def build_parser() -> argparse.ArgumentParser:
     memory.add_argument("--report", default="outputs/results/memory_runtime.json")
     memory.add_argument("--native-bin")
     memory.add_argument("--model")
+    memory.add_argument(
+        "--cache-mode",
+        choices=("standard_f16", "int4_canvas256"),
+        default="standard_f16",
+    )
+    memory.add_argument(
+        "--f16-baseline",
+        default="references/memory_runtime_f16_20260827.json",
+    )
     memory.set_defaults(func=command_memory)
+
+    quantize = commands.add_parser(
+        "quantize", help="run fixed F16 versus INT4 correctness, quality, and throughput protocol"
+    )
+    quantize.add_argument("--config", default="configs/profile.yaml")
+    quantize.add_argument("--native-bin", required=True)
+    quantize.add_argument("--model", required=True)
+    quantize.add_argument("--output-root", default="outputs/quantization")
+    quantize.set_defaults(func=command_quantize)
+
+    quant_report = commands.add_parser(
+        "quant-report", help="validate and render quantization artifacts without a GPU"
+    )
+    quant_report.add_argument("--input-root", required=True)
+    quant_report.add_argument("--output-root", default="outputs/quantization")
+    quant_report.set_defaults(func=command_quant_report)
 
     verify = commands.add_parser("verify", help="verify the artifact checksum manifest")
     verify.add_argument("--output-root", default="outputs")

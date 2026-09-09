@@ -1,0 +1,980 @@
+diff --git a/ggml/src/ggml-cpu/common.h b/ggml/src/ggml-cpu/common.h
+index abbadc359..f656ba0dd 100644
+--- a/ggml/src/ggml-cpu/common.h
++++ b/ggml/src/ggml-cpu/common.h
+@@ -39,6 +39,14 @@ static inline int32_t f32_to_i32(float x) {
+     return x;
+ }
+ 
++static inline float i8_to_f32(int8_t x) {
++    return x;
++}
++
++static inline int8_t f32_to_i8(float x) {
++    return x;
++}
++
+ static inline float f32_to_f32(float x) {
+     return x;
+ }
+@@ -71,6 +79,12 @@ struct type_conversion_table<int32_t> {
+     static constexpr int32_t (*from_f32)(float) = f32_to_i32;
+ };
+ 
++template <>
++struct type_conversion_table<int8_t> {
++    static constexpr float (*to_f32)(int8_t) = i8_to_f32;
++    static constexpr int8_t (*from_f32)(float) = f32_to_i8;
++};
++
+ static std::pair<int64_t, int64_t> get_thread_range(const struct ggml_compute_params * params, const struct ggml_tensor * src0) {
+     const int64_t ith = params->ith;
+     const int64_t nth = params->nth;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index b869f4bdd..34fa161b1 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -562,6 +562,11 @@ void ggml_compute_forward_dup(
+                 if (dst->type == GGML_TYPE_F32) ggml_compute_forward_dup_flt<int32_t, float>(params, dst);
+                 else GGML_ABORT("not implemented");
+             } break;
++        case GGML_TYPE_I8:
++            {
++                if (dst->type == GGML_TYPE_F32) ggml_compute_forward_dup_flt<int8_t, float>(params, dst);
++                else GGML_ABORT("not implemented");
++            } break;
+         default:
+             {
+                 if (ggml_is_quantized(src0->type) && dst->type == GGML_TYPE_F32) {
+diff --git a/ggml/src/ggml-cuda/cpy.cu b/ggml/src/ggml-cuda/cpy.cu
+index fd7ffc0bc..4d9ae7a10 100644
+--- a/ggml/src/ggml-cuda/cpy.cu
++++ b/ggml/src/ggml-cuda/cpy.cu
+@@ -605,6 +605,14 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
+             ggml_cpy_scalar_cuda<int32_t, float>
+                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+         }
++    } else if (src0->type == GGML_TYPE_I8 && src1->type == GGML_TYPE_F32) {
++        if (contiguous_srcs) {
++            ggml_cpy_scalar_contiguous_cuda<int8_t, float>
++                (src0_ddc, src1_ddc, ne, main_stream);
++        } else {
++            ggml_cpy_scalar_cuda<int8_t, float>
++                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
++        }
+     } else {
+         GGML_ABORT("%s: unsupported type combination (%s to %s)\n", __func__,
+                 ggml_type_name(src0->type), ggml_type_name(src1->type));
+diff --git a/include/llama.h b/include/llama.h
+index eb3a5df4c..dfe6e9604 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -636,6 +636,12 @@ extern "C" {
+         LLAMA_DIFFUSION_PKV_STORAGE_UNKNOWN = 0,
+         LLAMA_DIFFUSION_PKV_STORAGE_F16     = 1,
+         LLAMA_DIFFUSION_PKV_STORAGE_F32     = 2,
++        LLAMA_DIFFUSION_PKV_STORAGE_INT4_CANVAS256 = 3,
++    };
++
++    enum llama_diffusion_pkv_cache_mode {
++        LLAMA_DIFFUSION_PKV_STANDARD_F16    = 0,
++        LLAMA_DIFFUSION_PKV_INT4_CANVAS256  = 1,
+     };
+ 
+     struct llama_diffusion_pkv_info {
+@@ -644,6 +650,12 @@ extern "C" {
+         int64_t  capacity_tokens;
+         int64_t  valid_tokens;
+         uint64_t tensor_bytes;
++        uint64_t payload_bytes;
++        uint64_t k_scale_bytes;
++        uint64_t v_scale_bytes;
++        uint64_t metadata_bytes;
++        int32_t  group_size;
++        int32_t  group_count;
+     };
+ 
+     struct llama_diffusion_pkv_tensor_info {
+@@ -659,6 +671,15 @@ extern "C" {
+             int32_t              capacity_tokens,
+             bool                 use_f16);
+ 
++    // Select and reserve a cache mode. INT4 is intentionally fixed to group_size=256; any
++    // other value fails. STANDARD_F16 also requires group_size=256 so configuration drift is
++    // rejected at the native boundary.
++    LLAMA_API bool llama_diffusion_pkv_reserve_mode(
++            struct llama_model * model,
++            int32_t              capacity_tokens,
++            enum llama_diffusion_pkv_cache_mode mode,
++            int32_t              group_size);
++
+     // Reset the committed boundary without freeing reserved tensor storage.
+     LLAMA_API bool llama_diffusion_pkv_reset(struct llama_model * model);
+ 
+@@ -667,6 +688,23 @@ extern "C" {
+             struct llama_model * model,
+             int32_t              valid_tokens);
+ 
++    // Commit one immutable prompt/canvas group after llama_synchronize(). The new interval must
++    // begin exactly at the previous committed boundary and contain at most 256 tokens.
++    LLAMA_API bool llama_diffusion_pkv_commit_group(
++            struct llama_model * model,
++            int32_t              valid_tokens);
++
++    LLAMA_API int64_t llama_diffusion_pkv_last_commit_us(const struct llama_model * model);
++
++    // Retain pre-quantization values only for the excluded INT4 correctness warmup.
++    LLAMA_API void llama_diffusion_pkv_set_correctness_capture(
++            struct llama_model * model,
++            bool                 enabled);
++
++    // Enable graph-local QK^T, probability, and attention-output probes for layers 14 and 29.
++    // The probes are intended for excluded warmup/correctness runs, never timed measurements.
++    LLAMA_API void llama_diffusion_set_attention_probe(struct llama_model * model, bool enabled);
++
+     LLAMA_API bool llama_diffusion_pkv_get_info(
+             const struct llama_model *        model,
+             struct llama_diffusion_pkv_info * out);
+@@ -687,6 +725,28 @@ extern "C" {
+             float *                          out,
+             size_t                           out_elements);
+ 
++    // INT4-only: copy the pre-quantization F16 staging values in host F32 form. This is
++    // experiment instrumentation, not another device cache, and supports error reports without
++    // storing giant raw tensors as artifacts.
++    LLAMA_API bool llama_diffusion_pkv_copy_head_reference_f32(
++            const struct llama_model *       model,
++            int32_t                          layer,
++            enum llama_diffusion_pkv_kind    kind,
++            int32_t                          kv_head,
++            int32_t                          token_start,
++            int32_t                          n_tokens,
++            float *                          out,
++            size_t                           out_elements);
++
++    LLAMA_API bool llama_diffusion_pkv_copy_group_scales_f32(
++            const struct llama_model *       model,
++            int32_t                          layer,
++            enum llama_diffusion_pkv_kind    kind,
++            int32_t                          group_id,
++            int32_t                          kv_head,
++            float *                          out,
++            size_t                           out_elements);
++
+     LLAMA_API int32_t llama_model_n_ctx_train  (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
+diff --git a/src/models/diffusion-gemma.cpp b/src/models/diffusion-gemma.cpp
+index b159144b3..4626fd9e3 100644
+--- a/src/models/diffusion-gemma.cpp
++++ b/src/models/diffusion-gemma.cpp
+@@ -2,10 +2,16 @@
+ #include "gemma4-common.h"
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cmath>
+ #include <cstring>
++#include <limits>
+ #include <thread>
+ #include <vector>
+ 
++static constexpr int64_t DGKV_INT4_GROUP_SIZE = 256;
++static constexpr int64_t DGKV_GROUP_META_FIELDS = 5;
++
+ // DiffusionGemma: block text-diffusion MoE on a Gemma-4 backbone. A single no-cache bidirectional
+ // forward over [prompt | canvas] reproduces the two-pass (causal encoder prefill + bidirectional
+ // decoder denoise, zero self-conditioning) result. Three things are region-aware, split at
+@@ -107,6 +113,59 @@ public:
+     int64_t       C;
+ };
+ 
++// Explicit group membership and a 256-row nibble lookup used by the graph-native INT4 read.
++// The lookup row index is signed_byte + 128, so no bitwise graph operators are required.
++class llm_graph_input_pkv_int4 : public llm_graph_input_i {
++public:
++    llm_graph_input_pkv_int4(const int32_t * group_src, int64_t tokens, int64_t group_count) :
++        group_src(group_src), tokens(tokens), group_count(group_count) {}
++
++    void set_input(const llama_ubatch * /*ubatch*/) override {
++        GGML_ASSERT(groups && lookup && group_src && tokens > 0);
++        for (int64_t token = 0; token < tokens; ++token) {
++            GGML_ASSERT(group_src[token] >= 0 && group_src[token] < group_count);
++        }
++        ggml_backend_tensor_set(groups, group_src, 0, (size_t) tokens * sizeof(int32_t));
++        std::array<float, 512> values {};
++        for (int index = 0; index < 256; ++index) {
++            const uint8_t byte = (uint8_t) (int8_t) (index - 128);
++            const int low = (byte & 0x0f) >= 8 ? (int) (byte & 0x0f) - 16 : (int) (byte & 0x0f);
++            const int high_nibble = byte >> 4;
++            const int high = high_nibble >= 8 ? high_nibble - 16 : high_nibble;
++            values[(size_t) index * 2] = (float) low;
++            values[(size_t) index * 2 + 1] = (float) high;
++        }
++        ggml_backend_tensor_set(lookup, values.data(), 0, values.size() * sizeof(float));
++    }
++
++    bool can_reuse(const llm_graph_params & /*params*/) override { return false; }
++
++    ggml_tensor * groups = nullptr;
++    ggml_tensor * lookup = nullptr;
++    const int32_t * group_src;
++    int64_t tokens;
++    int64_t group_count;
++};
++
++class llm_graph_input_pkv_positions : public llm_graph_input_i {
++public:
++    explicit llm_graph_input_pkv_positions(int64_t count) : count(count) {}
++
++    void set_input(const llama_ubatch * /*ubatch*/) override {
++        GGML_ASSERT(pos != nullptr);
++        std::vector<int32_t> values((size_t) count);
++        for (int64_t i = 0; i < count; ++i) {
++            values[(size_t) i] = (int32_t) i;
++        }
++        ggml_backend_tensor_set(pos, values.data(), 0, values.size() * sizeof(int32_t));
++    }
++
++    bool can_reuse(const llm_graph_params & /*params*/) override { return false; }
++
++    ggml_tensor * pos = nullptr;
++    int64_t count;
++};
++
+ // Decode-phase mask (prompt-KV caching): canvas queries over [cached prompt (first P) | fresh canvas
+ // (last C)], rectangular [P+C, C]. Global sees all prompt; sliding the last (n_swa-1) prompt.
+ class llm_graph_input_attn_diffusion_decode : public llm_graph_input_attn_no_cache {
+@@ -331,6 +390,7 @@ static void dg_ensure_sc_dev(const llama_model_diffusion_gemma & m, int64_t C);
+ // fwd decl: lazily (re)allocate the device-resident prompt-KV store (per-layer K,V, grow-only) at the given
+ // element type. Allocated from the graph so the type can follow cparams.flash_attn (F16 under FA).
+ static void dg_ensure_pkv_store(const llama_model_diffusion_gemma & m, int64_t P, ggml_type type);
++static void dg_ensure_pkv_store_int4(const llama_model_diffusion_gemma & m, int64_t P);
+ 
+ std::unique_ptr<llm_graph_context> llama_model_diffusion_gemma::build_arch_graph(const llm_graph_params & params) const {
+     return std::make_unique<graph>(*this, params);
+@@ -369,7 +429,11 @@ llama_model_diffusion_gemma::graph::graph(const llama_model & model, const llm_g
+     // Allocate the store on the first PREFILL chunk, sized to the full reserved causal-cache capacity (pkv_P).
+     // Type follows FA so it is precision-neutral: under FA, build_attn casts K,V to F16 regardless.
+     if (is_prefill && dmodel.pkv_P > 0) {
+-        dg_ensure_pkv_store(dmodel, dmodel.pkv_P, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
++        if (dmodel.pkv_mode == llama_model_diffusion_gemma::PKV_INT4_CANVAS256) {
++            dg_ensure_pkv_store_int4(dmodel, dmodel.pkv_P);
++        } else {
++            dg_ensure_pkv_store(dmodel, dmodel.pkv_P, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
++        }
+     }
+ 
+     // guard the prompt-KV store is allocated and large enough (misuse fails loudly, not OOB)
+@@ -451,6 +515,30 @@ llama_model_diffusion_gemma::graph::graph(const llama_model & model, const llm_g
+ 
+     ggml_tensor * inp_pos = build_inp_pos();
+ 
++    const int64_t int4_prefix = dmodel.pkv_mode == llama_model_diffusion_gemma::PKV_INT4_CANVAS256
++        ? (is_prefill ? prefill_off : (is_decode ? P : 0)) : 0;
++    ggml_tensor * inp_pkv_pos = nullptr;
++    ggml_tensor * inp_pkv_groups = nullptr;
++    ggml_tensor * inp_pkv_lookup = nullptr;
++    if (int4_prefix > 0) {
++        auto positions = std::make_unique<llm_graph_input_pkv_positions>(int4_prefix);
++        positions->pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, int4_prefix);
++        ggml_set_input(positions->pos);
++        inp_pkv_pos = positions->pos;
++        res->add_input(std::move(positions));
++
++        GGML_ASSERT(dmodel.pkv_token_group.size() >= (size_t) int4_prefix);
++        auto indices = std::make_unique<llm_graph_input_pkv_int4>(
++            dmodel.pkv_token_group.data(), int4_prefix, dmodel.pkv_group_count);
++        indices->groups = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, int4_prefix);
++        indices->lookup = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 2, 256);
++        ggml_set_input(indices->groups);
++        ggml_set_input(indices->lookup);
++        inp_pkv_groups = indices->groups;
++        inp_pkv_lookup = indices->lookup;
++        res->add_input(std::move(indices));
++    }
++
+     // region-aware no-cache mask. DECODE: rectangular [P+C keys, C queries] over cached prompt + fresh
+     // canvas K,V. PREFILL: rectangular [prefill_off+n_tokens keys, n_tokens queries], causal over the chunk
+     // + prior chunks. UNIFIED: square [n_tokens, n_tokens] region-aware (prompt causal, canvas bidirectional).
+@@ -505,7 +593,8 @@ llama_model_diffusion_gemma::graph::graph(const llama_model & model, const llm_g
+ 
+         // Q/K/V + q/k-norm + partial rope: shared Gemma-4 backbone (gemma4-common.h)
+         ggml_tensor * Qcur = gemma4_build_q(*this, model, cur, inp_pos, il);
+-        llm_graph_qkv kv   = gemma4_build_kv(*this, model, cur, inp_pos, il);
++        ggml_tensor * Kpre = nullptr;
++        llm_graph_qkv kv   = gemma4_build_kv(*this, model, cur, inp_pos, il, &Kpre);
+         ggml_tensor * Kcur = kv.k;
+         ggml_tensor * Vcur = kv.v;
+ 
+@@ -517,7 +606,112 @@ llama_model_diffusion_gemma::graph::graph(const llama_model & model, const llm_g
+             return t->type == GGML_TYPE_F32 ? t : ggml_cast(ctx0, t, GGML_TYPE_F32);
+         };
+ 
+-        if (is_prefill) {
++        const auto dequantize_int4 = [&](ggml_tensor * payload, ggml_tensor * scales) {
++            GGML_ASSERT(int4_prefix > 0 && inp_pkv_groups && inp_pkv_lookup);
++            const int64_t packed_head = n_embd_head / 2;
++            ggml_tensor * prefix = ggml_view_3d(
++                ctx0, payload, packed_head, n_head_kv, int4_prefix,
++                payload->nb[1], payload->nb[2], 0);
++            ggml_tensor * bytes = ggml_reshape_1d(
++                ctx0, prefix, packed_head * n_head_kv * int4_prefix);
++            // CUDA and CPU casts for I8 -> F32 are added by this experiment patch.
++            ggml_tensor * signed_bytes = ggml_cast(ctx0, bytes, GGML_TYPE_F32);
++            ggml_tensor * lookup_rows = ggml_cast(
++                ctx0, ggml_scale_bias(ctx0, signed_bytes, 1.0f, 128.0f), GGML_TYPE_I32);
++            ggml_tensor * unpacked = ggml_get_rows(ctx0, inp_pkv_lookup, lookup_rows);
++            unpacked = ggml_reshape_3d(ctx0, unpacked, n_embd_head, n_head_kv, int4_prefix);
++
++            ggml_tensor * scale_rows = ggml_get_rows(
++                ctx0,
++                ggml_reshape_2d(ctx0, scales, n_embd_head * n_head_kv, scales->ne[2]),
++                inp_pkv_groups);
++            scale_rows = ggml_reshape_3d(ctx0, scale_rows, n_embd_head, n_head_kv, int4_prefix);
++            return ggml_mul(ctx0, unpacked, scale_rows);
++        };
++
++        const auto build_attention_probe = [&](ggml_tensor * q, ggml_tensor * k, ggml_tensor * v) {
++            if (!dmodel.pkv_attention_probe || !is_decode || (il != 14 && il != 29)) {
++                return;
++            }
++            const int64_t n_q = q->ne[2];
++            const int64_t n_k = k->ne[2];
++            ggml_tensor * q_head = ggml_view_2d(ctx0, q, n_embd_head, n_q, q->nb[2], 0);
++            ggml_tensor * k_head = ggml_view_2d(ctx0, k, n_embd_head, n_k, k->nb[2], 0);
++            ggml_tensor * v_head = ggml_view_2d(ctx0, v, n_embd_head, n_k, v->nb[2], 0);
++            ggml_tensor * qkt = ggml_mul_mat(ctx0, k_head, q_head);
++            ggml_mul_mat_set_prec(qkt, GGML_PREC_F32);
++            ggml_format_name(qkt, "dgkv_qkt_l%d", il);
++            ggml_tensor * mask = hparams.is_swa(il) && inp_attn->self_kq_mask_swa
++                ? inp_attn->self_kq_mask_swa : inp_attn->self_kq_mask;
++            ggml_tensor * probs = ggml_soft_max_ext(
++                ctx0, qkt, mask, hparams.f_attention_scale, hparams.f_max_alibi_bias);
++            ggml_format_name(probs, "dgkv_attention_probabilities_l%d", il);
++            ggml_tensor * v_transposed = ggml_cont(ctx0, ggml_transpose(ctx0, v_head));
++            ggml_tensor * attention_output = ggml_mul_mat(ctx0, v_transposed, probs);
++            ggml_format_name(attention_output, "dgkv_attention_output_l%d", il);
++            ggml_build_forward_expand(gf, qkt);
++            ggml_build_forward_expand(gf, probs);
++            ggml_build_forward_expand(gf, attention_output);
++        };
++
++        if (is_prefill && dmodel.pkv_mode == llama_model_diffusion_gemma::PKV_INT4_CANVAS256) {
++            GGML_ASSERT(n_tokens <= DGKV_INT4_GROUP_SIZE &&
++                        "INT4 prefill append must fit one immutable 256-token group");
++            GGML_ASSERT(prefill_off == dmodel.pkv_valid &&
++                        "INT4 groups must append exactly at the committed boundary");
++
++            // Only the causal PREFILL path can stage persistent values. Canvas denoiser K/V never
++            // reaches these tensors. Kpre is normalized but has not received RoPE.
++            ggml_tensor * sk = ggml_view_3d(ctx0, dmodel.pkv_stage_k[il], n_embd_head, n_head_kv, n_tokens,
++                                            dmodel.pkv_stage_k[il]->nb[1], dmodel.pkv_stage_k[il]->nb[2], 0);
++            ggml_tensor * sv = ggml_view_3d(ctx0, dmodel.pkv_stage_v[il], n_embd_head, n_head_kv, n_tokens,
++                                            dmodel.pkv_stage_v[il]->nb[1], dmodel.pkv_stage_v[il]->nb[2], 0);
++            ggml_build_forward_expand(gf, ggml_cpy(ctx0, Kpre, sk));
++            ggml_build_forward_expand(gf, ggml_cpy(ctx0, Vcur, sv));
++            dmodel.pkv_stage_start = prefill_off;
++            dmodel.pkv_stage_len   = n_tokens;
++
++            ggml_tensor * Kfull = Kcur;
++            ggml_tensor * Vfull = Vcur;
++            if (prefill_off > 0) {
++                ggml_tensor * cached_k_pre = dequantize_int4(
++                    dmodel.pkv_k[il], dmodel.pkv_k_scale[il]);
++                ggml_tensor * cached_v = dequantize_int4(
++                    dmodel.pkv_v[il], dmodel.pkv_v_scale[il]);
++
++                const float freq_base_l  = model.get_rope_freq_base(cparams, il);
++                const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
++                ggml_tensor * freq_factors = hparams.is_swa(il) ? nullptr : model.layers[il].rope_freqs;
++                ggml_tensor * cached_k = ggml_rope_ext(
++                    ctx0, cached_k_pre, inp_pkv_pos, freq_factors, hparams.n_rot(il), rope_type, n_ctx_orig,
++                    freq_base_l, freq_scale_l, ext_factor, attn_factor, beta_fast, beta_slow);
++                Kfull = ggml_concat(ctx0, cached_k, Kcur, 2);
++                Vfull = ggml_concat(ctx0, cached_v, Vcur, 2);
++            }
++            build_attention_probe(Qcur, Kfull, Vfull);
++            cur = build_attn(inp_attn, model.layers[il].wo, nullptr, nullptr,
++                             Qcur, Kfull, Vfull, nullptr, nullptr, nullptr,
++                             hparams.f_attention_scale, il);
++        } else if (is_decode && dmodel.pkv_mode == llama_model_diffusion_gemma::PKV_INT4_CANVAS256) {
++            GGML_ASSERT(P > 0);
++            ggml_tensor * cached_k_pre = dequantize_int4(
++                dmodel.pkv_k[il], dmodel.pkv_k_scale[il]);
++            ggml_tensor * cached_v = dequantize_int4(
++                dmodel.pkv_v[il], dmodel.pkv_v_scale[il]);
++
++            const float freq_base_l  = model.get_rope_freq_base(cparams, il);
++            const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
++            ggml_tensor * freq_factors = hparams.is_swa(il) ? nullptr : model.layers[il].rope_freqs;
++            ggml_tensor * cached_k = ggml_rope_ext(
++                ctx0, cached_k_pre, inp_pkv_pos, freq_factors, hparams.n_rot(il), rope_type, n_ctx_orig,
++                freq_base_l, freq_scale_l, ext_factor, attn_factor, beta_fast, beta_slow);
++            ggml_tensor * Kfull = ggml_concat(ctx0, cached_k, Kcur, 2);
++            ggml_tensor * Vfull = ggml_concat(ctx0, cached_v, Vcur, 2);
++            build_attention_probe(Qcur, Kfull, Vfull);
++            cur = build_attn(inp_attn, model.layers[il].wo, nullptr, nullptr,
++                             Qcur, Kfull, Vfull, nullptr, nullptr, nullptr,
++                             hparams.f_attention_scale, il);
++        } else if (is_prefill) {
+             // PREFILL: persist this chunk's K,V into the store at [prefill_off, prefill_off+n_tokens) for later
+             // chunks and the block's DECODE steps. Disjoint from the [0,prefill_off) prefix read.
+             const size_t koff = (size_t) prefill_off * dmodel.pkv_k[il]->nb[2];
+@@ -540,6 +734,7 @@ llama_model_diffusion_gemma::graph::graph(const llama_model & model, const llm_g
+                 Kfull = ggml_concat(ctx0, cast_kv(pk), Kcur, 2);
+                 Vfull = ggml_concat(ctx0, cast_kv(pv), Vcur, 2);
+             }
++            build_attention_probe(Qcur, Kfull, Vfull);
+             cur = build_attn(inp_attn, model.layers[il].wo, nullptr, nullptr,
+                              Qcur, Kfull, Vfull, nullptr, nullptr, nullptr,
+                              hparams.f_attention_scale, il);
+@@ -551,6 +746,7 @@ llama_model_diffusion_gemma::graph::graph(const llama_model & model, const llm_g
+                                             dmodel.pkv_v[il]->nb[1], dmodel.pkv_v[il]->nb[2], 0);
+             ggml_tensor * Kfull = ggml_concat(ctx0, cast_kv(pk), Kcur, 2);
+             ggml_tensor * Vfull = ggml_concat(ctx0, cast_kv(pv), Vcur, 2);
++            build_attention_probe(Qcur, Kfull, Vfull);
+             cur = build_attn(inp_attn, model.layers[il].wo, nullptr, nullptr,
+                              Qcur, Kfull, Vfull, nullptr, nullptr, nullptr,
+                              hparams.f_attention_scale, il);
+@@ -793,6 +989,18 @@ static void dg_ensure_pkv_store(const llama_model_diffusion_gemma & m, int64_t P
+     if (m.pkv_ctx) { ggml_free(m.pkv_ctx); m.pkv_ctx = nullptr; }
+     m.pkv_k.clear();
+     m.pkv_v.clear();
++    m.pkv_k_scale.clear();
++    m.pkv_v_scale.clear();
++    m.pkv_stage_k.clear();
++    m.pkv_stage_v.clear();
++    m.pkv_reference_k.clear();
++    m.pkv_reference_v.clear();
++    m.pkv_token_group.clear();
++    m.pkv_group_meta  = nullptr;
++    m.pkv_group_count = 0;
++    m.pkv_group_cap   = 0;
++    m.pkv_stage_start = -1;
++    m.pkv_stage_len   = 0;
+     m.pkv_valid = 0;
+ 
+     const int     n_layer = (int) m.hparams.n_layer();
+@@ -824,6 +1032,84 @@ static void dg_ensure_pkv_store(const llama_model_diffusion_gemma & m, int64_t P
+     m.pkv_cap = cap;
+ }
+ 
++// Allocate the authoritative INT4 cache. Payload tensors are raw byte arrays with two
++// signed values per byte. Scales are F16 per [group, KV head, channel]. Metadata rows are
++// [group_id, start_offset, valid_length, K_scale_index, V_scale_index]. The F16 stage is
++// exactly one group and is never counted as persistent KV payload.
++static void dg_ensure_pkv_store_int4(const llama_model_diffusion_gemma & m, int64_t P) {
++    if (m.pkv_buf != nullptr && m.pkv_mode == llama_model_diffusion_gemma::PKV_INT4_CANVAS256 &&
++        m.pkv_cap >= P && !m.pkv_k.empty() && m.pkv_k[0]->type == GGML_TYPE_I8) {
++        return;
++    }
++    if (m.pkv_buf) { ggml_backend_buffer_free(m.pkv_buf); m.pkv_buf = nullptr; }
++    if (m.pkv_ctx) { ggml_free(m.pkv_ctx); m.pkv_ctx = nullptr; }
++    m.pkv_k.clear();
++    m.pkv_v.clear();
++    m.pkv_k_scale.clear();
++    m.pkv_v_scale.clear();
++    m.pkv_stage_k.clear();
++    m.pkv_stage_v.clear();
++    m.pkv_reference_k.clear();
++    m.pkv_reference_v.clear();
++    m.pkv_token_group.clear();
++    m.pkv_group_meta = nullptr;
++    m.pkv_valid = 0;
++    m.pkv_group_count = 0;
++    m.pkv_stage_start = -1;
++    m.pkv_stage_len = 0;
++
++    const int n_layer = (int) m.hparams.n_layer();
++    const int64_t cap = P;
++    const int64_t group_cap = (P + DGKV_INT4_GROUP_SIZE - 1) / DGKV_INT4_GROUP_SIZE;
++    ggml_init_params ip = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * (size_t) (6 * n_layer + 8),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    m.pkv_ctx = ggml_init(ip);
++    GGML_ASSERT(m.pkv_ctx != nullptr);
++    m.pkv_k.resize(n_layer);
++    m.pkv_v.resize(n_layer);
++    m.pkv_k_scale.resize(n_layer);
++    m.pkv_v_scale.resize(n_layer);
++    m.pkv_stage_k.resize(n_layer);
++    m.pkv_stage_v.resize(n_layer);
++    m.pkv_reference_k.resize(n_layer);
++    m.pkv_reference_v.resize(n_layer);
++    m.pkv_token_group.assign((size_t) cap, -1);
++    for (int il = 0; il < n_layer; ++il) {
++        const int64_t hd = m.hparams.n_embd_head_k(il);
++        const int64_t nkv = m.hparams.n_head_kv(il);
++        GGML_ASSERT(hd % 2 == 0 && "INT4 cache requires an even channel count");
++        m.pkv_k[il] = ggml_new_tensor_3d(m.pkv_ctx, GGML_TYPE_I8, hd / 2, nkv, cap);
++        m.pkv_v[il] = ggml_new_tensor_3d(m.pkv_ctx, GGML_TYPE_I8, hd / 2, nkv, cap);
++        m.pkv_k_scale[il] = ggml_new_tensor_3d(m.pkv_ctx, GGML_TYPE_F16, hd, nkv, group_cap);
++        m.pkv_v_scale[il] = ggml_new_tensor_3d(m.pkv_ctx, GGML_TYPE_F16, hd, nkv, group_cap);
++        m.pkv_stage_k[il] = ggml_new_tensor_3d(
++            m.pkv_ctx, GGML_TYPE_F16, hd, nkv, DGKV_INT4_GROUP_SIZE);
++        m.pkv_stage_v[il] = ggml_new_tensor_3d(
++            m.pkv_ctx, GGML_TYPE_F16, hd, nkv, DGKV_INT4_GROUP_SIZE);
++        ggml_format_name(m.pkv_k[il], "pkv_int4_k_l%d", il);
++        ggml_format_name(m.pkv_v[il], "pkv_int4_v_l%d", il);
++        ggml_format_name(m.pkv_k_scale[il], "pkv_int4_k_scale_l%d", il);
++        ggml_format_name(m.pkv_v_scale[il], "pkv_int4_v_scale_l%d", il);
++        ggml_format_name(m.pkv_stage_k[il], "pkv_int4_stage_k_l%d", il);
++        ggml_format_name(m.pkv_stage_v[il], "pkv_int4_stage_v_l%d", il);
++    }
++    m.pkv_group_meta = ggml_new_tensor_2d(
++        m.pkv_ctx, GGML_TYPE_I32, DGKV_GROUP_META_FIELDS, group_cap);
++    ggml_set_name(m.pkv_group_meta, "pkv_int4_group_metadata");
++
++    ggml_backend_dev_t dev = m.dev_layer(0);
++    ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_buffer_type(dev)
++                                          : ggml_backend_cpu_buffer_type();
++    m.pkv_buf = ggml_backend_alloc_ctx_tensors_from_buft(m.pkv_ctx, buft);
++    GGML_ASSERT(m.pkv_buf != nullptr);
++    ggml_backend_buffer_clear(m.pkv_buf, 0);
++    m.pkv_cap = cap;
++    m.pkv_group_cap = group_cap;
++}
++
+ // Public API: bytes the prompt-KV store consumes per prompt token (sum over layers of K+V element counts x
+ // element size). 0 for non-DiffusionGemma. Lets a caller size context against the store, the dominant runtime
+ // allocation once the activation buffer is chunked. use_f16 must match the store type (FA on -> F16).
+@@ -847,6 +1133,9 @@ static int32_t dg_pkv_storage_type(ggml_type type) {
+     if (type == GGML_TYPE_F32) {
+         return LLAMA_DIFFUSION_PKV_STORAGE_F32;
+     }
++    if (type == GGML_TYPE_I8) {
++        return LLAMA_DIFFUSION_PKV_STORAGE_INT4_CANVAS256;
++    }
+     return LLAMA_DIFFUSION_PKV_STORAGE_UNKNOWN;
+ }
+ 
+@@ -855,10 +1144,29 @@ bool llama_diffusion_pkv_reserve(struct llama_model * model, int32_t capacity_to
+     if (!dm || capacity_tokens <= 0) {
+         return false;
+     }
++    dm->pkv_mode = llama_model_diffusion_gemma::PKV_STANDARD_F16;
+     dg_ensure_pkv_store(*dm, capacity_tokens, use_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32);
+     return dm->pkv_buf != nullptr && dm->pkv_cap >= capacity_tokens;
+ }
+ 
++bool llama_diffusion_pkv_reserve_mode(struct llama_model * model, int32_t capacity_tokens,
++                                      enum llama_diffusion_pkv_cache_mode mode, int32_t group_size) {
++    auto * dm = dynamic_cast<llama_model_diffusion_gemma *>(model);
++    if (!dm || capacity_tokens <= 0 || group_size != DGKV_INT4_GROUP_SIZE) {
++        return false;
++    }
++    if (mode == LLAMA_DIFFUSION_PKV_STANDARD_F16) {
++        dm->pkv_mode = llama_model_diffusion_gemma::PKV_STANDARD_F16;
++        dg_ensure_pkv_store(*dm, capacity_tokens, GGML_TYPE_F16);
++    } else if (mode == LLAMA_DIFFUSION_PKV_INT4_CANVAS256) {
++        dm->pkv_mode = llama_model_diffusion_gemma::PKV_INT4_CANVAS256;
++        dg_ensure_pkv_store_int4(*dm, capacity_tokens);
++    } else {
++        return false;
++    }
++    return dm->pkv_buf != nullptr && dm->pkv_cap >= capacity_tokens;
++}
++
+ bool llama_diffusion_pkv_reset(struct llama_model * model) {
+     auto * dm = dynamic_cast<llama_model_diffusion_gemma *>(model);
+     if (!dm || dm->pkv_buf == nullptr) {
+@@ -868,11 +1176,21 @@ bool llama_diffusion_pkv_reset(struct llama_model * model) {
+     dm->pkv_phase       = llama_model_diffusion_gemma::PKV_UNIFIED;
+     dm->pkv_P           = 0;
+     dm->pkv_prefill_off = 0;
++    dm->pkv_group_count = 0;
++    dm->pkv_stage_start = -1;
++    dm->pkv_stage_len   = 0;
++    dm->pkv_last_commit_us = 0;
++    for (auto & values : dm->pkv_reference_k) values.clear();
++    for (auto & values : dm->pkv_reference_v) values.clear();
++    std::fill(dm->pkv_token_group.begin(), dm->pkv_token_group.end(), -1);
+     return true;
+ }
+ 
+ bool llama_diffusion_pkv_commit(struct llama_model * model, int32_t valid_tokens) {
+     auto * dm = dynamic_cast<llama_model_diffusion_gemma *>(model);
++    if (dm && dm->pkv_mode == llama_model_diffusion_gemma::PKV_INT4_CANVAS256) {
++        return llama_diffusion_pkv_commit_group(model, valid_tokens);
++    }
+     if (!dm || dm->pkv_buf == nullptr || valid_tokens < dm->pkv_valid || valid_tokens > dm->pkv_cap) {
+         return false;
+     }
+@@ -880,21 +1198,189 @@ bool llama_diffusion_pkv_commit(struct llama_model * model, int32_t valid_tokens
+     return true;
+ }
+ 
++static uint8_t dg_int4_encode(int value) {
++    return (uint8_t) (value & 0x0f);
++}
++
++bool llama_diffusion_pkv_commit_group(struct llama_model * model, int32_t valid_tokens) {
++    auto * dm = dynamic_cast<llama_model_diffusion_gemma *>(model);
++    if (!dm || dm->pkv_mode != llama_model_diffusion_gemma::PKV_INT4_CANVAS256 ||
++        dm->pkv_buf == nullptr || valid_tokens <= dm->pkv_valid || valid_tokens > dm->pkv_cap ||
++        dm->pkv_stage_start != dm->pkv_valid || dm->pkv_stage_len != valid_tokens - dm->pkv_valid ||
++        dm->pkv_stage_len <= 0 || dm->pkv_stage_len > DGKV_INT4_GROUP_SIZE ||
++        dm->pkv_group_count >= dm->pkv_group_cap) {
++        return false;
++    }
++    const auto started = std::chrono::steady_clock::now();
++    const int64_t start = dm->pkv_valid;
++    const int64_t length = valid_tokens - dm->pkv_valid;
++    const int64_t group = dm->pkv_group_count;
++
++    for (int il = 0; il < (int) dm->pkv_k.size(); ++il) {
++        const int64_t hd = dm->hparams.n_embd_head_k(il);
++        const int64_t nkv = dm->hparams.n_head_kv(il);
++        const int64_t packed_hd = hd / 2;
++        const size_t input_elements = (size_t) length * nkv * hd;
++        std::vector<ggml_fp16_t> stage_k(input_elements);
++        std::vector<ggml_fp16_t> stage_v(input_elements);
++        for (int64_t token = 0; token < length; ++token) {
++            for (int64_t head = 0; head < nkv; ++head) {
++                const size_t dst = (size_t) (token * nkv + head) * hd;
++                const size_t k_off = (size_t) token * dm->pkv_stage_k[il]->nb[2] +
++                                     (size_t) head * dm->pkv_stage_k[il]->nb[1];
++                const size_t v_off = (size_t) token * dm->pkv_stage_v[il]->nb[2] +
++                                     (size_t) head * dm->pkv_stage_v[il]->nb[1];
++                ggml_backend_tensor_get(dm->pkv_stage_k[il], stage_k.data() + dst, k_off,
++                                        (size_t) hd * sizeof(ggml_fp16_t));
++                ggml_backend_tensor_get(dm->pkv_stage_v[il], stage_v.data() + dst, v_off,
++                                        (size_t) hd * sizeof(ggml_fp16_t));
++            }
++        }
++
++        std::vector<ggml_fp16_t> k_scales((size_t) nkv * hd);
++        std::vector<ggml_fp16_t> v_scales((size_t) nkv * hd);
++        std::vector<uint8_t> packed_k((size_t) length * nkv * packed_hd);
++        std::vector<uint8_t> packed_v((size_t) length * nkv * packed_hd);
++        auto & reference_k = dm->pkv_reference_k[il];
++        auto & reference_v = dm->pkv_reference_v[il];
++        if (dm->pkv_correctness_capture) {
++            reference_k.resize((size_t) valid_tokens * nkv * hd);
++            reference_v.resize((size_t) valid_tokens * nkv * hd);
++            for (int64_t token = 0; token < length; ++token) {
++                for (int64_t head = 0; head < nkv; ++head) {
++                    for (int64_t channel = 0; channel < hd; ++channel) {
++                        const size_t local = (size_t) (token * nkv + head) * hd + channel;
++                        const size_t global = (size_t) ((start + token) * nkv + head) * hd + channel;
++                        reference_k[global] = ggml_fp16_to_fp32(stage_k[local]);
++                        reference_v[global] = ggml_fp16_to_fp32(stage_v[local]);
++                    }
++                }
++            }
++        }
++
++        for (int64_t head = 0; head < nkv; ++head) {
++            for (int64_t channel = 0; channel < hd; ++channel) {
++                float k_absmax = 0.0f;
++                float v_absmax = 0.0f;
++                for (int64_t token = 0; token < length; ++token) {
++                    const size_t idx = (size_t) (token * nkv + head) * hd + channel;
++                    k_absmax = std::max(k_absmax, std::fabs(ggml_fp16_to_fp32(stage_k[idx])));
++                    v_absmax = std::max(v_absmax, std::fabs(ggml_fp16_to_fp32(stage_v[idx])));
++                }
++                k_scales[(size_t) head * hd + channel] = ggml_fp32_to_fp16(k_absmax / 7.0f);
++                v_scales[(size_t) head * hd + channel] = ggml_fp32_to_fp16(v_absmax / 7.0f);
++            }
++        }
++
++        for (int64_t token = 0; token < length; ++token) {
++            for (int64_t head = 0; head < nkv; ++head) {
++                for (int64_t pair = 0; pair < packed_hd; ++pair) {
++                    uint8_t k_byte = 0;
++                    uint8_t v_byte = 0;
++                    for (int lane = 0; lane < 2; ++lane) {
++                        const int64_t channel = pair * 2 + lane;
++                        const size_t src_idx = (size_t) (token * nkv + head) * hd + channel;
++                        const float k_scale = ggml_fp16_to_fp32(k_scales[(size_t) head * hd + channel]);
++                        const float v_scale = ggml_fp16_to_fp32(v_scales[(size_t) head * hd + channel]);
++                        const float k_value = ggml_fp16_to_fp32(stage_k[src_idx]);
++                        const float v_value = ggml_fp16_to_fp32(stage_v[src_idx]);
++                        const int k_q = k_scale == 0.0f ? 0 : std::clamp((int) std::round(k_value / k_scale), -7, 7);
++                        const int v_q = v_scale == 0.0f ? 0 : std::clamp((int) std::round(v_value / v_scale), -7, 7);
++                        k_byte |= (uint8_t) (dg_int4_encode(k_q) << (lane * 4));
++                        v_byte |= (uint8_t) (dg_int4_encode(v_q) << (lane * 4));
++                    }
++                    const size_t packed_idx = (size_t) (token * nkv + head) * packed_hd + pair;
++                    packed_k[packed_idx] = k_byte;
++                    packed_v[packed_idx] = v_byte;
++                }
++            }
++        }
++
++        for (int64_t token = 0; token < length; ++token) {
++            for (int64_t head = 0; head < nkv; ++head) {
++                const size_t src = (size_t) (token * nkv + head) * packed_hd;
++                const size_t k_off = (size_t) (start + token) * dm->pkv_k[il]->nb[2] +
++                                     (size_t) head * dm->pkv_k[il]->nb[1];
++                const size_t v_off = (size_t) (start + token) * dm->pkv_v[il]->nb[2] +
++                                     (size_t) head * dm->pkv_v[il]->nb[1];
++                ggml_backend_tensor_set(dm->pkv_k[il], packed_k.data() + src, k_off, (size_t) packed_hd);
++                ggml_backend_tensor_set(dm->pkv_v[il], packed_v.data() + src, v_off, (size_t) packed_hd);
++            }
++        }
++        ggml_backend_tensor_set(dm->pkv_k_scale[il], k_scales.data(), (size_t) group * dm->pkv_k_scale[il]->nb[2],
++                                k_scales.size() * sizeof(ggml_fp16_t));
++        ggml_backend_tensor_set(dm->pkv_v_scale[il], v_scales.data(), (size_t) group * dm->pkv_v_scale[il]->nb[2],
++                                v_scales.size() * sizeof(ggml_fp16_t));
++    }
++
++    const int32_t metadata[DGKV_GROUP_META_FIELDS] = {
++        (int32_t) group, (int32_t) start, (int32_t) length, (int32_t) group, (int32_t) group,
++    };
++    ggml_backend_tensor_set(dm->pkv_group_meta, metadata, (size_t) group * dm->pkv_group_meta->nb[1],
++                            sizeof(metadata));
++    std::fill(dm->pkv_token_group.begin() + start,
++              dm->pkv_token_group.begin() + valid_tokens, (int32_t) group);
++    dm->pkv_valid = valid_tokens;
++    dm->pkv_group_count++;
++    dm->pkv_stage_start = -1;
++    dm->pkv_stage_len = 0;
++    dm->pkv_last_commit_us = std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now() - started).count();
++    return true;
++}
++
++int64_t llama_diffusion_pkv_last_commit_us(const struct llama_model * model) {
++    const auto * dm = dynamic_cast<const llama_model_diffusion_gemma *>(model);
++    return dm ? dm->pkv_last_commit_us : 0;
++}
++
++void llama_diffusion_pkv_set_correctness_capture(struct llama_model * model, bool enabled) {
++    auto * dm = dynamic_cast<llama_model_diffusion_gemma *>(model);
++    if (dm) {
++        dm->pkv_correctness_capture = enabled;
++        if (!enabled) {
++            for (auto & values : dm->pkv_reference_k) values.clear();
++            for (auto & values : dm->pkv_reference_v) values.clear();
++        }
++    }
++}
++
++void llama_diffusion_set_attention_probe(struct llama_model * model, bool enabled) {
++    auto * dm = dynamic_cast<llama_model_diffusion_gemma *>(model);
++    if (dm) {
++        dm->pkv_attention_probe = enabled;
++    }
++}
++
+ bool llama_diffusion_pkv_get_info(const struct llama_model * model, struct llama_diffusion_pkv_info * out) {
+     const auto * dm = dynamic_cast<const llama_model_diffusion_gemma *>(model);
+     if (!dm || !out || dm->pkv_buf == nullptr || dm->pkv_k.empty() || dm->pkv_v.empty()) {
+         return false;
+     }
+-    uint64_t bytes = 0;
++    uint64_t payload = 0;
++    uint64_t k_scales = 0;
++    uint64_t v_scales = 0;
+     for (int il = 0; il < (int) dm->pkv_k.size(); ++il) {
+-        bytes += ggml_nbytes(dm->pkv_k[il]);
+-        bytes += ggml_nbytes(dm->pkv_v[il]);
++        payload += ggml_nbytes(dm->pkv_k[il]);
++        payload += ggml_nbytes(dm->pkv_v[il]);
++        if (dm->pkv_mode == llama_model_diffusion_gemma::PKV_INT4_CANVAS256) {
++            k_scales += ggml_nbytes(dm->pkv_k_scale[il]);
++            v_scales += ggml_nbytes(dm->pkv_v_scale[il]);
++        }
+     }
++    const uint64_t metadata = dm->pkv_group_meta ? ggml_nbytes(dm->pkv_group_meta) : 0;
+     out->n_layers        = (int32_t) dm->pkv_k.size();
+     out->storage_type    = dg_pkv_storage_type(dm->pkv_k[0]->type);
+     out->capacity_tokens = dm->pkv_cap;
+     out->valid_tokens    = dm->pkv_valid;
+-    out->tensor_bytes    = bytes;
++    out->payload_bytes   = payload;
++    out->k_scale_bytes   = k_scales;
++    out->v_scale_bytes   = v_scales;
++    out->metadata_bytes  = metadata;
++    out->tensor_bytes    = payload + k_scales + v_scales + metadata;
++    out->group_size      = dm->pkv_mode == llama_model_diffusion_gemma::PKV_INT4_CANVAS256
++        ? (int32_t) DGKV_INT4_GROUP_SIZE : 0;
++    out->group_count     = (int32_t) dm->pkv_group_count;
+     return true;
+ }
+ 
+@@ -907,7 +1393,8 @@ bool llama_diffusion_pkv_get_tensor_info(const struct llama_model * model, int32
+     }
+     const ggml_tensor * key = dm->pkv_k[layer];
+     out->storage_type = dg_pkv_storage_type(key->type);
+-    out->n_channels   = (int32_t) key->ne[0];
++    out->n_channels   = (int32_t) (dm->pkv_mode == llama_model_diffusion_gemma::PKV_INT4_CANVAS256
++        ? key->ne[0] * 2 : key->ne[0]);
+     out->n_kv_heads   = (int32_t) key->ne[1];
+     out->tensor_bytes = ggml_nbytes(key) + ggml_nbytes(dm->pkv_v[layer]);
+     return true;
+@@ -923,10 +1410,46 @@ bool llama_diffusion_pkv_copy_head_f32(const struct llama_model * model, int32_t
+         return false;
+     }
+     const ggml_tensor * tensor = kind == LLAMA_DIFFUSION_PKV_KEY ? dm->pkv_k[layer] : dm->pkv_v[layer];
+-    if (!tensor || kv_head >= tensor->ne[1] || out_elements != (size_t) n_tokens * tensor->ne[0]) {
++    const int64_t channels = dm->pkv_mode == llama_model_diffusion_gemma::PKV_INT4_CANVAS256
++        ? tensor->ne[0] * 2 : tensor->ne[0];
++    if (!tensor || kv_head >= tensor->ne[1] || out_elements != (size_t) n_tokens * channels) {
+         return false;
+     }
+-    const int64_t channels = tensor->ne[0];
++    if (dm->pkv_mode == llama_model_diffusion_gemma::PKV_INT4_CANVAS256) {
++        const ggml_tensor * scales = kind == LLAMA_DIFFUSION_PKV_KEY
++            ? dm->pkv_k_scale[layer] : dm->pkv_v_scale[layer];
++        const int64_t packed_channels = tensor->ne[0];
++        std::vector<uint8_t> packed((size_t) packed_channels);
++        std::vector<ggml_fp16_t> channel_scales((size_t) channels);
++        int32_t loaded_group = -1;
++        for (int32_t token = 0; token < n_tokens; ++token) {
++            const int32_t position = token_start + token;
++            if ((size_t) position >= dm->pkv_token_group.size()) return false;
++            const int32_t group = dm->pkv_token_group[(size_t) position];
++            if (group < 0 || group >= dm->pkv_group_count) return false;
++            if (group != loaded_group) {
++                const size_t scale_offset = (size_t) group * scales->nb[2] +
++                                            (size_t) kv_head * scales->nb[1];
++                ggml_backend_tensor_get(scales, channel_scales.data(), scale_offset,
++                                        channel_scales.size() * sizeof(ggml_fp16_t));
++                loaded_group = group;
++            }
++            const size_t payload_offset = (size_t) position * tensor->nb[2] +
++                                          (size_t) kv_head * tensor->nb[1];
++            ggml_backend_tensor_get(tensor, packed.data(), payload_offset, packed.size());
++            for (int64_t pair = 0; pair < packed_channels; ++pair) {
++                const uint8_t byte = packed[(size_t) pair];
++                for (int lane = 0; lane < 2; ++lane) {
++                    const int64_t channel = pair * 2 + lane;
++                    const uint8_t nibble = (byte >> (lane * 4)) & 0x0f;
++                    const int value = nibble >= 8 ? (int) nibble - 16 : (int) nibble;
++                    out[(size_t) token * channels + channel] =
++                        (float) value * ggml_fp16_to_fp32(channel_scales[(size_t) channel]);
++                }
++            }
++        }
++        return true;
++    }
+     if (tensor->type == GGML_TYPE_F16) {
+         std::vector<ggml_fp16_t> row(channels);
+         for (int32_t token = 0; token < n_tokens; ++token) {
+@@ -947,6 +1470,57 @@ bool llama_diffusion_pkv_copy_head_f32(const struct llama_model * model, int32_t
+     return false;
+ }
+ 
++bool llama_diffusion_pkv_copy_head_reference_f32(const struct llama_model * model, int32_t layer,
++                                                  enum llama_diffusion_pkv_kind kind, int32_t kv_head,
++                                                  int32_t token_start, int32_t n_tokens, float * out,
++                                                  size_t out_elements) {
++    const auto * dm = dynamic_cast<const llama_model_diffusion_gemma *>(model);
++    if (!dm || dm->pkv_mode != llama_model_diffusion_gemma::PKV_INT4_CANVAS256 || !out ||
++        layer < 0 || layer >= (int) dm->pkv_k.size() || kv_head < 0 || token_start < 0 ||
++        n_tokens <= 0 || token_start + n_tokens > dm->pkv_valid) {
++        return false;
++    }
++    const int64_t channels = dm->hparams.n_embd_head_k(layer);
++    const int64_t heads = dm->hparams.n_head_kv(layer);
++    if (kv_head >= heads || out_elements != (size_t) n_tokens * channels) {
++        return false;
++    }
++    const auto & reference = kind == LLAMA_DIFFUSION_PKV_KEY
++        ? dm->pkv_reference_k[layer] : dm->pkv_reference_v[layer];
++    if (!dm->pkv_correctness_capture || reference.size() < (size_t) dm->pkv_valid * heads * channels) {
++        return false;
++    }
++    for (int32_t token = 0; token < n_tokens; ++token) {
++        const size_t src = (size_t) ((token_start + token) * heads + kv_head) * channels;
++        std::memcpy(out + (size_t) token * channels, reference.data() + src,
++                    (size_t) channels * sizeof(float));
++    }
++    return true;
++}
++
++bool llama_diffusion_pkv_copy_group_scales_f32(const struct llama_model * model, int32_t layer,
++                                                enum llama_diffusion_pkv_kind kind, int32_t group_id,
++                                                int32_t kv_head, float * out, size_t out_elements) {
++    const auto * dm = dynamic_cast<const llama_model_diffusion_gemma *>(model);
++    if (!dm || dm->pkv_mode != llama_model_diffusion_gemma::PKV_INT4_CANVAS256 || !out ||
++        layer < 0 || layer >= (int) dm->pkv_k.size() || group_id < 0 ||
++        group_id >= dm->pkv_group_count || kv_head < 0) {
++        return false;
++    }
++    const int64_t channels = dm->hparams.n_embd_head_k(layer);
++    const int64_t heads = dm->hparams.n_head_kv(layer);
++    if (kv_head >= heads || out_elements != (size_t) channels) {
++        return false;
++    }
++    const ggml_tensor * scales = kind == LLAMA_DIFFUSION_PKV_KEY
++        ? dm->pkv_k_scale[layer] : dm->pkv_v_scale[layer];
++    std::vector<ggml_fp16_t> values((size_t) channels);
++    const size_t offset = (size_t) group_id * scales->nb[2] + (size_t) kv_head * scales->nb[1];
++    ggml_backend_tensor_get(scales, values.data(), offset, values.size() * sizeof(ggml_fp16_t));
++    ggml_fp16_to_fp32_row(values.data(), out, channels);
++    return true;
++}
++
+ // Public API: select the prompt-KV-caching phase for the next llama_decode (no-op otherwise). UNIFIED =
+ // no-cache forward; PREFILL writes the prompt K,V store chunk at off (P = whole-prompt length, sizes the
+ // store); DECODE reads it. The store itself is allocated lazily from the PREFILL graph (type follows FA).
+diff --git a/src/models/gemma4-common.h b/src/models/gemma4-common.h
+index 9a6f4ddd5..74121f48b 100644
+--- a/src/models/gemma4-common.h
++++ b/src/models/gemma4-common.h
+@@ -34,7 +34,8 @@ static inline ggml_tensor * gemma4_build_q(
+ // (Gemma-4 global layers). Mirrors gemma4.cpp's K/V block.
+ static inline llm_graph_qkv gemma4_build_kv(
+         const llm_graph_context & g, const llama_model & model,
+-        ggml_tensor * cur, ggml_tensor * inp_pos, int il) {
++        ggml_tensor * cur, ggml_tensor * inp_pos, int il,
++        ggml_tensor ** k_pre_rope = nullptr) {
+     const auto & hp = g.hparams;
+     const int64_t n_embd_head = hp.n_embd_head_k(il);
+     const int64_t n_head_kv   = hp.n_head_kv(il);
+@@ -58,6 +59,10 @@ static inline llm_graph_qkv gemma4_build_kv(
+     g.cb(Kcur, "Kcur_normed", il);
+     g.cb(Vcur, "Vcur_normed", il);
+ 
++    if (k_pre_rope != nullptr) {
++        *k_pre_rope = Kcur;
++    }
++
+     Kcur = ggml_rope_ext(g.ctx0, Kcur, inp_pos, freq_factors, n_rot_l, g.rope_type, g.n_ctx_orig,
+                          freq_base_l, freq_scale_l, g.ext_factor, g.attn_factor, g.beta_fast, g.beta_slow);
+     g.cb(Kcur, "Kcur_pos", il);
+diff --git a/src/models/models.h b/src/models/models.h
+index 8faeeb4cd..b67c2217d 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -911,13 +911,34 @@ struct llama_model_diffusion_gemma : public llama_model_base {
+     // Store is device-resident (in pkv_buf/pkv_ctx), allocated lazily from the PREFILL graph; element type
+     // follows flash-attn (F16 under FA - precision-neutral since FA casts K,V to F16 anyway - else F32).
+     enum pkv_phase_t { PKV_UNIFIED = 0, PKV_PREFILL = 1, PKV_DECODE = 2 };
++    enum pkv_mode_t { PKV_STANDARD_F16 = 0, PKV_INT4_CANVAS256 = 1 };
+     mutable pkv_phase_t pkv_phase = PKV_UNIFIED;
++    mutable pkv_mode_t  pkv_mode  = PKV_STANDARD_F16;
+     mutable int64_t     pkv_P     = 0;   // prompt length of the current block
+     mutable int64_t     pkv_prefill_off = 0;   // PREFILL: global start position of the current prompt chunk
+     mutable int64_t     pkv_cap   = 0;   // allocated capacity (max P) of the store
+     mutable int64_t     pkv_valid = 0;   // causal tokens written and committed after synchronize
+     mutable std::vector<ggml_tensor *> pkv_k;   // per layer [n_embd_head_k(il), n_head_kv(il), pkv_cap]
+     mutable std::vector<ggml_tensor *> pkv_v;
++    // INT4_CANVAS256 uses byte tensors containing two signed nibbles per byte, separate F16
++    // per-channel K/V scales, explicit five-field group metadata, and a 256-token F16 staging
++    // group.  Reads unpack the authoritative byte payload and gather the matching scale inside
++    // the graph.  Reference mirrors exist only during an explicitly enabled correctness warmup.
++    mutable std::vector<ggml_tensor *> pkv_k_scale;
++    mutable std::vector<ggml_tensor *> pkv_v_scale;
++    mutable std::vector<ggml_tensor *> pkv_stage_k;
++    mutable std::vector<ggml_tensor *> pkv_stage_v;
++    mutable ggml_tensor              * pkv_group_meta = nullptr;
++    mutable std::vector<std::vector<float>> pkv_reference_k;
++    mutable std::vector<std::vector<float>> pkv_reference_v;
++    mutable std::vector<int32_t> pkv_token_group;
++    mutable int64_t pkv_group_count = 0;
++    mutable int64_t pkv_group_cap   = 0;
++    mutable int64_t pkv_stage_start = -1;
++    mutable int64_t pkv_stage_len   = 0;
++    mutable int64_t pkv_last_commit_us = 0;
++    mutable bool    pkv_attention_probe = false;
++    mutable bool    pkv_correctness_capture = false;
+     mutable ggml_context        * pkv_ctx = nullptr;
+     mutable ggml_backend_buffer_t pkv_buf = nullptr;
+ 

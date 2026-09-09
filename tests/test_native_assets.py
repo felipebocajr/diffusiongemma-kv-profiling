@@ -12,6 +12,9 @@ def test_native_core_and_runner_assets_are_versioned() -> None:
     runner_patch = (PROJECT_ROOT / "patches" / "0002-dgkv-native-runners.patch").read_text(
         encoding="utf-8"
     )
+    int4_patch = (PROJECT_ROOT / "patches" / "0003-dgkv-int4-canvas256.patch").read_text(
+        encoding="utf-8"
+    )
     profiler = (PROJECT_ROOT / "native" / "dgkv-profiler.cpp").read_text(encoding="utf-8")
     memory = (PROJECT_ROOT / "native" / "dgkv-memory.cpp").read_text(encoding="utf-8")
 
@@ -20,11 +23,23 @@ def test_native_core_and_runner_assets_are_versioned() -> None:
     assert "llama_diffusion_pkv_copy_head_f32" in core_patch
     assert "llama-dgkv-profiler" in runner_patch
     assert "llama-dgkv-memory" in runner_patch
+    assert "PKV_INT4_CANVAS256" in int4_patch
+    assert "GGML_TYPE_I8" in int4_patch
+    assert "k_pre_rope" in int4_patch
+    assert "pkv_group_meta" in int4_patch
+    assert "DGKV_INT4_GROUP_SIZE = 256" in int4_patch
+    assert "ggml_get_rows" in int4_patch
+    assert "pkv_token_group" in int4_patch
+    assert "GGML_TYPE_I8 && src1->type == GGML_TYPE_F32" in int4_patch
+    assert "pkv_host_k" not in int4_patch
     assert "causal_append" in profiler
     assert "LLAMA_DIFFUSION_PKV_KEY" in profiler
     assert "trim_canvas" in profiler
     assert "llama_model_size" in memory
     assert "ggml_nbytes" in memory
+    assert "payload_int4_bytes" in memory
+    assert "model_state_bytes" in memory
+    assert "group_size\\\": 256" in memory
 
 
 def test_native_profiler_hard_codes_the_experiment_boundary() -> None:
@@ -42,5 +57,10 @@ def test_native_profiler_hard_codes_the_experiment_boundary() -> None:
         "eb.gpu_sample_reduce = false",
         "refusing to append it",
         '"remaining_canvases"',
+        "LLAMA_DIFFUSION_PKV_INT4_CANVAS256",
+        "llama_diffusion_pkv_copy_head_reference_f32",
+        "llama_diffusion_pkv_set_correctness_capture",
+        "llama_synchronize(context)",
+        "refinement_and_commits",
     ):
         assert required in profiler

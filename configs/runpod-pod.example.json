@@ -15,5 +15,5 @@
     "UV_CACHE_DIR": "/workspace/cache/uv",
     "PYTHONUNBUFFERED": "1"
   },
-  "image": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling:sha-2b3988a"
+  "image": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:REPLACE_WITH_VERIFIED_DIGEST"
 }

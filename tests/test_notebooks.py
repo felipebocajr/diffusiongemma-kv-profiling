@@ -10,7 +10,11 @@ PROJECT_ROOT = Path(__file__).parents[1]
 
 @pytest.mark.parametrize(
     "notebook_name",
-    ["01_kv_cache_profiling.ipynb", "02_memory_composition.ipynb"],
+    [
+        "01_kv_cache_profiling.ipynb",
+        "02_memory_composition.ipynb",
+        "03_int4_canvas256_experiment.ipynb",
+    ],
 )
 def test_notebook_is_valid_json_with_compilable_code(notebook_name: str) -> None:
     path = PROJECT_ROOT / "notebooks" / notebook_name

@@ -23,7 +23,7 @@ if ! pgrep -x sshd >/dev/null 2>&1; then
 fi
 
 mkdir -p "${DGKV_WORKSPACE}" "${DGKV_WORKSPACE}/outputs"
-rsync --archive --ignore-existing \
+rsync --archive \
   --exclude '.git/' \
   --exclude '.venv/' \
   --exclude 'venv/' \

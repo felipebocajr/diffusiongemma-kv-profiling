@@ -21,18 +21,17 @@ RUN apt-get update \
     && python3 -m pip install --disable-pip-version-check --no-cache-dir 'uv==0.11.7'
 
 WORKDIR /opt/dgkv
-COPY pyproject.toml README.md LICENSE .python-version ./
+COPY pyproject.toml uv.lock README.md LICENSE .python-version ./
 COPY src ./src
 ENV VIRTUAL_ENV=/opt/dgkv/venv \
     PATH=/opt/dgkv/venv/bin:${PATH}
 RUN uv venv --system-site-packages --python python3 /opt/dgkv/venv \
-    && uv sync --project /opt/dgkv --active --extra dev --extra notebook
+    && uv sync --project /opt/dgkv --active --locked --extra dev --extra notebook
 
 COPY . .
 ENV DGKV_SOURCE=/opt/dgkv \
     DGKV_WORKSPACE=/workspace/diffusiongemma-kv-profiling \
     DGKV_NATIVE_BUILD=/opt/dgkv/native/build-dgkv \
-    DGKV_RUN_NATIVE=1 \
     JUPYTER_PATH=/opt/dgkv/venv/share/jupyter \
     PYTHONUNBUFFERED=1
 

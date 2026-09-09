@@ -79,3 +79,15 @@ def test_cli_has_no_aws_or_s3_command() -> None:
     help_text = parser.format_help().lower()
     assert "s3" not in help_text
     assert "aws" not in help_text
+
+
+def test_cli_exposes_fixed_quantization_modes_without_group_size_flag() -> None:
+    parser = cli.build_parser()
+    quantize = parser.parse_args(
+        ["quantize", "--native-bin", "/tmp/native", "--model", "/tmp/model"]
+    )
+    memory = parser.parse_args(["memory", "--cache-mode", "int4_canvas256"])
+
+    assert quantize.command == "quantize"
+    assert memory.cache_mode == "int4_canvas256"
+    assert "--group-size" not in parser.format_help()

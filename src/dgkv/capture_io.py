@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -81,6 +81,21 @@ def atomic_write_npy(path: Path, values: np.ndarray) -> None:
         temp_name = handle.name
     try:
         np.save(temp_name, values, allow_pickle=False)
+        os.replace(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def atomic_write_npz(path: Path, values: Mapping[str, np.ndarray]) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        prefix=f".{path.name}.", suffix=".npz", dir=path.parent, delete=False
+    ) as handle:
+        temp_name = handle.name
+    try:
+        np.savez_compressed(temp_name, **values)
         os.replace(temp_name, path)
     finally:
         if os.path.exists(temp_name):
