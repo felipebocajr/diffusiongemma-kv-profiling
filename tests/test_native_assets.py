@@ -64,3 +64,12 @@ def test_native_profiler_hard_codes_the_experiment_boundary() -> None:
         "refinement_and_commits",
     ):
         assert required in profiler
+
+
+def test_native_build_validates_and_applies_incremental_patches_in_one_loop() -> None:
+    build_script = (PROJECT_ROOT / "scripts" / "build_native.sh").read_text(encoding="utf-8")
+
+    assert build_script.count('for patch in "${PATCHES[@]}"; do') == 1
+    check_index = build_script.index('git -C "${LLAMA_ROOT}" apply --check "${patch}"')
+    apply_index = build_script.index('git -C "${LLAMA_ROOT}" apply "${patch}"')
+    assert check_index < apply_index

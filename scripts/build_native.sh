@@ -78,9 +78,9 @@ if (( ${#PATCHES[@]} == 0 )); then
   exit 2
 fi
 for patch in "${PATCHES[@]}"; do
+  # The series is incremental: validate each patch against the tree produced
+  # by its predecessors, then apply it before checking the next patch.
   git -C "${LLAMA_ROOT}" apply --check "${patch}"
-done
-for patch in "${PATCHES[@]}"; do
   git -C "${LLAMA_ROOT}" apply "${patch}"
 done
 install -m 0644 "${PROJECT_ROOT}/native/dgkv-profiler.cpp" "${LLAMA_ROOT}/examples/diffusion/dgkv-profiler.cpp"
