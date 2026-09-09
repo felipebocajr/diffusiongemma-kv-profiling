@@ -44,4 +44,4 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=ON \
             -DLLAMA_BUILD_TESTS=OFF \
             -DCMAKE_BUILD_TYPE=Release
-          cmake --build /tmp/llama.cpp/build-dgkv-cpu --parallel --target llama-dgkv-profiler llama-dgkv-memory
+          cmake --build /tmp/llama.cpp/build-dgkv-cpu --parallel 2 --target llama-dgkv-profiler llama-dgkv-memory
