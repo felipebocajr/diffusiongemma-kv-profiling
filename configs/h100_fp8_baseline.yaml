@@ -1,0 +1,43 @@
+schema_version: 1
+phase: h100_fp8_baseline
+
+model:
+  source_repository: google/diffusiongemma-26B-A4B-it
+  repository: RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic
+  revision: 3b3dae4697494da5a290e9c0461954449e76c4f5
+  quantization_method: compressed-tensors
+  weight_bits: 8
+  activation_bits: 8
+  activation_dynamic: true
+
+runtime:
+  engine: vllm
+  version: 0.24.0
+  revision: ee0da84ab9e04ac7610e28580af62c365e898389
+  cuda_architecture: 90
+  gpu_name_contains: H100
+  tensor_parallel_size: 1
+  max_num_seqs: 1
+  max_model_len: 5120
+  gpu_memory_utilization: 0.85
+  attention_backend: FLASH_ATTN
+  flash_attn_version: 4
+  sampling_device: cuda
+  cpu_offload_gb: 0
+
+generation:
+  seed: 42
+  batch_size: 1
+  input_tokens: 4096
+  output_tokens: 1024
+  canvas_length: 256
+  max_denoising_steps: 48
+  diffusion_sampler: entropy_bound
+  diffusion_entropy_bound: 0.1
+  temperature: 0.0
+  ignore_eos: true
+  warmup_runs: 1
+  measurement_runs: 3
+  prompt_seed: >-
+    Diffusion language models refine fixed token canvases in parallel while a
+    persistent causal prefix supplies reusable context for every denoising step.

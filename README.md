@@ -1,6 +1,29 @@
-# DiffusionGemma canvas-aligned INT4 KV-cache experiment
+# DiffusionGemma H100/FP8 persistent KV-cache experiment
 
-This repository contains the original persistent-cache profiler plus a reproducible comparison of `STANDARD_F16` against `INT4_CANVAS256` for the **persistent causal encoder KV cache** of [`unsloth/diffusiongemma-26B-A4B-it-GGUF`](https://huggingface.co/unsloth/diffusiongemma-26B-A4B-it-GGUF), using its pinned `Q8_0` GGUF weights.
+The main experiment is migrating to one H100, a pinned FP8 DiffusionGemma checkpoint, vLLM, FlashAttention-4, and GPU sampling. It will compare `KV_F16` against the project-specific `INT4_CANVAS256` format for the persistent causal encoder cache. The A100/Q8_0/llama.cpp implementation remains in place as a preliminary result while the new path is validated.
+
+## Phase 0: unmodified FP8 baseline
+
+The first gate deliberately contains no custom INT4 code. Its purpose is to establish that the pinned upstream stack reaches the expected performance order of magnitude before kernel work begins.
+
+- model: `RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic` at the revision in [`configs/h100_fp8_baseline.yaml`](configs/h100_fp8_baseline.yaml);
+- runtime: vLLM `0.24.0`, H100 (`sm_90`), explicit `FLASH_ATTN` with FA4;
+- workload: one fixed 4,096-token input, one excluded warmup, then three measured 1,024-token requests;
+- outputs: resolved model/backend/cache metadata, per-run observed TPS, aggregate GPU utilization, token hashes, and checksums.
+
+The image build is manual through **Publish H100 FP8 baseline image**. It uses [`docker/h100-fp8-baseline.Dockerfile`](docker/h100-fp8-baseline.Dockerfile), starts only a shell, and does not launch inference. After publishing, run the baseline explicitly inside an authorized H100 environment:
+
+```bash
+export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'
+export DGKV_SOURCE_COMMIT='<full 40-character commit>'
+./scripts/run_h100_fp8_baseline.sh
+```
+
+Nothing in this Phase 0 path creates, starts, stops, or terminates a Pod.
+
+## Preliminary A100/Q8_0 implementation
+
+The original profiler compares `STANDARD_F16` against `INT4_CANVAS256` for the **persistent causal encoder KV cache** of [`unsloth/diffusiongemma-26B-A4B-it-GGUF`](https://huggingface.co/unsloth/diffusiongemma-26B-A4B-it-GGUF), using its pinned `Q8_0` GGUF weights. It is retained for provenance, not as the control for the H100 experiment.
 
 Repository preparation and image publication happen before any GPU allocation. Nothing here creates or starts a Pod, downloads the model automatically, changes cloud storage, or sends results elsewhere. Native execution requires an explicit command; notebooks additionally require `DGKV_RUN_NATIVE=1`.
 
