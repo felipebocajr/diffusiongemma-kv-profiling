@@ -1,6 +1,11 @@
 name: Publish H100 FP8 baseline image
 
 on:
+  # Bootstrap builds can be requested from an unmerged experiment commit.
+  # workflow_dispatch becomes the normal path once this workflow reaches main.
+  push:
+    tags:
+      - "build-h100-fp8-*"
   workflow_dispatch:
 
 permissions:
