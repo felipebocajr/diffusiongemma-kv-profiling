@@ -152,3 +152,23 @@ def test_baseline_shell_script_never_manages_runpod_infrastructure() -> None:
     assert "runpodctl" not in source
     assert "create-pod" not in source
     assert "DGKV_IMAGE_REFERENCE" in source
+
+
+def test_h100_container_enables_ssh_but_never_starts_inference() -> None:
+    root = Path(__file__).parents[1]
+    dockerfile = (root / "docker" / "h100-fp8-baseline.Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    entrypoint = (root / "docker" / "start-h100-fp8-baseline.sh").read_text(
+        encoding="utf-8"
+    )
+
+    assert "openssh-server" in dockerfile
+    assert "EXPOSE 22" in dockerfile
+    assert 'CMD ["sleep", "infinity"]' in dockerfile
+    assert "PUBLIC_KEY" in entrypoint
+    assert "ssh-keygen -A" in entrypoint
+    assert "/usr/sbin/sshd" in entrypoint
+    assert 'exec "$@"' in entrypoint
+    assert "python -m dgkv.baseline" not in entrypoint
+    assert "run_h100_fp8_baseline.sh" not in entrypoint

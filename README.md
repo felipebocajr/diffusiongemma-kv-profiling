@@ -11,7 +11,7 @@ The first gate deliberately contains no custom INT4 code. Its purpose is to esta
 - workload: one fixed 4,096-token input, one excluded warmup, then three measured 1,024-token requests;
 - outputs: resolved model/backend/cache metadata, per-run observed TPS, aggregate GPU utilization, token hashes, and checksums.
 
-The image build is manual through **Publish H100 FP8 baseline image**. It uses [`docker/h100-fp8-baseline.Dockerfile`](docker/h100-fp8-baseline.Dockerfile), starts only a shell, and does not launch inference. After publishing, run the baseline explicitly inside an authorized H100 environment:
+The image build is manual through **Publish H100 FP8 baseline image**. It uses [`docker/h100-fp8-baseline.Dockerfile`](docker/h100-fp8-baseline.Dockerfile), starts SSH plus an idle foreground process, and does not launch inference. After publishing, run the baseline explicitly inside an authorized H100 environment:
 
 ```bash
 export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'

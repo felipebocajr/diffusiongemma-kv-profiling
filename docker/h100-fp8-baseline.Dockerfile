@@ -10,15 +10,24 @@ WORKDIR /opt/dgkv
 COPY src ./src
 COPY configs/h100_fp8_baseline.yaml ./configs/h100_fp8_baseline.yaml
 COPY scripts/run_h100_fp8_baseline.sh ./scripts/run_h100_fp8_baseline.sh
+COPY docker/start-h100-fp8-baseline.sh ./docker/start-h100-fp8-baseline.sh
 
 ENV DGKV_SOURCE_COMMIT="${DGKV_SOURCE_COMMIT}" \
     PYTHONPATH=/opt/dgkv/src \
     PYTHONUNBUFFERED=1
 
-RUN python -c "from importlib.metadata import version; assert version('vllm') == '0.24.0'; import pynvml, yaml" \
-    && chmod 0755 /opt/dgkv/scripts/run_h100_fp8_baseline.sh
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /run/sshd \
+    && python -c "from importlib.metadata import version; assert version('vllm') == '0.24.0'; import pynvml, yaml" \
+    && chmod 0755 \
+        /opt/dgkv/scripts/run_h100_fp8_baseline.sh \
+        /opt/dgkv/docker/start-h100-fp8-baseline.sh
 
 WORKDIR /workspace/diffusiongemma-kv-profiling
-# Starting the container opens a shell only. Inference always requires the
-# explicit run_h100_fp8_baseline.sh command.
-ENTRYPOINT ["/bin/bash"]
+EXPOSE 22
+# The entrypoint enables SSH and then keeps the Pod reachable. It never starts
+# inference; the baseline still requires an explicit command after login.
+ENTRYPOINT ["/opt/dgkv/docker/start-h100-fp8-baseline.sh"]
+CMD ["sleep", "infinity"]
