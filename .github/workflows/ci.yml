@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "experiment/**"]
   pull_request:
     branches: [main]
 
@@ -18,7 +18,7 @@ jobs:
         with:
           version: "0.11.7"
           python-version: "3.11"
-      - run: uv sync --extra dev --extra notebook
+      - run: uv sync --locked --extra dev --extra notebook
       - run: uv run ruff check .
       - run: uv run pytest
 
@@ -44,4 +44,4 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=ON \
             -DLLAMA_BUILD_TESTS=OFF \
             -DCMAKE_BUILD_TYPE=Release
-          cmake --build /tmp/llama.cpp/build-dgkv-cpu --parallel --target llama-dgkv-profiler llama-dgkv-memory
+          cmake --build /tmp/llama.cpp/build-dgkv-cpu --parallel 2 --target llama-dgkv-profiler llama-dgkv-memory

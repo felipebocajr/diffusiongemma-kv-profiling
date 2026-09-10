@@ -13,7 +13,8 @@
     "HF_HOME": "/workspace/cache/huggingface",
     "HF_HUB_CACHE": "/workspace/cache/huggingface/hub",
     "UV_CACHE_DIR": "/workspace/cache/uv",
-    "PYTHONUNBUFFERED": "1"
+    "PYTHONUNBUFFERED": "1",
+    "DGKV_IMAGE_REFERENCE": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:REPLACE_WITH_VERIFIED_DIGEST"
   },
-  "image": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling:sha-2b3988a"
+  "image": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:REPLACE_WITH_VERIFIED_DIGEST"
 }

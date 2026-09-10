@@ -8,7 +8,14 @@ from typing import Any
 
 import yaml
 
-from .constants import CANVAS_COUNT, CANVAS_LENGTH, FIXED_PROMPT, SEED
+from .constants import (
+    CACHE_MODES,
+    CANVAS_COUNT,
+    CANVAS_LENGTH,
+    FIXED_PROMPT,
+    QUANT_GROUP_SIZE,
+    SEED,
+)
 
 
 class ConfigError(ValueError):
@@ -24,6 +31,8 @@ class ProfileConfig:
     flash_attention: bool
     kv_cache: str
     max_denoising_steps: int
+    quant_group_size: int
+    cache_modes: tuple[str, ...]
 
 
 def _as_bool(value: object, field: str) -> bool:
@@ -35,6 +44,7 @@ def _as_bool(value: object, field: str) -> bool:
 def load_profile_config(path: Path) -> ProfileConfig:
     raw: dict[str, Any] = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
     profile = raw.get("profile", raw)
+    quantization = raw.get("quantization", {})
     config = ProfileConfig(
         prompt=str(profile.get("prompt", FIXED_PROMPT)),
         seed=int(profile.get("seed", SEED)),
@@ -43,11 +53,21 @@ def load_profile_config(path: Path) -> ProfileConfig:
         flash_attention=_as_bool(profile.get("flash_attention", True), "flash_attention"),
         kv_cache=str(profile.get("kv_cache", "on")),
         max_denoising_steps=int(profile.get("max_denoising_steps", 48)),
+        quant_group_size=int(quantization.get("group_size", QUANT_GROUP_SIZE)),
+        cache_modes=tuple(str(mode) for mode in quantization.get("cache_modes", CACHE_MODES)),
     )
     if config.canvas_count != CANVAS_COUNT or config.canvas_length != CANVAS_LENGTH:
         raise ConfigError("this experiment is fixed to four 256-token canvases")
+    if config.seed != SEED:
+        raise ConfigError("this experiment is fixed to seed 42")
+    if config.prompt != FIXED_PROMPT:
+        raise ConfigError("this experiment requires the versioned fixed prompt")
     if not config.flash_attention or config.kv_cache != "on":
         raise ConfigError("persistent unquantized F16 KV requires Flash Attention and cache=on")
     if config.max_denoising_steps != 48:
         raise ConfigError("the experiment uses the official 48 Entropy-Bound maximum steps")
+    if config.quant_group_size != QUANT_GROUP_SIZE:
+        raise ConfigError("INT4_CANVAS256 requires group_size=256")
+    if config.cache_modes != CACHE_MODES:
+        raise ConfigError("cache modes must be STANDARD_F16 followed by INT4_CANVAS256")
     return config

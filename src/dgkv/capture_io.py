@@ -87,6 +87,21 @@ def atomic_write_npy(path: Path, values: np.ndarray) -> None:
             os.unlink(temp_name)
 
 
+def atomic_write_npz(path: Path, arrays: dict[str, np.ndarray]) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        prefix=f".{path.name}.", suffix=".npz", dir=path.parent, delete=False
+    ) as handle:
+        temp_name = handle.name
+    try:
+        np.savez_compressed(temp_name, **arrays)
+        os.replace(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
 def sha256_file(path: Path) -> str:
     digest = sha256()
     with Path(path).open("rb") as handle:

@@ -10,7 +10,11 @@ PROJECT_ROOT = Path(__file__).parents[1]
 
 @pytest.mark.parametrize(
     "notebook_name",
-    ["01_kv_cache_profiling.ipynb", "02_memory_composition.ipynb"],
+    [
+        "01_kv_cache_profiling.ipynb",
+        "02_memory_composition.ipynb",
+        "03_int4_canvas256_experiment.ipynb",
+    ],
 )
 def test_notebook_is_valid_json_with_compilable_code(notebook_name: str) -> None:
     path = PROJECT_ROOT / "notebooks" / notebook_name
@@ -32,7 +36,6 @@ def test_notebooks_keep_native_execution_opt_in_and_contain_no_aws_logic() -> No
         lowered = source.lower()
         assert "dgkv_run_native" in lowered
         assert "subprocess.run" in source
-        assert '"-m"' in source
-        assert '"dgkv"' in source
+        assert ('"-m"' in source and '"dgkv"' in source) or "run_quant_experiment.sh" in source
         assert "s3" not in lowered
         assert "aws" not in lowered

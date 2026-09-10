@@ -3,10 +3,6 @@ name: Publish private RunPod image
 on:
   workflow_dispatch:
     inputs:
-      cuda_architectures:
-        description: "CUDA architecture(s) for the prebuilt native binaries (A100 = 80)"
-        required: true
-        default: "80"
       native_build_jobs:
         description: "Maximum concurrent native compiler jobs"
         required: true
@@ -46,14 +42,44 @@ jobs:
         with:
           images: ${{ env.IMAGE_NAME }}
           tags: |
-            type=sha,prefix=sha-
+            type=raw,value=sha-${{ github.sha }}
             type=raw,value=latest
       - uses: docker/build-push-action@v6
+        id: build
         with:
           context: .
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
           build-args: |
-            DGKV_CUDA_ARCHITECTURES=${{ inputs.cuda_architectures }}
+            DGKV_CUDA_ARCHITECTURES=80
             DGKV_NATIVE_BUILD_JOBS=${{ inputs.native_build_jobs }}
+            DGKV_SOURCE_COMMIT=${{ github.sha }}
+      - name: Verify immutable image and sm_80 binaries
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+          docker pull "${IMAGE_NAME}@${IMAGE_DIGEST}"
+          docker run --rm --entrypoint bash "${IMAGE_NAME}@${IMAGE_DIGEST}" -lc '
+            test -x /opt/dgkv/native/build-dgkv/bin/llama-dgkv-profiler
+            test -x /opt/dgkv/native/build-dgkv/bin/llama-dgkv-memory
+            cuobjdump --list-elf /opt/dgkv/native/build-dgkv/bin/libggml-cuda.so | grep -q sm_80
+          '
+          printf '{"image":"%s","commit":"%s","digest":"%s","cuda_architecture":"sm_80"}\n' \
+            "${IMAGE_NAME}" "${GITHUB_SHA}" "${IMAGE_DIGEST}" > image-digest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-digest-${{ github.sha }}
+          path: image-digest.json
+          if-no-files-found: error
+      - name: Publish digest in workflow summary
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo '### Immutable A100 image'
+            echo
+            echo '`'"${IMAGE_NAME}@${IMAGE_DIGEST}"'`'
+          } >> "${GITHUB_STEP_SUMMARY}"

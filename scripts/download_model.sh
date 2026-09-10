@@ -26,12 +26,14 @@ with open(sys.argv[1], encoding="utf-8") as handle:
 print(model["repository"])
 print(model["revision"])
 print(model["filename"])
+print(model["sha256"])
 PY
 )
 
 REPOSITORY="${MODEL_INFO[0]}"
 REVISION="${MODEL_INFO[1]}"
 FILENAME="${MODEL_INFO[2]}"
+EXPECTED_SHA256="${MODEL_INFO[3]}"
 mkdir -p "${MODEL_ROOT}"
 
 "${HF_CLI[@]}" download "${REPOSITORY}" "${FILENAME}" \
@@ -43,4 +45,5 @@ if [[ ! -s "${MODEL_PATH}" ]]; then
   echo "Expected model was not downloaded: ${MODEL_PATH}" >&2
   exit 1
 fi
+printf '%s  %s\n' "${EXPECTED_SHA256}" "${MODEL_PATH}" | sha256sum --check
 sha256sum "${MODEL_PATH}" | tee "${MODEL_PATH}.sha256"

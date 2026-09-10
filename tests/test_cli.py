@@ -79,3 +79,47 @@ def test_cli_has_no_aws_or_s3_command() -> None:
     help_text = parser.format_help().lower()
     assert "s3" not in help_text
     assert "aws" not in help_text
+
+
+def test_cli_exposes_fixed_quantization_modes_without_group_size_flag() -> None:
+    parser = cli.build_parser()
+    quantize = parser.parse_args(
+        ["quantize", "--native-bin", "/tmp/native", "--model", "/tmp/model"]
+    )
+    memory = parser.parse_args(["memory", "--cache-mode", "int4_canvas256"])
+
+    assert quantize.command == "quantize"
+    assert memory.cache_mode == "int4_canvas256"
+    assert "--group-size" not in parser.format_help()
+
+
+def test_environment_cli_records_explicit_immutable_inputs(monkeypatch, tmp_path) -> None:
+    received: dict[str, object] = {}
+
+    def fake_write(model, output_root, image_reference=None, source_commit=None):
+        received.update(
+            model=model,
+            output_root=output_root,
+            image_reference=image_reference,
+            source_commit=source_commit,
+        )
+        return output_root / "results" / "environment_manifest.json"
+
+    monkeypatch.setattr(cli, "write_environment_manifest", fake_write)
+    cli.main(
+        [
+            "environment",
+            "--model",
+            str(tmp_path / "model.gguf"),
+            "--output-root",
+            str(tmp_path / "outputs"),
+            "--image-reference",
+            "ghcr.io/example/image@sha256:" + "a" * 64,
+            "--source-commit",
+            "b" * 40,
+        ]
+    )
+
+    assert received["model"] == tmp_path / "model.gguf"
+    assert received["output_root"] == (tmp_path / "outputs").resolve()
+    assert received["source_commit"] == "b" * 40

@@ -1,8 +1,14 @@
-# DiffusionGemma persistent KV-cache profiling
+# DiffusionGemma canvas-aligned INT4 KV-cache experiment
 
-This repository is a reproducible, GPU-only experiment for profiling the **persistent causal encoder KV cache** of [`unsloth/diffusiongemma-26B-A4B-it-GGUF`](https://huggingface.co/unsloth/diffusiongemma-26B-A4B-it-GGUF), using its `Q8_0` GGUF weights.
+This repository contains the original persistent-cache profiler plus a reproducible comparison of `STANDARD_F16` against `INT4_CANVAS256` for the **persistent causal encoder KV cache** of [`unsloth/diffusiongemma-26B-A4B-it-GGUF`](https://huggingface.co/unsloth/diffusiongemma-26B-A4B-it-GGUF), using its pinned `Q8_0` GGUF weights.
 
-It is intentionally prepared for a later manual RunPod deployment. It does **not** create a pod, download the model, create cloud storage, or send results anywhere on its own. Results remain on the pod until they are packed and retrieved over SSH.
+Repository preparation and image publication happen before any GPU allocation. Nothing here creates or starts a Pod, downloads the model automatically, changes cloud storage, or sends results elsewhere. Native execution requires an explicit command; notebooks additionally require `DGKV_RUN_NATIVE=1`.
+
+## INT4 cache contract
+
+`INT4_CANVAS256` stores normalized K before RoPE and V directly. Values use symmetric signed INT4 in `[-7, 7]`, packed two per byte, with separate F16 per-channel K and V scales. Prompt groups are contiguous chunks of at most 256 tokens; each finalized canvas is one separate 256-token group. Explicit metadata stores group ID, start offset, valid length, K scale index, V scale index, the token-to-group mapping, and original token positions.
+
+Committed groups are immutable. The active denoiser canvas remains graph-local and is never written into the persistent cache. The correctness-first ggml read path consumes the authoritative device-resident packed bytes and scales, gathers scales through the explicit token-to-group map, and applies RoPE to K using the persisted original token positions before attention. Timed runs retain no F32 cache mirror. The native boundary rejects group sizes other than 256, and no `--group-size` option exists.
 
 ## What is measured
 
@@ -13,7 +19,7 @@ The native instrumented runner captures only the K and V tensors that are commit
 
 It never exports the transient denoiser K/V used during Entropy-Bound refinement. A capture is rejected unless it is marked as a causal-prefill append, batch 0, KV head 0, and F16 cache storage.
 
-The five non-cumulative cache slices are `prompt`, `canvas_1`, `canvas_2`, `canvas_3`, and `remaining_canvases` (canvas 4). The fixed prompt, seed 42, four 256-token canvases, Flash Attention, and the official 48 maximum refinement steps are pinned in [`configs/profile.yaml`](configs/profile.yaml).
+The five non-cumulative cache slices are `prompt`, `canvas_1`, `canvas_2`, `canvas_3`, and `remaining_canvases` (canvas 4). The fixed prompt, seed 42, four 256-token canvases, Flash Attention, the official 48 maximum refinement steps, and model SHA-256 are pinned in [`configs/profile.yaml`](configs/profile.yaml).
 
 The two inspected layers are:
 
@@ -26,29 +32,31 @@ For each slice, the analysis produces one horizontal four-panel 3D surface figur
 
 Per-slice CSVs report median, p99, p99.9, maximum absolute value, rank, and top-5%-outlier membership for every channel, layer, and K/V tensor. An adjacent-slice transition report makes changes in the top-5% channel sets directly inspectable.
 
-The independent memory experiment measures two components only: loaded quantized tensor payload (`llama_model_size`) and full unquantized F16 persistent-KV tensor storage (`ggml_nbytes`) at 1K, 16K, 64K, and 128K context capacities. It excludes activations, CUDA workspaces, allocator overhead, and fragmentation.
+The new memory experiment reserves actual `INT4_CANVAS256` cache capacity at 1K, 16K, 64K, and 128K tokens. It does not use a 128K prompt or benchmark. `ggml_nbytes` measures packed payload, K scales, V scales, explicit read-path metadata, and their exact KV total; the report also records weights and total model state. The comparison reuses the archived F16 result in [`references/memory_runtime_f16_20260827.json`](references/memory_runtime_f16_20260827.json), pinned by SHA-256 `bf55c0a5002ef5205aa586079b798c567b483977267ccc04ad17bd6185859e6b`. Activations, F16 quantization staging, CUDA workspaces, fragmentation, and allocator overhead remain outside the accounting boundary.
 
 ## Repository layout
 
 ```text
 configs/       pinned model, experiment, and future-pod configuration
 patches/       patches applied to the pinned DiffusionGemma llama.cpp fork
-native/         two versioned C++ runners injected into the fork only during the future build
+native/         two versioned C++ runners injected into the fork during the image build
 src/dgkv/      validation, analysis, plotting, checksums, and CLI
-notebooks/     one notebook for KV profiling and one for memory composition
+notebooks/     original profiling/memory notebooks plus the INT4 comparison notebook
+references/    checksum-pinned F16 memory baseline from the previous experiment
 scripts/       explicit pod setup, build, download, run, package, retrieval
 docker/        optional private-GHCR image entrypoint
 outputs/       generated figures, CSVs, raw captures, hashes (git-ignored)
 ```
 
-## Why two notebooks
+## Notebooks
 
-Yes. The final execution is deliberately exposed through two notebooks for visual progress and results while keeping all real logic in the versioned command-line package:
+The final execution is exposed through three notebooks for visual progress while all scientific logic stays in the versioned CLI package:
 
 - [`notebooks/01_kv_cache_profiling.ipynb`](notebooks/01_kv_cache_profiling.ipynb) runs or renders the persistent-KV experiment.
 - [`notebooks/02_memory_composition.ipynb`](notebooks/02_memory_composition.ipynb) runs or renders the memory experiment.
+- [`notebooks/03_int4_canvas256_experiment.ipynb`](notebooks/03_int4_canvas256_experiment.ipynb) runs the fixed F16/INT4 protocol and renders its reports.
 
-By default the notebooks only render existing artifacts. Set `DGKV_RUN_NATIVE=1` after the native binaries and model are present to launch an experiment. This makes notebook execution observable without creating a second, untested implementation of the science.
+By default the notebooks only render existing artifacts. Set `DGKV_RUN_NATIVE=1` manually after the native binaries and model are present to launch an experiment. The image does not set this variable for you.
 
 ## Future RunPod execution
 
@@ -56,19 +64,22 @@ Use a single A100 80GB PCIe pod and preserve `/workspace` long enough to retriev
 
 ### Prepared private template
 
-The private RunPod template [`DiffusionGemma KV Profiling — prepared`](https://console.runpod.io/hub/template/yrwug9gm2p) (ID `yrwug9gm2p`) is ready for this workload. It uses 50 GiB of container disk, mounts a persistent 100 GiB `/workspace`, exposes Jupyter on `8888/http` and SSH on `22/tcp`, and includes the project, Python packages, CMake, Git, archive tooling, JupyterLab, and `sshd`. Its image tag is updated after each manual image publication.
+The existing private RunPod template [`DiffusionGemma KV Profiling — prepared`](https://console.runpod.io/hub/template/yrwug9gm2p) (ID `yrwug9gm2p`) is the configuration reference. It uses 50 GiB of container disk, mounts a persistent 100 GiB `/workspace`, and exposes Jupyter on `8888/http` plus SSH on `22/tcp`. Phase 1 does not modify this template or create a Pod; Phase 2 must update it to the verified immutable image digest only after a fresh live-state check and explicit authorization.
 
 At pod creation, choose exactly one A100 80GB PCIe GPU and provide a fresh `JUPYTER_TOKEN`. The token is deliberately absent from the saved template. The optimized image contains the Python environment, Jupyter kernelspec, and CUDA-native profiler/memory binaries compiled for `sm_80`; only the GGUF weights need to be present on the persistent volume.
 
-1. Publish the private image described by [`Dockerfile`](Dockerfile) with the manual **Publish private RunPod image** workflow. Its `cuda_architectures` input defaults to `80` for A100 and its `native_build_jobs` input defaults to `2` to avoid exhausting the hosted build runner. The image starts both JupyterLab and SSH, copies the versioned project into `/workspace/diffusiongemma-kv-profiling`, and already contains the Python dependencies, custom kernelspec, CMake, Git, archive tooling, and the two CUDA-native binaries. Supply only a fresh `JUPYTER_TOKEN` at pod creation; [`configs/pod.env.example`](configs/pod.env.example) contains the non-secret layout defaults.
+1. Publish the private image described by [`Dockerfile`](Dockerfile) with the manual **Publish private RunPod image** workflow. CUDA is fixed to `sm_80`; `native_build_jobs` defaults to `2` to avoid exhausting the hosted builder. The workflow tags the full commit, verifies both binaries and their `sm_80` cubin, uploads `image-digest.json`, and prints the immutable digest. The image starts JupyterLab and SSH but never starts inference. Supply a fresh `JUPYTER_TOKEN` at Pod creation; [`configs/pod.env.example`](configs/pod.env.example) contains only non-secret defaults.
 2. On an image built for the selected GPU, SSH is only needed to retrieve the final archive. If the model is not already on the persistent volume, download it once with:
 
    ```bash
    ./scripts/download_model.sh
+   printf '%s  %s\n' \
+     dd43baf2fb49a842ea7c106a7f3ce8d2e862e7d28d798d1d86bf94b48e50a607 \
+     /workspace/diffusiongemma-kv-profiling/models/diffusiongemma-26B-A4B-it-Q8_0.gguf | sha256sum --check
    # Then open the notebook and run all cells.
    ```
 
-3. Retrieve the verified archive manually from the pod. `run_experiments.sh` calls `scripts/package_results.sh`, which verifies `outputs/SHA256SUMS` before creating an archive. From the local workstation:
+3. Set `DGKV_IMAGE_REFERENCE` to the verified `ghcr.io/...@sha256:...` used by the Pod and run `scripts/run_quant_experiment.sh` explicitly. The script rejects any GPU, model checksum, image reference, or source commit outside the pinned contract, records `results/environment_manifest.json`, and then calls `scripts/package_results.sh`, which verifies `SHA256SUMS` before creating an archive. From the local workstation:
 
    ```bash
    ./scripts/fetch_from_pod.sh HOST PORT SSH_KEY \
@@ -80,12 +91,17 @@ At pod creation, choose exactly one A100 80GB PCIe GPU and provide a fresh `JUPY
 For an interactive run, start Jupyter with the image entrypoint and open port 8888. The notebook calls below are equivalent to the shell workflow:
 
 ```bash
-dgkv profile --native-bin /opt/dgkv/native/build-dgkv/bin/llama-dgkv-profiler \
-  --model models/diffusiongemma-26B-A4B-it-Q8_0.gguf --output-root outputs
-dgkv render --output-root outputs
-dgkv memory --native-bin /opt/dgkv/native/build-dgkv/bin/llama-dgkv-memory \
-  --model models/diffusiongemma-26B-A4B-it-Q8_0.gguf --output-root outputs
-dgkv verify --output-root outputs
+dgkv quantize --native-bin /opt/dgkv/native/build-dgkv/bin/llama-dgkv-profiler \
+  --model models/diffusiongemma-26B-A4B-it-Q8_0.gguf \
+  --output-root outputs/quantization
+dgkv quant-report --input-root outputs/quantization \
+  --output-root outputs/quantization
+dgkv memory --cache-mode int4_canvas256 \
+  --native-bin /opt/dgkv/native/build-dgkv/bin/llama-dgkv-memory \
+  --model models/diffusiongemma-26B-A4B-it-Q8_0.gguf \
+  --output-root outputs/quantization \
+  --f16-baseline references/memory_runtime_f16_20260827.json
+dgkv verify --output-root outputs/quantization
 ```
 
 `build_native.sh` remains available as a fallback for a different GPU. Set `DGKV_CUDA_ARCHITECTURES` explicitly when `nvidia-smi` is unavailable, and use `DGKV_BUILD_JOBS` to limit compiler parallelism. The prepared A100 image has already run this defensive clone/patch/build sequence during image creation, so the next Pod does not repeat it.
@@ -104,6 +120,18 @@ outputs/
   results/memory_runtime.json
   results/memory_composition.csv
   results/artifact_manifest.json
+  SHA256SUMS
+
+outputs/quantization/
+  runs/<ordered-run>/run_summary.json
+  runs/00_warmup_standard_f16/attention/*.npy
+  runs/01_warmup_int4_canvas256/{attention/*.npy,quant_error.csv,scale_stats.csv}
+  results/environment_manifest.json
+  results/{quality_comparison.json,throughput_runs.csv,throughput_summary.csv,timings.csv}
+  results/{quantization_error.csv,scale_statistics.csv,attention_impact.csv}
+  results/comparison_arrays.npz
+  results/{memory_runtime_int4.json,memory_int4_vs_f16.csv}
+  figures/memory_int4_vs_f16.png
   SHA256SUMS
 ```
 

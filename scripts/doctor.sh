@@ -25,6 +25,9 @@ if not torch.cuda.is_available():
     raise SystemExit("PyTorch CUDA is unavailable")
 if torch.cuda.device_count() != 1:
     raise SystemExit(f"exactly one GPU is required; found {torch.cuda.device_count()}")
+gpu_name = torch.cuda.get_device_name(0)
+if gpu_name != "NVIDIA A100 80GB PCIe":
+    raise SystemExit(f"exactly NVIDIA A100 80GB PCIe is required; found {gpu_name}")
 
 root = Path(sys.argv[1])
 if not any((root / "patches").glob("*.patch")):
@@ -32,10 +35,12 @@ if not any((root / "patches").glob("*.patch")):
 print(f"python={sys.version.split()[0]}")
 print(f"torch={torch.__version__}")
 print(f"cuda={torch.version.cuda}")
-print(f"gpu={torch.cuda.get_device_name(0)}")
+print(f"gpu={gpu_name}")
 PY
 
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+printf 'vcpus=%s\n' "$(nproc)"
+awk '/MemTotal/ { printf "ram_kib=%s\n", $2 }' /proc/meminfo
 cmake --version | head -n 1
 git -C "${PROJECT_ROOT}" rev-parse --short HEAD 2>/dev/null || true
 printf 'DGKV doctor passed\n'

@@ -22,6 +22,7 @@ struct arguments {
     std::string model;
     std::string output;
     std::string contexts;
+    std::string cache_mode;
     int32_t n_gpu_layers = 99;
     bool flash_attn = false;
 };
@@ -58,11 +59,15 @@ bool parse_arguments(int argc, char ** argv, arguments & args) {
         } else if (key == "--flash-attn") {
             if (!next_value(argc, argv, index, value) || value != "on") return false;
             args.flash_attn = true;
+        } else if (key == "--cache-mode") {
+            if (!next_value(argc, argv, index, args.cache_mode) ||
+                (args.cache_mode != "standard_f16" && args.cache_mode != "int4_canvas256")) return false;
         } else {
             return false;
         }
     }
-    return !args.model.empty() && !args.output.empty() && args.flash_attn;
+    return !args.model.empty() && !args.output.empty() && !args.cache_mode.empty() && args.flash_attn &&
+           args.n_gpu_layers == 99;
 }
 
 bool parse_contexts(const std::string & text) {
@@ -81,7 +86,7 @@ bool parse_contexts(const std::string & text) {
 
 void usage() {
     std::cerr << "usage: llama-dgkv-memory --model MODEL --output FILE --contexts 1024,16384,65536,131072 "
-                 "--flash-attn on --n-gpu-layers 99\n";
+                 "--flash-attn on --cache-mode standard_f16|int4_canvas256 --n-gpu-layers 99\n";
 }
 
 } // namespace
@@ -104,21 +109,22 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    std::array<uint64_t, 4> kv_bytes = {};
+    std::array<llama_diffusion_pkv_info, 4> infos = {};
     bool ok = true;
+    const bool int4 = args.cache_mode == "int4_canvas256";
     for (size_t index = 0; index < k_contexts.size(); ++index) {
-        if (!llama_diffusion_pkv_reserve(model, k_contexts[index], true)) {
+        const auto mode = int4 ? LLAMA_DIFFUSION_PKV_INT4_CANVAS256 : LLAMA_DIFFUSION_PKV_STANDARD_F16;
+        if (!llama_diffusion_pkv_reserve_mode(model, k_contexts[index], mode, 256)) {
             ok = false;
             break;
         }
-        llama_diffusion_pkv_info info {};
-        if (!llama_diffusion_pkv_get_info(model, &info) ||
-            info.storage_type != LLAMA_DIFFUSION_PKV_STORAGE_F16 ||
-            info.capacity_tokens != k_contexts[index]) {
+        if (!llama_diffusion_pkv_get_info(model, &infos[index]) ||
+            infos[index].storage_type != (int4 ? LLAMA_DIFFUSION_PKV_STORAGE_INT4_CANVAS256
+                                               : LLAMA_DIFFUSION_PKV_STORAGE_F16) ||
+            infos[index].capacity_tokens != k_contexts[index]) {
             ok = false;
             break;
         }
-        kv_bytes[index] = info.tensor_bytes;
     }
 
     if (ok) {
@@ -128,15 +134,30 @@ int main(int argc, char ** argv) {
             ok = false;
         } else {
             output << "{\n"
-                   << "  \"schema_version\": 1,\n"
+                   << "  \"schema_version\": " << (int4 ? 2 : 1) << ",\n"
+                   << "  \"cache_mode\": \"" << args.cache_mode << "\",\n"
                    << "  \"model_path\": \"" << args.model << "\",\n"
                    << "  \"weights_bytes\": " << llama_model_size(model) << ",\n"
                    << "  \"weights_source\": \"llama_model_size\",\n"
                    << "  \"contexts\": [\n";
             for (size_t index = 0; index < k_contexts.size(); ++index) {
                 output << "    {\"label\": \"" << k_labels[index] << "\", \"context_tokens\": "
-                       << k_contexts[index] << ", \"kv_cache_bytes\": " << kv_bytes[index]
-                       << ", \"kv_cache_source\": \"ggml_nbytes\", \"kv_cache_dtype\": \"F16\"}";
+                       << k_contexts[index];
+                if (int4) {
+                    output << ", \"payload_int4_bytes\": " << infos[index].payload_bytes
+                           << ", \"k_scales_bytes\": " << infos[index].k_scale_bytes
+                           << ", \"v_scales_bytes\": " << infos[index].v_scale_bytes
+                           << ", \"metadata_bytes\": " << infos[index].metadata_bytes
+                           << ", \"kv_cache_bytes\": " << infos[index].tensor_bytes
+                           << ", \"kv_cache_source\": \"ggml_nbytes\", \"kv_cache_dtype\": \"INT4_CANVAS256\""
+                           << ", \"group_size\": 256, \"group_capacity\": "
+                           << ((k_contexts[index] + 255) / 256)
+                           << ", \"model_state_bytes\": "
+                           << (llama_model_size(model) + infos[index].tensor_bytes) << "}";
+                } else {
+                    output << ", \"kv_cache_bytes\": " << infos[index].tensor_bytes
+                           << ", \"kv_cache_source\": \"ggml_nbytes\", \"kv_cache_dtype\": \"F16\"}";
+                }
                 output << (index + 1 == k_contexts.size() ? "\n" : ",\n");
             }
             output << "  ]\n}\n";
