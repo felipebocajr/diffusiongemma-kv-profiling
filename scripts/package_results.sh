@@ -14,5 +14,5 @@ else
   ARCHIVE="${ARCHIVE_DIR}/diffusiongemma-kv-profiling-${RUN_ID}.tar.gz"
   tar -C "$(dirname -- "${OUTPUT_ROOT}")" -czf "${ARCHIVE}" "$(basename -- "${OUTPUT_ROOT}")"
 fi
-sha256sum "${ARCHIVE}" | tee "${ARCHIVE}.sha256"
+(cd "${ARCHIVE_DIR}" && sha256sum "$(basename -- "${ARCHIVE}")") | tee "${ARCHIVE}.sha256"
 printf 'Created %s\n' "${ARCHIVE}"

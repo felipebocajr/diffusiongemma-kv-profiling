@@ -18,14 +18,15 @@ DESTINATION_DIR="${5:-$PWD/artifacts}"
 mkdir -p "${DESTINATION_DIR}"
 
 SSH_OPTIONS=(-i "${SSH_KEY}" -p "${PORT}" -o StrictHostKeyChecking=accept-new)
+SCP_OPTIONS=(-i "${SSH_KEY}" -P "${PORT}" -o StrictHostKeyChecking=accept-new)
 if command -v rsync >/dev/null 2>&1; then
   rsync --archive --partial --append-verify -e "ssh ${SSH_OPTIONS[*]}" \
     "root@${HOST}:${REMOTE_ARCHIVE}" "${DESTINATION_DIR}/"
 else
-  scp "${SSH_OPTIONS[@]}" "root@${HOST}:${REMOTE_ARCHIVE}" "${DESTINATION_DIR}/"
+  scp "${SCP_OPTIONS[@]}" "root@${HOST}:${REMOTE_ARCHIVE}" "${DESTINATION_DIR}/"
 fi
 
 ARCHIVE_PATH="${DESTINATION_DIR}/$(basename -- "${REMOTE_ARCHIVE}")"
-scp "${SSH_OPTIONS[@]}" "root@${HOST}:${REMOTE_ARCHIVE}.sha256" "${DESTINATION_DIR}/"
+scp "${SCP_OPTIONS[@]}" "root@${HOST}:${REMOTE_ARCHIVE}.sha256" "${DESTINATION_DIR}/"
 (cd "${DESTINATION_DIR}" && sha256sum -c "$(basename -- "${REMOTE_ARCHIVE}").sha256")
 printf 'Verified %s\n' "${ARCHIVE_PATH}"
