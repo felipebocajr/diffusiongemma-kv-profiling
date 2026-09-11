@@ -7,7 +7,7 @@ The main experiment is migrating to one H100, a pinned FP8 DiffusionGemma checkp
 The first gate deliberately contains no custom INT4 code. Its purpose is to establish that the pinned upstream stack reaches the expected performance order of magnitude before kernel work begins.
 
 - model: `RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic` at the revision in [`configs/h100_fp8_baseline.yaml`](configs/h100_fp8_baseline.yaml);
-- runtime: vLLM `0.24.0`, H100 (`sm_90`), explicit `FLASH_ATTN` with FA4;
+- runtime: the pinned linux/amd64 vLLM `0.24.0` image, V2 model runner, H100 (`sm_90`), explicit `FLASH_ATTN` with FA4;
 - workload: one fixed 4,096-token input, one excluded warmup, then three measured 1,024-token requests;
 - outputs: resolved model/backend/cache metadata, per-run observed TPS, aggregate GPU utilization, token hashes, and checksums.
 

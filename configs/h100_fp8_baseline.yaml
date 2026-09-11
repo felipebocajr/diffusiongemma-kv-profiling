@@ -14,6 +14,7 @@ runtime:
   engine: vllm
   version: 0.24.0
   revision: ee0da84ab9e04ac7610e28580af62c365e898389
+  model_runner: v2
   cuda_architecture: 90
   gpu_name_contains: H100
   tensor_parallel_size: 1

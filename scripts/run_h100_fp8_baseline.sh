@@ -15,6 +15,6 @@ OUTPUT_ROOT="${DGKV_OUTPUT_ROOT:-${PROJECT_ROOT}/outputs/h100_fp8_baseline}"
 }
 
 export PYTHONPATH="${PROJECT_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
-python -m dgkv.baseline \
+python3 -m dgkv.baseline \
   --config "${PROJECT_ROOT}/configs/h100_fp8_baseline.yaml" \
   --output-root "${OUTPUT_ROOT}"

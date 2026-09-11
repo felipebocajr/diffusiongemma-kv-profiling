@@ -25,6 +25,7 @@ def test_baseline_config_pins_real_fp8_h100_vllm_fa4_contract() -> None:
     assert config.model_repository == "RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic"
     assert len(config.model_revision) == 40
     assert config.vllm_version == "0.24.0"
+    assert config.model_runner == "v2"
     assert config.flash_attn_version == 4
     assert (config.input_tokens, config.output_tokens) == (4096, 1024)
     assert (config.warmup_runs, config.measurement_runs) == (1, 3)
@@ -148,7 +149,7 @@ def test_baseline_shell_script_never_manages_runpod_infrastructure() -> None:
     root = Path(__file__).parents[1]
     source = (root / "scripts" / "run_h100_fp8_baseline.sh").read_text(encoding="utf-8")
 
-    assert "python -m dgkv.baseline" in source
+    assert "python3 -m dgkv.baseline" in source
     assert "runpodctl" not in source
     assert "create-pod" not in source
     assert "DGKV_IMAGE_REFERENCE" in source
@@ -164,6 +165,9 @@ def test_h100_container_enables_ssh_but_never_starts_inference() -> None:
     )
 
     assert "openssh-server" in dockerfile
+    assert "vllm/vllm-openai:v0.24.0@sha256:" in dockerfile
+    assert "VLLM_USE_V2_MODEL_RUNNER=1" in dockerfile
+    assert "python3 -c" in dockerfile
     assert "EXPOSE 22" in dockerfile
     assert 'CMD ["sleep", "infinity"]' in dockerfile
     assert "PUBLIC_KEY" in entrypoint

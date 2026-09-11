@@ -43,6 +43,7 @@ class BaselineConfig:
     quantization_method: str
     vllm_version: str
     vllm_revision: str
+    model_runner: str
     cuda_architecture: int
     gpu_name_contains: str
     tensor_parallel_size: int
@@ -130,6 +131,7 @@ def load_baseline_config(path: Path) -> BaselineConfig:
         (runtime.get("engine"), "vllm", "runtime.engine"),
         (str(runtime.get("version")), VLLM_VERSION, "runtime.version"),
         (runtime.get("revision"), VLLM_REVISION, "runtime.revision"),
+        (runtime.get("model_runner"), "v2", "runtime.model_runner"),
         (runtime.get("cuda_architecture"), 90, "runtime.cuda_architecture"),
         (runtime.get("gpu_name_contains"), "H100", "runtime.gpu_name_contains"),
         (runtime.get("tensor_parallel_size"), 1, "runtime.tensor_parallel_size"),
@@ -168,6 +170,7 @@ def load_baseline_config(path: Path) -> BaselineConfig:
         quantization_method=str(model["quantization_method"]),
         vllm_version=str(runtime["version"]),
         vllm_revision=str(runtime["revision"]),
+        model_runner=str(runtime["model_runner"]),
         cuda_architecture=int(runtime["cuda_architecture"]),
         gpu_name_contains=str(runtime["gpu_name_contains"]),
         tensor_parallel_size=int(runtime["tensor_parallel_size"]),
@@ -387,6 +390,8 @@ def run_h100_fp8_baseline(
     image_reference = image_reference or os.environ.get("DGKV_IMAGE_REFERENCE", "")
     source_commit = source_commit or os.environ.get("DGKV_SOURCE_COMMIT", "")
     _validate_image_inputs(image_reference, source_commit)
+    if os.environ.get("VLLM_USE_V2_MODEL_RUNNER") != "1":
+        raise BaselineError("VLLM_USE_V2_MODEL_RUNNER must be 1")
 
     import torch
     import vllm
@@ -468,6 +473,7 @@ def run_h100_fp8_baseline(
         "runtime": {
             "vllm_version": installed_vllm,
             "vllm_revision": config.vllm_revision,
+            "model_runner": config.model_runner,
             "torch_version": str(torch.__version__),
             "torch_cuda": str(torch.version.cuda),
             "attention_backend": backend,
