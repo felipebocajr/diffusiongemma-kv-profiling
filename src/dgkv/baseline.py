@@ -289,6 +289,13 @@ def _validate_sampler_source() -> dict[str, str]:
     return {"path": str(source_path), "sha256": sha256_file(source_path)}
 
 
+def _resolved_attention_backend(backend: Any) -> tuple[str, str]:
+    """Return the semantic backend name and its concrete implementation path."""
+    name = str(getattr(backend, "name", backend))
+    implementation = str(getattr(backend, "value", backend))
+    return name, implementation
+
+
 class _NvmlMonitor:
     """Low-frequency utilization sampling without touching model tensors."""
 
@@ -426,9 +433,12 @@ def run_h100_fp8_baseline(
     llm = LLM(**config.engine_kwargs())
     vllm_config = llm.llm_engine.vllm_config
     attention = vllm_config.attention_config
-    backend = getattr(attention.backend, "value", str(attention.backend))
-    if backend != "FLASH_ATTN" or attention.flash_attn_version != 4:
-        raise BaselineError(f"resolved attention path is {backend}/FA{attention.flash_attn_version}")
+    backend, backend_path = _resolved_attention_backend(attention.backend)
+    if backend != config.attention_backend or attention.flash_attn_version != 4:
+        raise BaselineError(
+            "resolved attention backend is "
+            f"{backend} ({backend_path})/FA{attention.flash_attn_version}"
+        )
 
     sampling = SamplingParams(
         temperature=config.temperature,
@@ -477,6 +487,7 @@ def run_h100_fp8_baseline(
             "torch_version": str(torch.__version__),
             "torch_cuda": str(torch.version.cuda),
             "attention_backend": backend,
+            "attention_backend_path": backend_path,
             "flash_attn_version": int(attention.flash_attn_version),
             "kv_cache_dtype": str(vllm_config.cache_config.cache_dtype),
             "sampler_source": sampler_source,

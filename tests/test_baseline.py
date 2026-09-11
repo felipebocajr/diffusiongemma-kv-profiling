@@ -145,6 +145,20 @@ def test_platform_contract_accepts_only_one_h100_sm90(monkeypatch) -> None:
     assert result["memory_total_bytes"] == 80 * 1024**3
 
 
+def test_resolved_attention_backend_uses_enum_name_and_records_path() -> None:
+    from dgkv import baseline
+
+    backend = SimpleNamespace(
+        name="FLASH_ATTN",
+        value="vllm.v1.attention.backends.flash_attn.FlashAttentionBackend",
+    )
+
+    assert baseline._resolved_attention_backend(backend) == (
+        "FLASH_ATTN",
+        "vllm.v1.attention.backends.flash_attn.FlashAttentionBackend",
+    )
+
+
 def test_baseline_shell_script_never_manages_runpod_infrastructure() -> None:
     root = Path(__file__).parents[1]
     source = (root / "scripts" / "run_h100_fp8_baseline.sh").read_text(encoding="utf-8")
