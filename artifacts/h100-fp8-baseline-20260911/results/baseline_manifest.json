@@ -1,0 +1,89 @@
+{
+  "gpu": {
+    "compute_capability": "9.0",
+    "count": 1,
+    "memory_total_bytes": 85017493504,
+    "name": "NVIDIA H100 80GB HBM3"
+  },
+  "gpu_monitor": {
+    "gpu_utilization_max_percent": 100,
+    "gpu_utilization_mean_percent": 96.05405405405405,
+    "memory_used_max_bytes": 74661560320,
+    "sample_count": 37,
+    "sample_interval_seconds": 0.2
+  },
+  "image_reference": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:cda191d505f5e6cebdf4320b8941d25a345b4795212fcc2c4be30378f079d588",
+  "input": {
+    "token_count": 4096,
+    "token_ids_sha256": "cab0deacea4f3d4dba8f6d6f382ed4fe8f73bd7b737b661f759b742ef502eb31"
+  },
+  "model": {
+    "quantization_method": "compressed-tensors",
+    "repository": "RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic",
+    "revision": "3b3dae4697494da5a290e9c0461954449e76c4f5",
+    "source_repository": "google/diffusiongemma-26B-A4B-it"
+  },
+  "phase": "h100_fp8_baseline",
+  "protocol": {
+    "attention_backend": "FLASH_ATTN",
+    "batch_size": 1,
+    "canvas_length": 256,
+    "cpu_offload_gb": 0.0,
+    "cuda_architecture": 90,
+    "diffusion_entropy_bound": 0.1,
+    "diffusion_sampler": "entropy_bound",
+    "flash_attn_version": 4,
+    "gpu_memory_utilization": 0.85,
+    "gpu_name_contains": "H100",
+    "ignore_eos": true,
+    "input_tokens": 4096,
+    "max_denoising_steps": 48,
+    "max_model_len": 5120,
+    "max_num_seqs": 1,
+    "measurement_runs": 3,
+    "model_repository": "RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic",
+    "model_revision": "3b3dae4697494da5a290e9c0461954449e76c4f5",
+    "model_runner": "v2",
+    "output_tokens": 1024,
+    "prompt_seed": "Diffusion language models refine fixed token canvases in parallel while a persistent causal prefix supplies reusable context for every denoising step.",
+    "quantization_method": "compressed-tensors",
+    "seed": 42,
+    "source_repository": "google/diffusiongemma-26B-A4B-it",
+    "temperature": 0.0,
+    "tensor_parallel_size": 1,
+    "vllm_revision": "ee0da84ab9e04ac7610e28580af62c365e898389",
+    "vllm_version": "0.24.0",
+    "warmup_runs": 1
+  },
+  "recorded_at_utc": "2026-09-11T17:51:16.787448+00:00",
+  "runtime": {
+    "attention_backend": "FLASH_ATTN",
+    "attention_backend_path": "vllm.v1.attention.backends.flash_attn.FlashAttentionBackend",
+    "flash_attn_version": 4,
+    "kv_cache_dtype": "auto",
+    "model_runner": "v2",
+    "sampler_source": {
+      "path": "/usr/local/lib/python3.12/dist-packages/vllm/model_executor/models/diffusion_gemma.py",
+      "sha256": "82ddb9f7954fc59ad16f3b3ce91faac6a45d8ba740de1f662ccdac4221d587fb"
+    },
+    "torch_cuda": "13.0",
+    "torch_version": "2.11.0+cu130",
+    "vllm_revision": "ee0da84ab9e04ac7610e28580af62c365e898389",
+    "vllm_version": "0.24.0"
+  },
+  "schema_version": 1,
+  "source_commit": "831bbf0a7e7860ec140f2ca9081235b2b547290c",
+  "summary": {
+    "generation_seconds_median": 2.5232446305453777,
+    "observed_tps_max": 459.41286021809543,
+    "observed_tps_median": 405.82668347090515,
+    "observed_tps_min": 397.5690853866782
+  },
+  "warmup": {
+    "excluded": true,
+    "generation_seconds": [
+      2.7155092507600784
+    ],
+    "runs": 1
+  }
+}
