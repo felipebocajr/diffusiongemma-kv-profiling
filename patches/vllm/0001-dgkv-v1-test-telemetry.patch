@@ -120,7 +120,7 @@ index 91dd5e6..a039d62 100644
 +            )
 +        self.output_path.parent.mkdir(parents=True, exist_ok=True)
 +        with self.output_path.open("a", encoding="utf-8") as handle:
-+            handle.write(json.dumps(payload, sort_keys=True) + "\\n")
++            handle.write(json.dumps(payload, sort_keys=True) + "\n")
 +            handle.flush()
 +            os.fsync(handle.fileno())
 +
@@ -289,17 +289,29 @@ index 91dd5e6..a039d62 100644
  
          # --- Single compiled call: temp → sample → probs → post-process ---
          scaled = _compiled_sample_step(
-@@ -1300,6 +1526,15 @@ class DiffusionSampler:
+@@ -1300,6 +1526,27 @@ class DiffusionSampler:
              ST=states.stability_threshold,
              entropy_bound=self.entropy_bound,
          )
++        eos_mask = (
++            (sampled[decode_idx] == 1)
++            | (sampled[decode_idx] == 106)
++            | (sampled[decode_idx] == 50)
++        )
++        has_eos = eos_mask.any(dim=-1)
++        first_eos = torch.argmax(eos_mask.to(torch.int32), dim=-1)
++        committed_tokens = torch.where(
++            has_eos,
++            (first_eos + 1).to(torch.int32),
++            num_sampled[decode_idx].to(torch.int32),
++        )
 +        states.record_dgkv_v1_phases(
 +            decode_slots,
 +            phase_codes,
 +            torch.where(
 +                is_committing,
-+                num_sampled[decode_idx].to(torch.int32),
-+                torch.zeros_like(num_sampled[decode_idx], dtype=torch.int32),
++                committed_tokens,
++                torch.zeros_like(committed_tokens, dtype=torch.int32),
 +            ),
 +        )
  

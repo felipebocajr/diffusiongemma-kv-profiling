@@ -106,7 +106,9 @@ class V1TestBenchmarkConfig:
             "tokenizer_revision": self.model_revision,
             "trust_remote_code": False,
             "tensor_parallel_size": self.tensor_parallel_size,
-            "dtype": "auto",
+            "dtype": (
+                "float16" if self.kv_cache_dtype in ("fp16", "float16") else "auto"
+            ),
             "seed": self.seed,
             "gpu_memory_utilization": self.gpu_memory_utilization,
             "cpu_offload_gb": self.cpu_offload_gb,
@@ -679,11 +681,16 @@ def _load_telemetry_record(path: Path, request_id: str, timeout_seconds: float =
     deadline = time.monotonic() + timeout_seconds
     while True:
         if path.is_file():
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for line in (
+                path.read_text(encoding="utf-8")
+                .replace(chr(92) + "n", chr(10))
+                .splitlines()
+            ):
                 if not line.strip():
                     continue
                 payload = _mapping(json.loads(line), "vLLM telemetry record")
-                if str(payload.get("request_id")) == request_id:
+                rec_id = str(payload.get("request_id"))
+                if rec_id == request_id or rec_id.startswith(f"{request_id}-"):
                     _exact(payload.get("schema_version"), TELEMETRY_SCHEMA_VERSION, "telemetry.schema_version")
                     return payload
         if time.monotonic() >= deadline:

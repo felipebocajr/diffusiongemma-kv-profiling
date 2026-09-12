@@ -12,6 +12,7 @@ from dgkv.v1_test_benchmark import (
     BENCHMARK_ID,
     BENCHMARK_NAME,
     V1TestBenchmarkError,
+    _load_telemetry_record,
     _resolved_attention_backend,
     _validate_gpu_runtime_isolation,
     _validate_platform,
@@ -168,6 +169,24 @@ def test_derived_metrics_accept_early_eos_but_reject_counter_drift() -> None:
     bad["denoising_forwards"] = 0
     with pytest.raises(V1TestBenchmarkError, match="forward counters"):
         derive_metrics(output_tokens=512, generation_seconds=0.4, telemetry=bad, config=config)
+
+
+def test_load_telemetry_record_matches_v2_request_id_and_newlines(tmp_path: Path) -> None:
+    path = tmp_path / "telemetry.jsonl"
+    record = {
+        "schema_version": 1,
+        "request_id": "0-94cf023f",
+        "finalized_tokens": 3,
+        "denoising_forwards": 35,
+        "causal_encoder_forwards": 1,
+        "prefill_wall_seconds": 0.06,
+        "denoise_wall_seconds": 0.04,
+        "causal_append_wall_seconds": 0.001,
+    }
+    path.write_text(json.dumps(record) + "\\n", encoding="utf-8")
+    loaded = _load_telemetry_record(path, "0", timeout_seconds=0.1)
+    assert loaded["request_id"] == "0-94cf023f"
+    assert loaded["finalized_tokens"] == 3
 
 
 def test_summary_requires_three_measurements() -> None:
