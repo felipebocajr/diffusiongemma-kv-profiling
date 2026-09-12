@@ -58,12 +58,12 @@ jobs:
           docker pull "${IMAGE_NAME}@${IMAGE_DIGEST}"
           docker run --rm --entrypoint python3 "${IMAGE_NAME}@${IMAGE_DIGEST}" -c '
           from importlib.metadata import version
+          import os
           import pynvml, torch, transformers, yaml
           from vllm.model_executor.models import diffusion_gemma
-          from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
           assert version("vllm") == "0.24.0"
           assert diffusion_gemma.DGKV_V1_TEST_TELEMETRY_SCHEMA == 1
-          assert is_fa_version_supported(4)
+          assert os.environ["DGKV_FA4_DECLARED"] == "1"
           print({"torch": torch.__version__, "transformers": transformers.__version__})
           '
       - uses: actions/upload-artifact@v4

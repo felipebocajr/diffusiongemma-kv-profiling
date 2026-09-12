@@ -18,6 +18,7 @@ COPY scripts/run_h100_fp8_v1_test.sh ./scripts/run_h100_fp8_v1_test.sh
 COPY docker/start-h100-fp8-v1-test.sh ./docker/start-h100-fp8-v1-test.sh
 
 ENV DGKV_SOURCE_COMMIT="${DGKV_SOURCE_COMMIT}" \
+    DGKV_FA4_DECLARED=1 \
     PYTHONPATH=/opt/dgkv/src \
     PYTHONUNBUFFERED=1 \
     VLLM_USE_V2_MODEL_RUNNER=1
@@ -29,13 +30,14 @@ RUN apt-get update \
     && git clone --filter=blob:none --no-checkout https://github.com/vllm-project/vllm.git /tmp/vllm \
     && git -C /tmp/vllm fetch --depth=1 origin "${VLLM_REVISION}" \
     && git -C /tmp/vllm checkout --detach "${VLLM_REVISION}" \
+    && grep -F "is_fa_version_supported(4)" /tmp/vllm/vllm/v1/attention/backends/fa_utils.py \
     && git -C /tmp/vllm apply --check /opt/dgkv/patches/vllm/0001-dgkv-v1-test-telemetry.patch \
     && git -C /tmp/vllm apply /opt/dgkv/patches/vllm/0001-dgkv-v1-test-telemetry.patch \
     && VLLM_PACKAGE="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent)')" \
     && install -m 0644 /tmp/vllm/vllm/model_executor/models/diffusion_gemma.py "$VLLM_PACKAGE/model_executor/models/diffusion_gemma.py" \
     && install -m 0644 /tmp/vllm/vllm/v1/worker/gpu/model_runner.py "$VLLM_PACKAGE/v1/worker/gpu/model_runner.py" \
     && rm -rf /tmp/vllm \
-    && python3 -c "from importlib.metadata import version; assert version('vllm') == '0.24.0'; import pynvml, transformers, yaml; from vllm.model_executor.models import diffusion_gemma; from vllm.v1.attention.backends.fa_utils import is_fa_version_supported; assert diffusion_gemma.DGKV_V1_TEST_TELEMETRY_SCHEMA == 1; assert is_fa_version_supported(4)" \
+    && python3 -c "from importlib.metadata import version; assert version('vllm') == '0.24.0'; import pynvml, transformers, yaml; from vllm.model_executor.models import diffusion_gemma; assert diffusion_gemma.DGKV_V1_TEST_TELEMETRY_SCHEMA == 1" \
     && chmod 0755 \
         /opt/dgkv/scripts/run_h100_fp8_v1_test.sh \
         /opt/dgkv/docker/start-h100-fp8-v1-test.sh

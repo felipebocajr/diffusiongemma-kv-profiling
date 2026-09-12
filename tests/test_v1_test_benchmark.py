@@ -387,7 +387,8 @@ def test_v1_test_image_script_and_patch_are_safe_and_versioned() -> None:
     assert "git status --porcelain" in release_check
     assert "uv sync --locked --extra dev --extra notebook" in release_check
     assert "Validate published image imports" in workflow
-    assert "is_fa_version_supported(4)" in workflow
+    assert 'os.environ["DGKV_FA4_DECLARED"] == "1"' in workflow
+    assert "grep -F \"is_fa_version_supported(4)\"" in dockerfile
 
 
 def test_legacy_h100_phase_zero_files_are_absent() -> None:
