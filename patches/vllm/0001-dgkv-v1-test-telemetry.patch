@@ -1,7 +1,7 @@
 # Applies to vLLM commit ee0da84ab9e04ac7610e28580af62c365e898389.
 # Adds opt-in, completed-request telemetry for the dgkv v1-test benchmark.
 diff --git i/vllm/model_executor/models/diffusion_gemma.py w/vllm/model_executor/models/diffusion_gemma.py
-index 91dd5e6b6..91c6b38d0 100644
+index 91dd5e6..a039d62 100644
 --- i/vllm/model_executor/models/diffusion_gemma.py
 +++ w/vllm/model_executor/models/diffusion_gemma.py
 @@ -16,7 +16,11 @@ via Gemma4MultimodalEmbedder.
@@ -128,10 +128,26 @@ index 91dd5e6b6..91c6b38d0 100644
  class DiffusionGemmaSelfConditioning(nn.Module):
      """Gated MLP that processes soft embeddings from the previous denoising step.
  
-@@ -809,6 +918,28 @@ class DiffusionGemmaModelState(ModelState):
+@@ -735,6 +844,14 @@ class DiffusionGemmaRequestStates:
+         self.accepted_canvas_history_len[slot_idx] = 0
+         self.self_conditioning_embeds[slot_idx] = 0
+ 
++    def record_dgkv_v1_phases(
++        self,
++        slots: Any,
++        phase_codes: Any,
++        finalized_tokens: Any,
++    ) -> None:
++        pass
++
+     def remove_request(self, slot_idx: int) -> None:
+         self.is_encoder_phase[slot_idx] = False
+         self.accepted_canvas_history_len[slot_idx] = 0
+@@ -809,6 +926,29 @@ class DiffusionGemmaModelState(ModelState):
              stability_threshold=self.gen_config["stability_threshold"],
          )
          self._req_id_to_index: dict[str, int] = {}
++        self.diffusion_states.record_dgkv_v1_phases = self.record_dgkv_v1_phases
 +        self._dgkv_v1_telemetry = _DgkvV1Telemetry.from_environment()
 +        if self._dgkv_v1_telemetry is not None:
 +            max_canvases = (self.max_model_len + canvas_length - 1) // canvas_length
@@ -157,7 +173,7 @@ index 91dd5e6b6..91c6b38d0 100644
  
          # Persistent buffer for per-request causal flags, updated in-place
          # so FULL CUDA graph replay sees the latest values.
-@@ -860,6 +991,12 @@ class DiffusionGemmaModelState(ModelState):
+@@ -860,6 +1000,12 @@ class DiffusionGemmaModelState(ModelState):
      def add_request(self, req_index: int, new_req_data: Any) -> None:
          self._req_id_to_index[new_req_data.req_id] = req_index
          self.diffusion_states.add_request(req_index)
@@ -170,7 +186,7 @@ index 91dd5e6b6..91c6b38d0 100644
          if not new_req_data.req_id.startswith("_warmup_"):
              prompt_len = len(new_req_data.prompt_token_ids)
              self.diffusion_states.prompt_len[req_index] = prompt_len
-@@ -867,8 +1004,73 @@ class DiffusionGemmaModelState(ModelState):
+@@ -867,8 +1013,73 @@ class DiffusionGemmaModelState(ModelState):
      def remove_request(self, req_id: str) -> None:
          idx = self._req_id_to_index.pop(req_id, None)
          if idx is not None:
@@ -244,7 +260,7 @@ index 91dd5e6b6..91c6b38d0 100644
      def get_mm_embeddings(self, scheduled_encoder_inputs, input_batch):
          if not self.supports_mm_inputs:
              return None
-@@ -1151,6 +1353,16 @@ class DiffusionSampler:
+@@ -1151,6 +1362,16 @@ class DiffusionSampler:
          device: torch.device,
      ) -> SamplerOutput:
          num_reqs = input_batch.num_reqs
@@ -261,7 +277,7 @@ index 91dd5e6b6..91c6b38d0 100644
          self._finish_prefills(input_batch, np.arange(num_reqs))
          sampled = self._sampled[:num_reqs, :1]
          sampled.zero_()
-@@ -1267,6 +1479,11 @@ class DiffusionSampler:
+@@ -1267,6 +1488,11 @@ class DiffusionSampler:
          # Snapshot which slots are committing BEFORE the compiled step runs,
          # since it mutates is_encoder_phase (commit→False, converge→True).
          is_committing = states.is_encoder_phase[decode_slots].clone()
@@ -273,7 +289,7 @@ index 91dd5e6b6..91c6b38d0 100644
  
          # --- Single compiled call: temp → sample → probs → post-process ---
          scaled = _compiled_sample_step(
-@@ -1300,6 +1517,15 @@ class DiffusionSampler:
+@@ -1300,6 +1526,15 @@ class DiffusionSampler:
              ST=states.stability_threshold,
              entropy_bound=self.entropy_bound,
          )
@@ -290,7 +306,7 @@ index 91dd5e6b6..91c6b38d0 100644
          # --- Logprobs: stash on convergence, return on commit ---
          slots_np = input_batch.idx_mapping_np[:num_reqs]
 diff --git i/vllm/v1/worker/gpu/model_runner.py w/vllm/v1/worker/gpu/model_runner.py
-index 30ca2ddc5..c8ca9a41f 100644
+index 30ca2dd..c8ca9a4 100644
 --- i/vllm/v1/worker/gpu/model_runner.py
 +++ w/vllm/v1/worker/gpu/model_runner.py
 @@ -1253,6 +1253,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
