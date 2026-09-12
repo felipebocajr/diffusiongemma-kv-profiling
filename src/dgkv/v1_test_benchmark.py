@@ -116,7 +116,9 @@ class V1TestBenchmarkConfig:
                 "backend": self.attention_backend,
                 "flash_attn_version": self.flash_attn_version,
             },
-            "kv_cache_dtype": self.kv_cache_dtype,
+            "kv_cache_dtype": (
+                "float16" if self.kv_cache_dtype in ("fp16", "float16") else self.kv_cache_dtype
+            ),
             "diffusion_config": {
                 "canvas_length": self.canvas_length,
                 "max_denoising_steps": self.max_denoising_steps,

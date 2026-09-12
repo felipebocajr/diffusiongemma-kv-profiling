@@ -42,6 +42,7 @@ def test_v1_test_config_pins_the_report_aligned_h100_contract() -> None:
     assert (config.input_tokens, config.max_output_tokens) == (4096, 1024)
     assert config.honor_eos is True
     assert config.kv_cache_dtype == "fp16"
+    assert config.engine_kwargs()["kv_cache_dtype"] == "float16"
     assert (config.warmup_runs, config.measurement_runs) == (1, 3)
     assert config.engine_kwargs()["override_generation_config"] == {
         "max_new_tokens": None,
