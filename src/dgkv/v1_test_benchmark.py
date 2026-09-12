@@ -302,6 +302,18 @@ def _is_within(path: Path, parent: Path) -> bool:
     return True
 
 
+def _is_safe_hf_snapshot_file(snapshot: Path, relative: Path) -> bool:
+    """Accept a snapshot file or its standard same-model Hugging Face blob link."""
+    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+        return False
+    candidate = snapshot / relative
+    if not candidate.is_file():
+        return False
+    target = candidate.resolve()
+    blob_root = snapshot.parent.parent / "blobs"
+    return _is_within(target, snapshot) or _is_within(target, blob_root)
+
+
 def _snapshot_relative_path(config: V1TestBenchmarkConfig) -> Path:
     repository = config.model_repository.replace("/", "--")
     return Path("hub") / f"models--{repository}" / "snapshots" / config.model_revision
@@ -386,7 +398,7 @@ def validate_offline_model_stage(
         item = _mapping(entry, "model-stage manifest file")
         relative = Path(str(item.get("path", "")))
         candidate = snapshot / relative
-        if relative.is_absolute() or not _is_within(candidate, snapshot) or not candidate.is_file():
+        if not _is_safe_hf_snapshot_file(snapshot, relative):
             raise V1TestBenchmarkError("offline model-stage file is missing or escapes its snapshot")
         size = int(item.get("size_bytes", -1))
         if candidate.stat().st_size != size:

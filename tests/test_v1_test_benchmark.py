@@ -272,7 +272,7 @@ def test_platform_and_attention_contracts_are_explicit() -> None:
         _validate_gpu_runtime_isolation(busy_nvml)
 
 
-def test_offline_stage_requires_a_checked_snapshot_on_the_persistent_volume(
+def test_offline_stage_accepts_standard_hf_snapshot_blob_links_and_checks_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = load_v1_test_config(CONFIG)
@@ -286,8 +286,12 @@ def test_offline_stage_requires_a_checked_snapshot_on_the_persistent_volume(
         / config.model_revision
     )
     snapshot.mkdir(parents=True)
+    blobs = snapshot.parent.parent / "blobs"
+    blobs.mkdir()
     weights = snapshot / "model.safetensors"
-    weights.write_bytes(b"pinned-fp8-weights")
+    blob = blobs / "pinned-fp8-weights"
+    blob.write_bytes(b"pinned-fp8-weights")
+    weights.symlink_to(Path("../..") / "blobs" / blob.name)
     (root / "artifacts").mkdir()
     manifest = build_model_stage_manifest(hf_home, config, snapshot)
     (hf_home / "dgkv-v1-test-model-manifest.json").write_text(
@@ -303,6 +307,38 @@ def test_offline_stage_requires_a_checked_snapshot_on_the_persistent_volume(
 
     weights.write_bytes(b"mutate-fp8-weights")
     with pytest.raises(V1TestBenchmarkError, match="checksum mismatch"):
+        validate_offline_model_stage(root / "artifacts" / "preflight", config)
+
+
+def test_offline_stage_rejects_snapshot_links_outside_its_model_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_v1_test_config(CONFIG)
+    root = tmp_path / "volume"
+    hf_home = root / "hf"
+    snapshot = (
+        hf_home
+        / "hub"
+        / "models--RedHatAI--diffusiongemma-26B-A4B-it-FP8-dynamic"
+        / "snapshots"
+        / config.model_revision
+    )
+    snapshot.mkdir(parents=True)
+    outside = root / "outside-model-cache.safetensors"
+    outside.write_bytes(b"not-in-the-model-cache")
+    (snapshot / "model.safetensors").symlink_to(outside)
+    (root / "artifacts").mkdir()
+    manifest = build_model_stage_manifest(hf_home, config, snapshot)
+    (hf_home / "dgkv-v1-test-model-manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    monkeypatch.setenv("DGKV_PERSISTENT_ROOT", str(root))
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    monkeypatch.setattr("dgkv.v1_test_benchmark.MIN_VOLUME_FREE_BYTES", 1)
+
+    with pytest.raises(V1TestBenchmarkError, match="escapes its snapshot"):
         validate_offline_model_stage(root / "artifacts" / "preflight", config)
 
 
