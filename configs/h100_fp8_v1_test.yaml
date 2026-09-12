@@ -1,5 +1,5 @@
 schema_version: 1
-phase: h100_fp8_baseline
+benchmark: v1_test_benchmark
 
 model:
   source_repository: google/diffusiongemma-26B-A4B-it
@@ -23,6 +23,7 @@ runtime:
   gpu_memory_utilization: 0.85
   attention_backend: FLASH_ATTN
   flash_attn_version: 4
+  kv_cache_dtype: fp16
   sampling_device: cuda
   cpu_offload_gb: 0
 
@@ -30,15 +31,23 @@ generation:
   seed: 42
   batch_size: 1
   input_tokens: 4096
-  output_tokens: 1024
+  max_output_tokens: 1024
   canvas_length: 256
   max_denoising_steps: 48
   diffusion_sampler: entropy_bound
   diffusion_entropy_bound: 0.1
-  temperature: 0.0
-  ignore_eos: true
+  confidence_threshold: 0.005
+  stability_threshold: 1
+  t_min: 0.4
+  t_max: 0.8
+  honor_eos: true
   warmup_runs: 1
   measurement_runs: 3
-  prompt_seed: >-
-    Diffusion language models refine fixed token canvases in parallel while a
-    persistent causal prefix supplies reusable context for every denoising step.
+
+prompt:
+  dataset_repository: emozilla/pg19
+  dataset_revision: c021754c8e01c5b1cc83a1f549c1f97fbbb756b8
+  split: test
+  document_index: 0
+  token_offset: 0
+  lock_file: prompts/pg19_test_4096_redhat_fp8.json

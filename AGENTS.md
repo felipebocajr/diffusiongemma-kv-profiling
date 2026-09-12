@@ -6,16 +6,19 @@
 - Use `google/diffusiongemma-26B-A4B-it` as the official model source and a real FP8 model artifact or reproducible FP8 conversion recipe. Pin the model revision, FP8 artifact/recipe, vLLM revision, PyTorch, CUDA, and FlashAttention versions before any measured run.
 - Do not use the Q8_0 GGUF or llama.cpp as the main baseline. Preserve the existing A100/Q8_0/llama.cpp results and implementation as a preliminary experiment only.
 - The target runtime is vLLM on `sm_90`. A patched vLLM fork or custom CUDA extension is expected for the INT4 cache path; keep all runtime changes versioned in this repository.
-- Develop the H100 migration on `experiment/h100-fp8-int4` and preserve history. Do not rewrite or discard preliminary artifacts; merge into `main` only after the new path is validated.
+- Develop the H100 migration on `experiment/h100-fp8-int4` and preserve Git history. The earlier non-report-aligned H100 path was intentionally removed from the active tree; preserve the separate A100/Q8_0 preliminary artifacts unless the user explicitly retires them. Merge into `main` only after the new path is validated.
 
-## Phase 0 baseline gate
+## V1-test benchmark gate
 
-- Before implementing or benchmarking INT4, run an unmodified H100/FP8/vLLM baseline with FlashAttention-4 and GPU sampling.
-- Use one fixed 4,096-token input and request exactly 1,024 output tokens. Store the input token IDs or a content hash so the check is reproducible; a specific PG-19 sample is not required.
-- In one baseline process, run one excluded warmup followed by three measured requests. Record output tokens, generation time, observed TPS, GPU utilization, and the complete environment manifest.
+- Before implementing or benchmarking INT4, run the H100/FP8/vLLM **v1-test benchmark** with FlashAttention-4, GPU sampling, the pinned PG-19 `test` prompt, and the versioned telemetry patch.
+- Use the pinned 4,096-token PG-19 input and generate at most 1,024 output tokens with EOS honored. Store the token IDs, source revision/index/offset, tokenizer hash, and content hash; do not synthesize or repeat prompt text.
+- In one v1-test process, run one excluded warmup followed by three measured requests. Record finalized output tokens, generation wall time, observed TPS, denoising forwards, causal encoder forwards, TPF, derived TPS, GPU utilization, and the complete environment manifest.
+- Before creating the H100, require a clean committed source tree, a successful locked local/CI validation, immutable GHCR digest, and an explicitly approved current price. The H100 must be one `sm_90` device with at least 80 GB and no fallback or interruptible substitute.
+- Stage the complete pinned FP8 model on the persistent volume from a separately authorized CPU Pod. The H100 runner must require a checksum manifest, at least 25 GiB free on that volume, `HF_HOME` and artifacts under the mount, and `HF_HUB_OFFLINE=1` plus `TRANSFORMERS_OFFLINE=1`.
+- Run `--preflight` in its own artifact first, then `--smoke` in another. Preflight initializes but does not generate; smoke is one non-timed generation that proves the telemetry, EOS, sampler, F16 cache and resolved FA4 path. Any failure blocks the timed process.
 - Verify the resolved attention backend and version. Selecting a generic `FLASH_ATTN` backend is not sufficient evidence that FlashAttention-4 ran, and unexpected fallback invalidates the baseline.
 - Verify that sampling stays on the GPU and that the hot loop has no logits readback or avoidable device synchronization such as `tensor.cpu()`, `tensor.numpy()`, or `logits.cpu()`.
-- This phase is a technical gate, not a research result. Do not run GSM8K, paired significance tests, NVTX profiling, or the full memory experiment here. If performance remains far below the expected order of magnitude, diagnose the baseline before developing the INT4 kernel; do not require reproducing the report's derived 1,456 TPS exactly.
+- This is a methodological validation, not the complete/final F16-versus-INT4 benchmark and not a direct reproduction of the report's derived 1,456 TPS. Do not run GSM8K, paired significance tests, or the full memory experiment here. A CUDA-event profile may be run separately and must not contaminate the three timed requests.
 
 ## Scientific invariants
 
@@ -27,15 +30,15 @@
 - Prompt groups are contiguous chunks of at most 256 valid tokens. Each finalized 256-token canvas is its own group. Never infer group identity only from `position // 256`.
 - A committed group is immutable. Never recompute its scales or rewrite its packed payload.
 - Only causal PREFILL append may write the persistent cache. Active-canvas denoiser K/V is transient and must never be persisted or exported as committed cache.
-- The generation contract is seed 42, four 256-token canvases, and at most 48 Entropy-Bound steps.
+- The generation contract is seed 42, up to four 256-token canvases, at most 48 Entropy-Bound steps, and EOS honored before the 1,024-token maximum.
 - A correctness-only INT4 path may use a slow reference dequantization path, but it must be labeled non-performance. Final throughput requires a custom attention/read path without whole-cache F16 materialization, an F16 mirror, or attention fallback.
 - The 1K/16K/64K/128K memory experiment reserves cache capacity only. It does not construct a long prompt and excludes activations, CUDA workspaces, allocator overhead, and fragmentation.
 
 ## Final measurement protocol
 
-- Complete the work in this order: validated upstream FP8 baseline, slow INT4 correctness reference, optimized INT4 path, then final memory/throughput/numerical-error/quality comparison.
-- Throughput uses excluded F16 and INT4 warmups, followed by `F16, INT4, INT4, F16, F16, INT4` in independent sequential processes on the same Pod. Fewer than 1,024 generated tokens invalidates a measured run.
-- Report observed request throughput separately from derived throughput. Use `TPS_observed = output_tokens / generation_time`; label `TPF / t_fwd` as derived TPS, not observed TPS.
+- Complete the work in this order: validated H100/FP8 v1-test benchmark, slow INT4 correctness reference, optimized INT4 path, then final memory/throughput/numerical-error/quality comparison.
+- Throughput uses excluded F16 and INT4 warmups, followed by `F16, INT4, INT4, F16, F16, INT4` in independent sequential processes on the same Pod. EOS is honored; record finalized token counts and require the same termination contract for both modes rather than silently forcing 1,024 tokens.
+- Report observed request throughput separately from derived throughput. Use `TPS_observed = finalized_output_tokens / generation_wall_time`; label `TPF / t_fwd_denoise` as derived TPS, not observed TPS. For report-style TPF, use `finalized_output_tokens / (denoising_forwards + canvases - 1)`.
 - Detailed profiling must be separate from the six timed throughput processes. Add CUDA Events or NVTX only when needed to attribute kernel overhead; keep synchronization outside timed regions.
 - Quality uses the official complete GSM8K test split with identical generation settings for both modes and per-example outputs. Accuracy/exact match and changed examples are required; McNemar or bootstrap analysis is optional unless the final claim requires statistical significance.
 

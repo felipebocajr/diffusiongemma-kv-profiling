@@ -45,3 +45,19 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF \
             -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/llama.cpp/build-dgkv-cpu --parallel 2 --target llama-dgkv-profiler llama-dgkv-memory
+
+  vllm-v1-test-patch:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply the pinned vLLM telemetry patch
+        run: |
+          set -Eeuo pipefail
+          git clone --filter=blob:none https://github.com/vllm-project/vllm.git /tmp/vllm
+          git -C /tmp/vllm fetch --depth=1 origin ee0da84ab9e04ac7610e28580af62c365e898389
+          git -C /tmp/vllm checkout --detach ee0da84ab9e04ac7610e28580af62c365e898389
+          git -C /tmp/vllm apply --check "$GITHUB_WORKSPACE/patches/vllm/0001-dgkv-v1-test-telemetry.patch"
+          git -C /tmp/vllm apply "$GITHUB_WORKSPACE/patches/vllm/0001-dgkv-v1-test-telemetry.patch"
+          python3 -m compileall -q \
+            /tmp/vllm/vllm/model_executor/models/diffusion_gemma.py \
+            /tmp/vllm/vllm/v1/worker/gpu/model_runner.py

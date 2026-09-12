@@ -1,25 +1,72 @@
 # DiffusionGemma H100/FP8 persistent KV-cache experiment
 
-The main experiment is migrating to one H100, a pinned FP8 DiffusionGemma checkpoint, vLLM, FlashAttention-4, and GPU sampling. It will compare `KV_F16` against the project-specific `INT4_CANVAS256` format for the persistent causal encoder cache. The A100/Q8_0/llama.cpp implementation remains in place as a preliminary result while the new path is validated.
+The main experiment is migrating to one H100, a pinned FP8 DiffusionGemma checkpoint, vLLM, FlashAttention-4, and GPU sampling. It will compare `KV_F16` against the project-specific `INT4_CANVAS256` format for the persistent causal encoder cache. The A100/Q8_0/llama.cpp implementation remains in place as a preliminary result while the new H100 path is validated.
 
-## Phase 0: unmodified FP8 baseline
+## V1-test benchmark
 
-The first gate deliberately contains no custom INT4 code. Its purpose is to establish that the pinned upstream stack reaches the expected performance order of magnitude before kernel work begins.
+The **v1-test benchmark** is an intermediate H100/FP8 validation, not the complete/final F16-versus-INT4 benchmark. It uses a token-ID-locked PG-19 `test` prompt with 4,096 input tokens, generates at most 1,024 tokens with EOS honored, and runs one excluded warmup plus three measurements.
 
-- model: `RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic` at the revision in [`configs/h100_fp8_baseline.yaml`](configs/h100_fp8_baseline.yaml);
-- runtime: the pinned linux/amd64 vLLM `0.24.0` image, V2 model runner, H100 (`sm_90`), explicit `FLASH_ATTN` with FA4;
-- workload: one fixed 4,096-token input, one excluded warmup, then three measured 1,024-token requests;
-- outputs: resolved model/backend/cache metadata, per-run observed TPS, aggregate GPU utilization, token hashes, and checksums.
+- model: `RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic` at the pinned revision in [`configs/h100_fp8_v1_test.yaml`](configs/h100_fp8_v1_test.yaml);
+- runtime: pinned vLLM `0.24.0`, V2 model runner, H100 (`sm_90`), verified FA4, GPU sampling, and a versioned vLLM telemetry overlay;
+- metrics: `TPS_observed`, `TPF`, `t_fwd_denoise`, derived `TPS_report_style`, and decode-effective throughput; the artifact records actual causal encoder forwards separately;
+- reproducibility: the PG-19 source revision, document index/offset, text/tokenizer hashes, 4,096 token IDs, model/runtime revisions, raw telemetry, and checksums.
 
-The image build is manual through **Publish H100 FP8 baseline image**. It uses [`docker/h100-fp8-baseline.Dockerfile`](docker/h100-fp8-baseline.Dockerfile), starts SSH plus an idle foreground process, and does not launch inference. After publishing, run the baseline explicitly inside an authorized H100 environment:
+`TPS_report_style = TPF / t_fwd_denoise` follows the report's derived-metric convention, while `TPS_observed` remains end-to-end request throughput. The v1-test result must not be presented as a direct reproduction of the report's 1,456 TPS headline, which combines a seven-benchmark TPF aggregate with a PG-19 forward-time microbenchmark. [DiffusionGemma technical report](https://arxiv.org/html/2608.00146v1)
+
+The image build is manual through **Publish H100 FP8 v1-test image**. It starts SSH plus an idle foreground process and never launches inference. After a fresh live H100/price/image check and explicit authorization, run it inside the authorized environment:
 
 ```bash
 export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'
 export DGKV_SOURCE_COMMIT='<full 40-character commit>'
-./scripts/run_h100_fp8_baseline.sh
+./scripts/run_h100_fp8_v1_test.sh
 ```
 
-Nothing in this Phase 0 path creates, starts, stops, or terminates a Pod.
+Each run writes `artifacts/h100-fp8-v1-test-<UTC timestamp>/`. A separate `--profile-cuda` invocation may collect CUDA-event attribution; it is not the timed benchmark artifact.
+
+### H100 v1-test pre-flight
+
+This is the only operational path for the H100 v1-test. Before publishing an image, run
+`bash scripts/check_h100_fp8_v1_release.sh` from a clean committed tree; it runs the locked
+Python environment, Ruff and pytest. The manual image workflow then builds the exact commit,
+validates the vLLM patch and imports inside the published digest.
+
+The FP8 weights are never downloaded by the H100 benchmark. On a separately authorized,
+short-lived CPU Pod attached to the persistent volume, stage the exact model revision and its
+file hashes with:
+
+```bash
+PYTHONPATH=/opt/dgkv/src python3 -m dgkv.v1_test_model_stage \
+  --config /opt/dgkv/configs/h100_fp8_v1_test.yaml \
+  --persistent-root /workspace
+```
+
+The stage command does not create a Pod; it needs explicit authorization for that CPU Pod and
+requires at least 25 GiB free after the download. The H100 Pod must attach this same regional
+volume, have one H100 with at least 80 GB, use the immutable image digest, and have its current
+price approved before creation. It must not fall back to another GPU or an interruptible offer.
+
+On the authorized H100, use separate artifact directories for the two gates and for the timed
+benchmark. The runner forces the Hugging Face and Transformers clients offline and rejects an
+output outside `/workspace/artifacts`:
+
+```bash
+export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'
+export DGKV_SOURCE_COMMIT='<full 40-character commit>'
+export DGKV_PERSISTENT_ROOT=/workspace
+
+DGKV_OUTPUT_ROOT=/workspace/artifacts/h100-fp8-v1-test-preflight \
+  ./scripts/run_h100_fp8_v1_test.sh --preflight
+DGKV_OUTPUT_ROOT=/workspace/artifacts/h100-fp8-v1-test-smoke \
+  ./scripts/run_h100_fp8_v1_test.sh --smoke
+DGKV_OUTPUT_ROOT=/workspace/artifacts/h100-fp8-v1-test-<UTC timestamp> \
+  ./scripts/run_h100_fp8_v1_test.sh
+```
+
+`--preflight` initializes the model but does not generate text. `--smoke` runs one explicitly
+non-timed generation and validates telemetry, EOS, the sampler, F16 KV cache and the resolved
+FA4 backend. Only after both gates pass may the final command run its excluded warm-up plus three
+measurements. Retrieve the artifact and verify `SHA256SUMS` locally before stopping or
+terminating the H100.
 
 ## Preliminary A100/Q8_0 implementation
 
@@ -81,7 +128,10 @@ The final execution is exposed through three notebooks for visual progress while
 
 By default the notebooks only render existing artifacts. Set `DGKV_RUN_NATIVE=1` manually after the native binaries and model are present to launch an experiment. The image does not set this variable for you.
 
-## Future RunPod execution
+## Legacy A100/Q8_0 RunPod notes
+
+This section is retained only for the preliminary A100/Q8_0 implementation. It is not a valid
+deployment recipe, template or GPU choice for the H100/FP8 v1-test above.
 
 Use a single A100 80GB PCIe pod and preserve `/workspace` long enough to retrieve the artifacts. The Q8_0 model is large, so it remains on the persistent volume rather than being copied into every image.
 
