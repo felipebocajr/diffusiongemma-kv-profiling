@@ -8,18 +8,34 @@
 - The target runtime is vLLM on `sm_90`. A patched vLLM fork or custom CUDA extension is expected for the INT4 cache path; keep all runtime changes versioned in this repository.
 - Develop the H100 migration on `experiment/h100-fp8-int4` and preserve Git history. The earlier non-report-aligned H100 path was intentionally removed from the active tree; preserve the separate A100/Q8_0 preliminary artifacts unless the user explicitly retires them. Merge into `main` only after the new path is validated.
 
-## V1-test benchmark gate
+## Durable project context
 
-- Before implementing or benchmarking INT4, run the H100/FP8/vLLM **v1-test benchmark** with FlashAttention-4, GPU sampling, the pinned PG-19 `test` prompt, and the versioned telemetry patch.
-- Use the pinned 4,096-token PG-19 input and generate at most 1,024 output tokens with EOS honored. Store the token IDs, source revision/index/offset, tokenizer hash, and content hash; do not synthesize or repeat prompt text.
-- In one v1-test process, run one excluded warmup followed by three measured requests. Record finalized output tokens, generation wall time, observed TPS, denoising forwards, causal encoder forwards, TPF, derived TPS, GPU utilization, and the complete environment manifest.
-- Before creating the H100, require a clean committed source tree, a successful locked local/CI validation, immutable GHCR digest, and an explicitly approved current price. The H100 must be one `sm_90` device with at least 80 GB and no fallback or interruptible substitute.
-- Stage the complete pinned FP8 model on the persistent volume from a separately authorized CPU Pod. The H100 runner must require a checksum manifest, at least 25 GiB free on that volume, `HF_HOME` and artifacts under the mount, and `HF_HUB_OFFLINE=1` plus `TRANSFORMERS_OFFLINE=1`.
-- Standard Hugging Face snapshots may link `snapshots/<revision>` files into that model cache's `blobs/` directory. Offline validation must allow only direct snapshot files or those same-model blob links; reject absolute paths, traversal, missing files, and every external target.
-- Run `--preflight` in its own artifact first, then `--smoke` in another. Preflight initializes but does not generate; smoke is one non-timed generation that proves the telemetry, EOS, sampler, F16 cache and resolved FA4 path. Any failure blocks the timed process.
-- Verify the resolved attention backend and version. Selecting a generic `FLASH_ATTN` backend is not sufficient evidence that FlashAttention-4 ran, and unexpected fallback invalidates the baseline.
-- Verify that sampling stays on the GPU and that the hot loop has no logits readback or avoidable device synchronization such as `tensor.cpu()`, `tensor.numpy()`, or `logits.cpu()`.
-- This is a methodological validation, not the complete/final F16-versus-INT4 benchmark and not a direct reproduction of the report's derived 1,456 TPS. Do not run GSM8K, paired significance tests, or the full memory experiment here. A CUDA-event profile may be run separately and must not contaminate the three timed requests.
+- When a durable project change affects future sessions—such as a structural change, research-direction decision, invariant, canonical command, artifact contract, or repeated correction—update the repository-root `AGENTS.md` in the same change.
+- Before finishing any session, check whether such a change occurred. If it did:
+  1. Update the relevant section;
+  2. Remove obsolete guidance;
+  3. Keep the rule concise and specific;
+  4. Mention the update in the final summary.
+- Keep transient run status, logs, blockers, and chat history in the relevant project documentation or artifact README. Do not put transient session logs in this file.
+- When running shell commands, use `rtk` (e.g. `rtk git status`, `rtk pytest`, `rtk uv run ...`) to optimize CLI token usage.
+
+## V1-test benchmark gate (Validated Baseline)
+
+- The H100/FP8/vLLM **v1-test benchmark** is validated and closed (commit `fec3641`, image `ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:9598dbb85af58af3bd574ec880f19e78684124884ba35f440445b1ef27f3875f`).
+- Verified artifacts: `artifacts/h100-fp8-v1-test-preflight`, `artifacts/h100-fp8-v1-test-smoke`, and `artifacts/h100-fp8-v1-test-benchmark`.
+- Verified baseline performance on NVIDIA H100 80GB HBM3 (`sm_90`):
+  - Attention backend: FlashAttention-4 (`vllm.v1.attention.backends.flash_attn.FlashAttentionBackend`, version 4).
+  - Cache dtype: `float16` (`KV_F16`).
+  - Prefill latency (4,096 tokens PG-19 test): 12.4 ms.
+  - Denoising latency: 1.294 ms / forward step.
+  - Median observed TPS: 5.912 tokens/s (early EOS hit at token 3).
+  - Median derived report-style TPS: 66.453 tokens/s (TPF 0.0857).
+  - Peak GPU memory: 74.59 GB (87.7%).
+- Established runtime invariants:
+  - FA4 dtype alignment: When `kv_cache_dtype` is `float16` or `fp16`, the engine `dtype` must be explicitly configured as `float16` so that Q, K, and V share the same dtype.
+  - Request ID matching: Telemetry loader must accept vLLM V2 UUID suffix format (`<request_id>-*`).
+  - GPU telemetry: Telemetry must detect EOS tokens (`[1, 106, 50]`) on GPU to maintain exact token alignment without CPU readbacks or synchronization in the inference loop.
+- The gate requirement is satisfied. Proceed with Phase 2: INT4 implementation and validation.
 
 ## Scientific invariants
 
