@@ -27,7 +27,9 @@ def test_direct_backend_has_no_sdpa_or_alternate_cache_reader() -> None:
     assert "current_output = torch.empty_like(query)" in source
     assert "prefix_lse,\n                current_output," in source
     assert "self.mode == CACHE_MODE_VALIDATE" in source
+    assert "dynamic_causal=prefix_causal" in source
     assert "scaled_dot_product_attention" not in source
+
 
 
 def test_worker_resolves_the_registered_custom_backend_path() -> None:

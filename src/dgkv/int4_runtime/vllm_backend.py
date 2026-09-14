@@ -360,7 +360,10 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         )
         window = [-1, -1]
         if self.sliding_window is not None:
-            window = [self.sliding_window - 1, 0]
+            window = [self.sliding_window - 1, self.sliding_window - 1]
+        prefix_causal = torch.zeros(
+            metadata.query_start_loc.shape[0] - 1, dtype=torch.bool, device=query.device
+        )
         result, lse = flash_attn_varlen_func(
             q=query,
             k=key_f16,
@@ -372,6 +375,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             max_seqlen_k=metadata.prefix_len_cpu,
             softmax_scale=self.scale,
             causal=False,
+            dynamic_causal=prefix_causal,
             window_size=window,
             softcap=self.logits_soft_cap,
             return_softmax_lse=True,
