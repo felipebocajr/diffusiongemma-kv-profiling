@@ -1,0 +1,72 @@
+name: Publish H100 FP8 INT4 experiment image
+
+on:
+  push:
+    tags:
+      - "build-h100-fp8-int4-*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release ephemeral runner disk
+        run: |
+          set -Eeuo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo rm -rf /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          docker system prune --all --force
+          df -h
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: .
+          file: docker/h100-fp8-int4.Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:h100-fp8-int4-${{ github.sha }}
+          build-args: DGKV_SOURCE_COMMIT=${{ github.sha }}
+      - name: Record immutable digest
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+          printf '{"image":"%s","commit":"%s","digest":"%s","target_cuda_architecture":"sm_90","experiment":"h100_fp8_int4"}\n' \
+            "${IMAGE_NAME}" "${GITHUB_SHA}" "${IMAGE_DIGEST}" > h100-int4-image-digest.json
+      - name: Validate installed contracts without a GPU
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+          docker pull "${IMAGE_NAME}@${IMAGE_DIGEST}"
+          docker run --rm --entrypoint python3 "${IMAGE_NAME}@${IMAGE_DIGEST}" -c '
+          from importlib.metadata import entry_points, version
+          import torch
+          from vllm.model_executor.models import diffusion_gemma
+          assert version("vllm") == "0.24.0"
+          assert str(torch.__version__) == "2.11.0+cu130"
+          assert str(torch.version.cuda) == "13.0"
+          assert open("/opt/dgkv/SOURCE_COMMIT", encoding="utf-8").read().strip() == "${{ github.sha }}"
+          assert diffusion_gemma.DGKV_V1_TEST_TELEMETRY_SCHEMA == 1
+          plugins = {item.name: item.value for item in entry_points(group="vllm.general_plugins")}
+          assert plugins["dgkv_int4"] == "dgkv.int4_runtime.vllm_plugin:register"
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: h100-int4-image-digest-${{ github.sha }}
+          path: h100-int4-image-digest.json
+          if-no-files-found: error

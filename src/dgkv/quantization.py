@@ -72,13 +72,15 @@ def pack_int4(values: np.ndarray) -> np.ndarray:
 
 
 def unpack_int4(payload: np.ndarray, *, channels: int) -> np.ndarray:
-    """Unpack two's-complement signed nibbles to int8."""
+    """Unpack signed nibbles and reject the reserved ``-8`` code."""
     packed = np.asarray(payload, dtype=np.uint8)
     if channels <= 0 or channels % 2 or packed.shape[-1] * 2 != channels:
         raise QuantizationError("packed payload does not match the even channel count")
     result = np.empty((*packed.shape[:-1], channels), dtype=np.int8)
     low = packed & np.uint8(0x0F)
     high = packed >> np.uint8(4)
+    if np.any(low == 8) or np.any(high == 8):
+        raise QuantizationError("packed INT4 payload contains the reserved -8 code")
     result[..., 0::2] = np.where(low >= 8, low.astype(np.int16) - 16, low).astype(np.int8)
     result[..., 1::2] = np.where(high >= 8, high.astype(np.int16) - 16, high).astype(
         np.int8

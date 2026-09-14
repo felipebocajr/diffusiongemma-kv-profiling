@@ -26,8 +26,8 @@ Sem ablação de `group_size`.
 A execução segue estritamente esta ordem de gates:
 
 1. **Gate v1-test H100/FP8:** validação metodológica do baseline oficial (sem INT4).
-2. **Referência de correção INT4:** implementação lenta de referência para validação numérica (sem pretensão de performance).
-3. **Caminho INT4 otimizado:** runtime de atenção customizado sem materialização global em F16 e sem fallback.
+2. **Validação INT4 com cache comprometido em F16:** implementação que desquantiza todo o cache comprometido para F16 antes da atenção e não fornece resultados de throughput.
+3. **Atenção lendo o cache INT4 compactado:** runtime que lê o payload INT4 e as escalas F16 sem materializar todo o cache em F16 e sem fallback de atenção.
 4. **Comparação final:** avaliação completa de memória, throughput, erro numérico e GSM8K.
 
 ---

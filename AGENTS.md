@@ -6,6 +6,7 @@
 - Use `google/diffusiongemma-26B-A4B-it` as the official model source and a real FP8 model artifact or reproducible FP8 conversion recipe. Pin the model revision, FP8 artifact/recipe, vLLM revision, PyTorch, CUDA, and FlashAttention versions before any measured run.
 - Do not use the Q8_0 GGUF or llama.cpp as the main baseline. Preserve the existing A100/Q8_0/llama.cpp results and implementation as a preliminary experiment only.
 - The target runtime is vLLM on `sm_90`. A patched vLLM fork or custom CUDA extension is expected for the INT4 cache path; keep all runtime changes versioned in this repository.
+- Phase 2 lives in `src/dgkv/int4_runtime`, `configs/h100_fp8_int4.yaml`, and `docs/h100-fp8-int4-architecture.md`. Apply vLLM patches `0001`, `0002`, and `0003` in order. The custom backend stores signed packed nibbles and F16 scales, materializes the complete committed cache only in `INT4_DEQUANT_F16_VALIDATE`, and reads packed payloads directly in `INT4_CANVAS256`. Throughput remains ineligible until the H100 kernel, numerical, and mechanism-counter gates pass.
 - Develop the H100 migration on `experiment/h100-fp8-int4` and preserve Git history. The earlier non-report-aligned H100 path was intentionally removed from the active tree; preserve the separate A100/Q8_0 preliminary artifacts unless the user explicitly retires them. Merge into `main` only after the new path is validated.
 
 ## Durable project context
@@ -18,6 +19,11 @@
   4. Mention the update in the final summary.
 - Keep transient run status, logs, blockers, and chat history in the relevant project documentation or artifact README. Do not put transient session logs in this file.
 - When running shell commands, use `rtk` (e.g. `rtk git status`, `rtk pytest`, `rtk uv run ...`) to optimize CLI token usage.
+
+## Terminology precision
+
+- Describe every implementation by its observable mechanism and measurement scope. State the stored cache format, dequantization scope, attention backend, whether an F16 mirror exists, and whether the implementation is eligible for numerical validation, memory measurement, or throughput claims. Do not distinguish implementations only with relative adjectives.
+- Preserve formal names such as `INT4_CANVAS256`, `KV_F16`, FA4, and configuration identifiers exactly as defined by their contracts.
 
 ## V1-test benchmark gate (Validated Baseline)
 
@@ -48,16 +54,18 @@
 - A committed group is immutable. Never recompute its scales or rewrite its packed payload.
 - Only causal PREFILL append may write the persistent cache. Active-canvas denoiser K/V is transient and must never be persisted or exported as committed cache.
 - The generation contract is seed 42, up to four 256-token canvases, at most 48 Entropy-Bound steps, and EOS honored before the 1,024-token maximum.
-- A correctness-only INT4 path may use a slow reference dequantization path, but it must be labeled non-performance. Final throughput requires a custom attention/read path without whole-cache F16 materialization, an F16 mirror, or attention fallback.
+- An INT4 numerical-validation implementation may dequantize the complete committed cache to F16 before attention, but results from that implementation are ineligible for throughput claims. Final throughput requires an attention/read implementation that consumes the packed INT4 payload and F16 scales without whole-cache F16 materialization, an F16 mirror, or attention fallback.
 - The 1K/16K/64K/128K memory experiment reserves cache capacity only. It does not construct a long prompt and excludes activations, CUDA workspaces, allocator overhead, and fragmentation.
 
 ## Final measurement protocol
 
-- Complete the work in this order: validated H100/FP8 v1-test benchmark, slow INT4 correctness reference, optimized INT4 path, then final memory/throughput/numerical-error/quality comparison.
+- Complete the work in this order: validated H100/FP8 v1-test benchmark; INT4 numerical validation with complete committed-cache dequantization to F16 before attention; INT4 attention/read implementation that consumes packed INT4 payloads and F16 scales without whole-cache F16 materialization; then the final memory, throughput, numerical-error, and quality comparison.
 - Throughput uses excluded F16 and INT4 warmups, followed by `F16, INT4, INT4, F16, F16, INT4` in independent sequential processes on the same Pod. EOS is honored; record finalized token counts and require the same termination contract for both modes rather than silently forcing 1,024 tokens.
 - Report observed request throughput separately from derived throughput. Use `TPS_observed = finalized_output_tokens / generation_wall_time`; label `TPF / t_fwd_denoise` as derived TPS, not observed TPS. For report-style TPF, use `finalized_output_tokens / (denoising_forwards + canvases - 1)`.
 - Detailed profiling must be separate from the six timed throughput processes. Add CUDA Events or NVTX only when needed to attribute kernel overhead; keep synchronization outside timed regions.
 - Quality uses the official complete GSM8K test split with identical generation settings for both modes and per-example outputs. Accuracy/exact match and changed examples are required; McNemar or bootstrap analysis is optional unless the final claim requires statistical significance.
+- The canonical explicit command is `./scripts/run_h100_fp8_int4_experiment.sh --all`; resume with `./scripts/run_h100_fp8_int4_experiment.sh --resume <artifact-root>`. It runs data staging, preflight, kernel/numerical gates, eight capacity-only memory processes, two excluded warmups, six timed throughput processes, two separate profiling processes, two full GSM8K processes, and aggregation. It never manages Pod lifecycle.
+- The aggregate artifact contract is `results/throughput.csv`, `results/memory.csv`, `results/numerical_error.csv`, `results/quality_changed.jsonl`, `results/summary.json`, per-process raw logs/results, `run_manifest.json`, `state.json`, and `SHA256SUMS` below one timestamped `/workspace/artifacts/h100-fp8-int4-*` directory.
 
 ## Validation and artifacts
 

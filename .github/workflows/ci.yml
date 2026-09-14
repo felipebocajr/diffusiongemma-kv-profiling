@@ -46,11 +46,11 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/llama.cpp/build-dgkv-cpu --parallel 2 --target llama-dgkv-profiler llama-dgkv-memory
 
-  vllm-v1-test-patch:
+  vllm-patches:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Apply the pinned vLLM telemetry patch
+      - name: Apply the pinned vLLM patches
         run: |
           set -Eeuo pipefail
           git clone --filter=blob:none https://github.com/vllm-project/vllm.git /tmp/vllm
@@ -58,6 +58,19 @@ jobs:
           git -C /tmp/vllm checkout --detach ee0da84ab9e04ac7610e28580af62c365e898389
           git -C /tmp/vllm apply --check "$GITHUB_WORKSPACE/patches/vllm/0001-dgkv-v1-test-telemetry.patch"
           git -C /tmp/vllm apply "$GITHUB_WORKSPACE/patches/vllm/0001-dgkv-v1-test-telemetry.patch"
+          git -C /tmp/vllm apply --check "$GITHUB_WORKSPACE/patches/vllm/0002-dgkv-int4-cache-contract.patch"
+          git -C /tmp/vllm apply "$GITHUB_WORKSPACE/patches/vllm/0002-dgkv-int4-cache-contract.patch"
+          git -C /tmp/vllm apply --check "$GITHUB_WORKSPACE/patches/vllm/0003-dgkv-int4-eos-and-scheduler-metadata.patch"
+          git -C /tmp/vllm apply "$GITHUB_WORKSPACE/patches/vllm/0003-dgkv-int4-eos-and-scheduler-metadata.patch"
+          git -C /tmp/vllm diff --check
           python3 -m compileall -q \
+            /tmp/vllm/vllm/config/cache.py \
             /tmp/vllm/vllm/model_executor/models/diffusion_gemma.py \
+            /tmp/vllm/vllm/model_executor/models/gemma4.py \
+            /tmp/vllm/vllm/utils/torch_utils.py \
+            /tmp/vllm/vllm/v1/kv_cache_interface.py \
             /tmp/vllm/vllm/v1/worker/gpu/model_runner.py
+          python3 -m compileall -q \
+            "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/triton_kernels.py" \
+            "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/vllm_backend.py" \
+            "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/vllm_plugin.py"

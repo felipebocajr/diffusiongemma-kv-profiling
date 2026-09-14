@@ -34,6 +34,9 @@ notebook = [
 [project.scripts]
 dgkv = "dgkv.cli:main"
 
+[project.entry-points."vllm.general_plugins"]
+dgkv_int4 = "dgkv.int4_runtime.vllm_plugin:register"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/dgkv"]
 

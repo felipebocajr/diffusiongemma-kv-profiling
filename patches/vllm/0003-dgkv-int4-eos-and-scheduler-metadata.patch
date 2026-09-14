@@ -1,0 +1,145 @@
+# Applies after 0002-dgkv-int4-cache-contract.patch at vLLM commit
+# ee0da84ab9e04ac7610e28580af62c365e898389.
+# Computes causal-write lengths on GPU before attention, exposes the scheduler
+# length copy to the custom builder, and exports post-request mechanism counters.
+diff --git i/vllm/model_executor/models/diffusion_gemma.py w/vllm/model_executor/models/diffusion_gemma.py
+index 753b8f89a..06fdbd1e3 100644
+--- i/vllm/model_executor/models/diffusion_gemma.py
++++ w/vllm/model_executor/models/diffusion_gemma.py
+@@ -74,6 +74,20 @@ _DGKV_V1_PREFILL = 0
+ _DGKV_V1_DENOISE = 1
+ _DGKV_V1_CAUSAL_APPEND = 2
+ _DGKV_INT4_CACHE_DTYPE = "dgkv_int4_canvas256"
++_DGKV_INT4_COUNTER_NAMES = (
++    "packed_attention_calls",
++    "packed_payload_logical_bytes",
++    "scale_bank_logical_bytes",
++    "whole_cache_f16_materializations",
++    "whole_cache_f16_bytes",
++    "f16_shadow_allocated_bytes",
++    "attention_fallbacks",
++    "denoiser_persistent_writes",
++    "committed_group_rewrites",
++    "invalid_nibble_codes",
++    "current_fa4_calls",
++    "causal_group_layer_writes",
++)
+ 
+ 
+ class _DgkvV1Telemetry:
+@@ -121,6 +135,7 @@ class _DgkvV1Telemetry:
+         req_id: str,
+         phase_codes: list[int],
+         counters: dict[str, int],
++        int4_runtime: dict[str, Any] | None = None,
+     ) -> None:
+         if req_id in self._active:
+             raise RuntimeError(f"dgkv telemetry request {req_id} ended with an active step")
+@@ -166,6 +181,8 @@ class _DgkvV1Telemetry:
+                     "causal_append_cuda_seconds": cuda_seconds["causal_append"],
+                 }
+             )
++        if int4_runtime is not None:
++            payload["int4_runtime"] = int4_runtime
+         self.output_path.parent.mkdir(parents=True, exist_ok=True)
+         with self.output_path.open("a", encoding="utf-8") as handle:
+             handle.write(json.dumps(payload, sort_keys=True) + "\n")
+@@ -1085,6 +1102,8 @@ class DiffusionGemmaModelState(ModelState):
+         self.diffusion_states.add_request(req_index)
+         if self._dgkv_int4_enabled:
+             self.diffusion_states.reset_dgkv_int4_slot(req_index)
++            for decoder_layer in self.model.model.layers:
++                decoder_layer.self_attn.attn.dgkv_runtime_counters.zero_()
+         if self._dgkv_v1_telemetry is not None:
+             self._dgkv_v1_event_counts[req_index] = 0
+             self._dgkv_v1_phase_codes[req_index].fill_(-1)
+@@ -1099,6 +1118,23 @@ class DiffusionGemmaModelState(ModelState):
+         idx = self._req_id_to_index.pop(req_id, None)
+         if idx is not None:
+             if self._dgkv_v1_telemetry is not None:
++                int4_runtime = None
++                if self._dgkv_int4_enabled:
++                    layer_counters = torch.stack(
++                        [
++                            decoder_layer.self_attn.attn.dgkv_runtime_counters
++                            for decoder_layer in self.model.model.layers
++                        ]
++                    ).sum(dim=0)
++                    counter_values = [
++                        int(value) for value in layer_counters.cpu().tolist()
++                    ]
++                    int4_runtime = dict(
++                        zip(_DGKV_INT4_COUNTER_NAMES, counter_values, strict=True)
++                    )
++                    int4_runtime["request_valid"] = bool(
++                        self.diffusion_states.dgkv_request_valid[idx].item()
++                    )
+                 event_count = int(self._dgkv_v1_event_counts[idx].item())
+                 phase_codes = [
+                     int(value)
+@@ -1116,6 +1152,7 @@ class DiffusionGemmaModelState(ModelState):
+                         ),
+                         "finalized_tokens": int(self._dgkv_v1_finalized_tokens[idx].item()),
+                     },
++                    int4_runtime,
+                 )
+             self.diffusion_states.remove_request(idx)
+ 
+@@ -1305,6 +1342,33 @@ class DiffusionGemmaModelState(ModelState):
+             self._dgkv_request_slots[:actual_num_reqs].copy_(slots)
+             if actual_num_reqs < num_reqs:
+                 self._dgkv_request_slots[actual_num_reqs:num_reqs] = 0
++            query_lengths = (
++                input_batch.query_start_loc[1 : actual_num_reqs + 1]
++                - input_batch.query_start_loc[:actual_num_reqs]
++            ).to(torch.int32)
++            valid_write_lengths = query_lengths
++            if input_batch.num_draft_tokens > 0:
++                canvas = self.diffusion_states.canvas[slots]
++                canvas_offsets = torch.arange(
++                    canvas.shape[1], dtype=torch.int32, device=canvas.device
++                )
++                inside_query = canvas_offsets[None, :] < query_lengths[:, None]
++                eos_mask = inside_query & (
++                    (canvas == 1) | (canvas == 106) | (canvas == 50)
++                )
++                has_eos = eos_mask.any(dim=1)
++                first_eos = torch.argmax(eos_mask.to(torch.int32), dim=1) + 1
++                finalized_lengths = torch.where(
++                    has_eos, first_eos, query_lengths
++                ).to(torch.int32)
++                valid_write_lengths = torch.where(
++                    self.diffusion_states.is_encoder_phase[slots],
++                    finalized_lengths,
++                    query_lengths,
++                )
++            self.diffusion_states.dgkv_pending_valid_tokens[slots] = (
++                valid_write_lengths
++            )
+         if actual_num_reqs < num_reqs:
+             self._causal_buf[actual_num_reqs:num_reqs] = False
+         causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
+@@ -1318,6 +1382,7 @@ class DiffusionGemmaModelState(ModelState):
+             max_query_len=max_query_len,
+             seq_lens=input_batch.seq_lens,
+             max_seq_len=self.max_model_len,
++            seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+             block_tables=block_tables,
+             slot_mappings=slot_mappings,
+             kv_cache_config=kv_cache_config,
+diff --git i/vllm/model_executor/models/gemma4.py w/vllm/model_executor/models/gemma4.py
+index 56ec92fa0..92dd59b5f 100644
+--- i/vllm/model_executor/models/gemma4.py
++++ w/vllm/model_executor/models/gemma4.py
+@@ -522,6 +522,11 @@ class Gemma4Attention(nn.Module):
+                 ),
+                 persistent=False,
+             )
++            self.attn.register_buffer(
++                "dgkv_runtime_counters",
++                torch.zeros(12, dtype=torch.int64),
++                persistent=False,
++            )
+             self.attn.dgkv_layer_index = layer_idx
+             self.attn.dgkv_rope_cos_sin_cache = self.rotary_emb.cos_sin_cache
+ 

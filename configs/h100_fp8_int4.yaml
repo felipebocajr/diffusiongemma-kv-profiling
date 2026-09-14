@@ -1,0 +1,149 @@
+schema_version: 1
+experiment: h100_fp8_int4
+
+model:
+  source_repository: google/diffusiongemma-26B-A4B-it
+  execution_repository: RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic
+  execution_revision: 3b3dae4697494da5a290e9c0461954449e76c4f5
+  quantization_method: compressed-tensors
+  weight_bits: 8
+  activation_bits: 8
+  activation_dynamic: true
+  report_artifact_equivalence_demonstrated: false
+
+runtime:
+  engine: vllm
+  version: 0.24.0
+  revision: ee0da84ab9e04ac7610e28580af62c365e898389
+  torch_version: 2.11.0+cu130
+  torch_cuda: "13.0"
+  model_runner: v2
+  cuda_architecture: 90
+  gpu_name_contains: H100
+  tensor_parallel_size: 1
+  max_num_seqs: 1
+  max_num_batched_tokens: 5120
+  max_model_len: 5120
+  block_size: 16
+  gpu_memory_utilization: 0.85
+  model_dtype: float16
+  cpu_offload_gb: 0
+  enable_prefix_caching: false
+  enable_chunked_prefill: false
+  allow_preemption: false
+  denoise_cuda_graph_replay: true
+
+attention:
+  baseline_backend: FLASH_ATTN
+  flash_attn_version: 4
+  int4_backend: CUSTOM
+  int4_backend_class: dgkv.int4_runtime.vllm_backend.DGKVInt4Backend
+  int4_cache_dtype: dgkv_int4_canvas256
+  persistent_prefix_reader: triton_packed_int4_f16_scales
+  current_dense_reader: flash_attention_4
+  merge: stable_logsumexp
+  whole_cache_f16_materialization_in_direct_mode: false
+  f16_mirror_in_direct_mode: false
+  fallback_in_direct_mode: false
+
+cache:
+  formal_comparison_modes:
+    - KV_F16
+    - INT4_CANVAS256
+  validation_mode: INT4_DEQUANT_F16_VALIDATE
+  group_size: 256
+  quantized_min: -7
+  quantized_max: 7
+  zero_point: false
+  values_per_byte: 2
+  scale_dtype: float16
+  scale_scope: per_group_per_kv_head_per_channel
+  key_storage: normalized_pre_rope
+  value_storage: normalized
+  max_groups: 20
+  group_lifecycle:
+    - FREE
+    - WRITING
+    - COMMITTED
+
+generation:
+  seed: 42
+  batch_size: 1
+  input_tokens: 4096
+  max_output_tokens: 1024
+  canvas_length: 256
+  max_canvases: 4
+  max_denoising_steps: 48
+  diffusion_sampler: entropy_bound
+  diffusion_entropy_bound: 0.1
+  confidence_threshold: 0.005
+  stability_threshold: 1
+  t_min: 0.4
+  t_max: 0.8
+  honor_eos: true
+  eos_token_ids:
+    - 1
+    - 106
+    - 50
+
+prompt:
+  dataset_repository: emozilla/pg19
+  dataset_revision: c021754c8e01c5b1cc83a1f549c1f97fbbb756b8
+  split: test
+  document_index: 0
+  token_offset: 0
+  lock_file: prompts/pg19_test_4096_redhat_fp8.json
+
+quality:
+  dataset_repository: openai/gsm8k
+  dataset_revision: a8402b897b382048aed4a75738da3c83e908a7f9
+  config: main
+  split: test
+  expected_examples: 1319
+  per_example_output: true
+
+validation:
+  payload_and_scales_match_python_reference: bit_identical
+  dequant_rtol: 0.001
+  dequant_atol: 0.001
+  direct_attention_rtol: 0.02
+  direct_attention_atol: 0.02
+  lse_max_abs_error: 0.05
+  reject_nan_or_inf: true
+  required_layer_indices:
+    - 14
+    - 29
+  required_kv_head: 0
+
+measurement:
+  memory_token_capacities:
+    - 1024
+    - 16384
+    - 65536
+    - 131072
+  excluded_warmups:
+    - KV_F16
+    - INT4_CANVAS256
+  throughput_process_order:
+    - KV_F16
+    - INT4_CANVAS256
+    - INT4_CANVAS256
+    - KV_F16
+    - KV_F16
+    - INT4_CANVAS256
+
+image:
+  base: vllm/vllm-openai:v0.24.0@sha256:f9de5cd9fa907fbf6dbba691eb7db095d48ad58ea283e3eba7142f9a91e186e8
+  repository: ghcr.io/felipebocajr/diffusiongemma-kv-profiling
+  require_commit_addressed_tag: true
+  require_immutable_digest_at_run: true
+  start_services:
+    - ssh
+  automatic_inference: false
+
+storage:
+  persistent_root: /workspace
+  hf_home: /workspace/hf
+  artifact_root: /workspace/artifacts
+  packages_and_runtime_location: image
+  model_dataset_and_result_location: network_volume

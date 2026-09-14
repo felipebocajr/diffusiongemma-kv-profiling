@@ -2,6 +2,42 @@
 
 The main experiment is migrating to one H100, a pinned FP8 DiffusionGemma checkpoint, vLLM, FlashAttention-4, and GPU sampling. It will compare `KV_F16` against the project-specific `INT4_CANVAS256` format for the persistent causal encoder cache. The A100/Q8_0/llama.cpp implementation remains in place as a preliminary result while the new H100 path is validated.
 
+## H100 INT4 implementation
+
+Phase 2 now includes the CPU numerical oracle, Triton group writer, complete
+committed-cache F16 validation reader, packed INT4 attention reader, FA4
+current-token branch, stable log-sum-exp merge, vLLM plugin registration, GPU
+metadata lifecycle, EOS-bounded causal writes, and post-request mechanism
+counters. The pinned configuration is
+[`configs/h100_fp8_int4.yaml`](configs/h100_fp8_int4.yaml), and the tensor
+placement plus the write/read/RunPod flowcharts are in
+[`docs/h100-fp8-int4-architecture.md`](docs/h100-fp8-int4-architecture.md).
+
+The complete runner uses independent processes for all memory, warmup,
+throughput, profiling, and quality executions. It does not authorize throughput
+claims until the H100 kernel and numerical gates have produced passing
+artifacts. After publishing the commit-addressed image and explicitly starting
+the authorized Pod, run:
+
+```bash
+export DGKV_PERSISTENT_ROOT=/workspace
+export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'
+export DGKV_SOURCE_COMMIT='<full 40-character commit>'
+./scripts/run_h100_fp8_int4_experiment.sh --all
+```
+
+If a process fails, continue from the same atomic state with
+`./scripts/run_h100_fp8_int4_experiment.sh --resume <artifact-root>`. Neither
+command creates, starts, stops, or terminates a Pod.
+
+One timestamped `/workspace/artifacts/h100-fp8-int4-*` directory contains the
+run manifest and resumable state, every independent process log/result, and
+the final `throughput.csv`, `memory.csv`, `numerical_error.csv`,
+`quality_changed.jsonl`, `summary.json`, and `SHA256SUMS`. The numerical table
+reports K/V reconstruction error, complete-cache F16 materialization error,
+packed-attention output error, and log-sum-exp error for every required layer
+and token length.
+
 ## V1-test benchmark
 
 The **v1-test benchmark** is an intermediate H100/FP8 validation, not the complete/final F16-versus-INT4 benchmark. It uses a token-ID-locked PG-19 `test` prompt with 4,096 input tokens, generates at most 1,024 tokens with EOS honored, and runs one excluded warmup plus three measurements.
@@ -78,7 +114,7 @@ Repository preparation and image publication happen before any GPU allocation. N
 
 `INT4_CANVAS256` stores normalized K before RoPE and V directly. Values use symmetric signed INT4 in `[-7, 7]`, packed two per byte, with separate F16 per-channel K and V scales. Prompt groups are contiguous chunks of at most 256 tokens; each finalized canvas is one separate 256-token group. Explicit metadata stores group ID, start offset, valid length, K scale index, V scale index, the token-to-group mapping, and original token positions.
 
-Committed groups are immutable. The active denoiser canvas remains graph-local and is never written into the persistent cache. The correctness-first ggml read path consumes the authoritative device-resident packed bytes and scales, gathers scales through the explicit token-to-group map, and applies RoPE to K using the persisted original token positions before attention. Timed runs retain no F32 cache mirror. The native boundary rejects group sizes other than 256, and no `--group-size` option exists.
+Committed groups are immutable. The active denoiser canvas remains graph-local and is never written into the persistent cache. The preliminary ggml implementation reads the authoritative device-resident packed bytes and scales, gathers scales through the explicit token-to-group map, and applies RoPE to K using the persisted original token positions before attention; it is retained as an A100/Q8_0 result and is not the H100 throughput implementation. Timed runs retain no F32 cache mirror. The native boundary rejects group sizes other than 256, and no `--group-size` option exists.
 
 ## What is measured
 

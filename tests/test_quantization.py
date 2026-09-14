@@ -68,3 +68,8 @@ def test_pack_rejects_odd_channels_and_unclipped_values() -> None:
         pack_int4(np.zeros((1, 1, 3), dtype=np.int8))
     with pytest.raises(QuantizationError, match="clipped"):
         pack_int4(np.array([[[8, 0]]], dtype=np.int8))
+
+
+def test_unpack_rejects_reserved_negative_eight_code() -> None:
+    with pytest.raises(QuantizationError, match="reserved -8"):
+        unpack_int4(np.array([[[0x08]]], dtype=np.uint8), channels=2)
