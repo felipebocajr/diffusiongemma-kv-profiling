@@ -11,11 +11,11 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
-GROUP_SIZE = 256
-FREE = 0
-WRITING = 1
-COMMITTED = 2
-ALL_LAYER_BITS = (1 << 30) - 1
+GROUP_SIZE = tl.constexpr(256)
+FREE = tl.constexpr(0)
+WRITING = tl.constexpr(1)
+COMMITTED = tl.constexpr(2)
+ALL_LAYER_BITS = tl.constexpr((1 << 30) - 1)
 
 
 @triton.jit
@@ -206,10 +206,11 @@ def _quantize_store_kernel(
     block_pairs: tl.constexpr,
     keep_shadow: tl.constexpr,
 ):
-    kind = tl.program_id(0)
+    kind_and_head = tl.program_id(0)
+    kind = kind_and_head // num_kv_heads
+    kv_head = kind_and_head % num_kv_heads
     local_group = tl.program_id(1)
-    kv_head = tl.program_id(2)
-    pair_block = tl.program_id(3)
+    pair_block = tl.program_id(2)
     pair = pair_block * block_pairs + tl.arange(0, block_pairs)
     channel0 = pair * 2
     channel1 = channel0 + 1
@@ -258,10 +259,18 @@ def _quantize_store_kernel(
 
     scale0_f16 = (tl.max(tl.abs(x0), axis=0) / 7.0).to(tl.float16)
     scale1_f16 = (tl.max(tl.abs(x1), axis=0) / 7.0).to(tl.float16)
-    scale0 = scale0_f16.to(tl.float32)
-    scale1 = scale1_f16.to(tl.float32)
-    normalized0 = tl.where(scale0[None, :] > 0, x0 / scale0[None, :], 0.0)
-    normalized1 = tl.where(scale1[None, :] > 0, x1 / scale1[None, :], 0.0)
+    scale0_f64 = scale0_f16.to(tl.float64)
+    scale1_f64 = scale1_f16.to(tl.float64)
+    normalized0 = tl.where(
+        scale0_f64[None, :] > 0,
+        (x0.to(tl.float64) / scale0_f64[None, :]).to(tl.float32),
+        0.0,
+    )
+    normalized1 = tl.where(
+        scale1_f64[None, :] > 0,
+        (x1.to(tl.float64) / scale1_f64[None, :]).to(tl.float32),
+        0.0,
+    )
     magnitude0 = tl.floor(tl.abs(normalized0) + 0.5)
     magnitude1 = tl.floor(tl.abs(normalized1) + 0.5)
     quant0 = tl.where(normalized0 < 0, -magnitude0, magnitude0)
@@ -422,7 +431,7 @@ def quantize_store_groups(
     valid_upper_bound = key.shape[0]
     num_groups = triton.cdiv(valid_upper_bound, GROUP_SIZE)
     head_dim = key.shape[-1]
-    grid = (2, num_groups, key.shape[1], triton.cdiv(head_dim // 2, 32))
+    grid = (2 * key.shape[1], num_groups, triton.cdiv(head_dim // 2, 32))
     shadow = layer.dgkv_f16_shadow if keep_shadow else layer.dgkv_scale_bank
     _quantize_store_kernel[grid](
         key,
@@ -799,8 +808,8 @@ def _direct_prefix_attention_kernel(
             other=0.0,
         ).to(tl.float32)
         values = signed_v.to(tl.float32) * scale_v
-        invalid = active_token & tl.any(signed_k == -8, axis=1)
-        invalid |= active_token & tl.any(signed_v == -8, axis=1)
+        invalid = active_token & (tl.max((signed_k == -8).to(tl.int32), axis=1) > 0)
+        invalid |= active_token & (tl.max((signed_v == -8).to(tl.int32), axis=1) > 0)
         if tl.max(invalid.to(tl.int32), axis=0) > 0:
             tl.store(request_valid_ptr + slot, 0)
         scores = tl.sum(query[None, :] * key_rotated, axis=1) * softmax_scale
@@ -1027,8 +1036,8 @@ def _materialize_prefix_kernel(
         mask=matrix_mask,
         other=0.0,
     ).to(tl.float32)
-    k = signed_k.to(tl.float32) * scale_k
-    v = signed_v.to(tl.float32) * scale_v
+    k = (signed_k.to(tl.float32) * scale_k).to(tl.float16).to(tl.float32)
+    v = (signed_v.to(tl.float32) * scale_v).to(tl.float16).to(tl.float32)
     half = head_dim // 2
     paired_channel = tl.where(channel < half, channel + half, channel - half)
     signed_pair = _load_signed_nibble(
@@ -1054,7 +1063,7 @@ def _materialize_prefix_kernel(
         mask=matrix_mask,
         other=0.0,
     ).to(tl.float32)
-    paired = signed_pair.to(tl.float32) * pair_scale
+    paired = (signed_pair.to(tl.float32) * pair_scale).to(tl.float16).to(tl.float32)
     rotary_channel = tl.where(channel < half, channel, channel - half)
     cos = tl.load(
         cos_sin_ptr
@@ -1074,8 +1083,8 @@ def _materialize_prefix_kernel(
     output_offset = token[:, None] * stride_o_t + kv_head * stride_o_h + channel[None, :] * stride_o_d
     tl.store(key_output_ptr + output_offset, k_rotated, mask=matrix_mask)
     tl.store(value_output_ptr + output_offset, v, mask=matrix_mask)
-    invalid = active_token & tl.any(signed_k == -8, axis=1)
-    invalid |= active_token & tl.any(signed_v == -8, axis=1)
+    invalid = active_token & (tl.max((signed_k == -8).to(tl.int32), axis=1) > 0)
+    invalid |= active_token & (tl.max((signed_v == -8).to(tl.int32), axis=1) > 0)
     if tl.max(invalid.to(tl.int32), axis=0) > 0:
         tl.store(request_valid_ptr + slot, 0)
 

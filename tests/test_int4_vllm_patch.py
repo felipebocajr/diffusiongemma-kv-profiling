@@ -19,6 +19,10 @@ def test_int4_vllm_patch_declares_storage_and_metadata_contract() -> None:
     assert "dgkv_original_position" in patch
     assert "dgkv_layer_write_mask" in patch
     assert "q = self.rotary_emb(positions, q, k)[0]" in patch
+    assert "class FullAttentionSpec(AttentionSpec):" in patch
+    assert "class SlidingWindowSpec(AttentionSpec):" in patch
+    assert "((self.head_size // 2) + (self.head_size_v // 2))" in patch
+
 
 
 def test_int4_vllm_patch_does_not_claim_missing_attention_implementation() -> None:

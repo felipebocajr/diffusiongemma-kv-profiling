@@ -41,7 +41,10 @@
   - FA4 dtype alignment: When `kv_cache_dtype` is `float16` or `fp16`, the engine `dtype` must be explicitly configured as `float16` so that Q, K, and V share the same dtype.
   - Request ID matching: Telemetry loader must accept vLLM V2 UUID suffix format (`<request_id>-*`).
   - GPU telemetry: Telemetry must detect EOS tokens (`[1, 106, 50]`) on GPU to maintain exact token alignment without CPU readbacks or synchronization in the inference loop.
+  - vLLM INT4 KV-cache page sizing: Both `FullAttentionSpec` and `SlidingWindowSpec` must calculate `real_page_size_bytes` using packed INT4 dimensions `self.block_size * self.num_kv_heads * ((self.head_size // 2) + (self.head_size_v // 2)) * get_dtype_size(self.dtype)` (32,768 bytes/block) rather than falling through to unpacked 16-bit sizing (65,536 bytes/block).
+  - Triton sm_90 INT4 kernel invariants: Triton constants must use `tl.constexpr` at module level; launch grids must be 3D with `kind` and `kv_head` flattened on dim 0; reductions must use `tl.max(..., axis=1) > 0` rather than `tl.any`; tie-rounding during quantization division requires upcasting to `tl.float64`; and dequantized values in `materialize_prefix` must be explicitly cast to `tl.float16` before RoPE rotation.
 - The gate requirement is satisfied. Proceed with Phase 2: INT4 implementation and validation.
+
 
 ## Scientific invariants
 

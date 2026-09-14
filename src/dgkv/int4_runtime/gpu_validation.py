@@ -259,6 +259,8 @@ def _validate_case(
     ).astype(np.float16)
     query_positions = np.arange(length, length + query_count, dtype=np.int32)
     metadata.positions = torch.from_numpy(query_positions).cuda()
+    metadata.seq_lens = torch.tensor([length + query_count], dtype=torch.int32, device="cuda")
+    metadata.query_start_loc = torch.tensor([0, query_count], dtype=torch.int32, device="cuda")
     query_gpu = torch.from_numpy(query).cuda()
     direct_output = torch.empty_like(query_gpu)
     direct_lse = torch.empty(

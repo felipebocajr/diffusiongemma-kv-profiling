@@ -230,7 +230,7 @@ index 9269fbb44..89e693414 100644
  
  TORCH_DTYPE_TO_NUMPY_DTYPE = {
 diff --git i/vllm/v1/kv_cache_interface.py w/vllm/v1/kv_cache_interface.py
-index 5a2a5c5e2..2664f6c98 100644
+index 5a2a5c5e2..f51f673bc 100644
 --- i/vllm/v1/kv_cache_interface.py
 +++ w/vllm/v1/kv_cache_interface.py
 @@ -42,6 +42,7 @@ class KVQuantMode(IntEnum):
@@ -276,3 +276,31 @@ index 5a2a5c5e2..2664f6c98 100644
          if self.kv_quant_mode.is_nvfp4:
              # Packed layout: fp4 data + fp8 block scales per head.
              full_dim = nvfp4_kv_cache_full_dim(self.head_size)
+@@ -307,6 +322,13 @@ class FullAttentionSpec(AttentionSpec):
+ 
+     @property
+     def real_page_size_bytes(self) -> int:
++        if self.kv_quant_mode.is_dgkv_int4_canvas256:
++            return (
++                self.block_size
++                * self.num_kv_heads
++                * ((self.head_size // 2) + (self.head_size_v // 2))
++                * get_dtype_size(self.dtype)
++            )
+         if self.kv_quant_mode.is_nvfp4:
+             # Packed layout per head: fp4 data + fp8 block scales.
+             # fp4 data: head_size//2 bytes (2 fp4 values per byte)
+@@ -485,6 +507,13 @@ class SlidingWindowSpec(AttentionSpec):
+ 
+     @property
+     def real_page_size_bytes(self) -> int:
++        if self.kv_quant_mode.is_dgkv_int4_canvas256:
++            return (
++                self.block_size
++                * self.num_kv_heads
++                * ((self.head_size // 2) + (self.head_size_v // 2))
++                * get_dtype_size(self.dtype)
++            )
+         # Mirror ``FullAttentionSpec.real_page_size_bytes`` for NVFP4 KV cache.
+         if self.kv_quant_mode.is_nvfp4:
+             last_dim = nvfp4_kv_cache_full_dim(
