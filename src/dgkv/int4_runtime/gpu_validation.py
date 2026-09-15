@@ -60,6 +60,7 @@ def _layer_state(
             (1, max_groups), dtype=torch.uint8, device="cuda"
         ),
         dgkv_group_count=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        dgkv_committed_tokens=torch.zeros(1, dtype=torch.int32, device="cuda"),
         dgkv_token_to_group=torch.full(
             (1, length), -1, dtype=torch.int32, device="cuda"
         ),
@@ -184,6 +185,8 @@ def _validate_case(
         raise GPUValidationError("writer invalidated a valid request")
     if int(layer.dgkv_group_count.item()) != (length + 255) // 256:
         raise GPUValidationError("writer did not commit every explicit group")
+    if int(layer.dgkv_committed_tokens.item()) != length:
+        raise GPUValidationError("writer did not track committed tokens")
 
     payload = payload_gpu.cpu().numpy()
     scales = layer.dgkv_scale_bank[:, 0].cpu().numpy()

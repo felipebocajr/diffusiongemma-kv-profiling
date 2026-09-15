@@ -2,10 +2,10 @@
 # ee0da84ab9e04ac7610e28580af62c365e898389.
 # Computes causal-write lengths on GPU before attention, exposes the scheduler
 # length copy to the custom builder, and exports post-request mechanism counters.
-diff --git i/vllm/model_executor/models/diffusion_gemma.py w/vllm/model_executor/models/diffusion_gemma.py
-index 753b8f89a..06fdbd1e3 100644
---- i/vllm/model_executor/models/diffusion_gemma.py
-+++ w/vllm/model_executor/models/diffusion_gemma.py
+diff --git a/vllm/model_executor/models/diffusion_gemma.py b/vllm/model_executor/models/diffusion_gemma.py
+index b8b3866af..3250eca76 100644
+--- a/vllm/model_executor/models/diffusion_gemma.py
++++ b/vllm/model_executor/models/diffusion_gemma.py
 @@ -74,6 +74,20 @@ _DGKV_V1_PREFILL = 0
  _DGKV_V1_DENOISE = 1
  _DGKV_V1_CAUSAL_APPEND = 2
@@ -44,7 +44,34 @@ index 753b8f89a..06fdbd1e3 100644
          self.output_path.parent.mkdir(parents=True, exist_ok=True)
          with self.output_path.open("a", encoding="utf-8") as handle:
              handle.write(json.dumps(payload, sort_keys=True) + "\n")
-@@ -1085,6 +1102,8 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1054,6 +1071,13 @@ class DiffusionGemmaModelState(ModelState):
+             dtype=self.model_config.dtype,
+             device=device,
+         )
++        if self._dgkv_int4_enabled:
++            self._dgkv_committed_tokens_cpu = np.zeros(
++                self.max_num_reqs, dtype=np.int32
++            )
++            self._prompt_lens_cpu = np.zeros(
++                self.max_num_reqs, dtype=np.int32
++            )
+ 
+     def get_supported_generation_tasks(self):
+         return ("generate",)
+@@ -1080,6 +1104,12 @@ class DiffusionGemmaModelState(ModelState):
+             confidence_threshold=gen["confidence_threshold"],
+             embed_weight=self.model.model.embed_tokens.weight,
+             normalizer=self.model.model.normalizer,
++            dgkv_committed_tokens_cpu=(
++                self._dgkv_committed_tokens_cpu if self._dgkv_int4_enabled else None
++            ),
++            prompt_lens_cpu=(
++                self._prompt_lens_cpu if self._dgkv_int4_enabled else None
++            ),
+         ), None
+ 
+     def apply_staged_writes(self) -> None:
+@@ -1090,20 +1120,43 @@ class DiffusionGemmaModelState(ModelState):
          self.diffusion_states.add_request(req_index)
          if self._dgkv_int4_enabled:
              self.diffusion_states.reset_dgkv_int4_slot(req_index)
@@ -53,7 +80,20 @@ index 753b8f89a..06fdbd1e3 100644
          if self._dgkv_v1_telemetry is not None:
              self._dgkv_v1_event_counts[req_index] = 0
              self._dgkv_v1_phase_codes[req_index].fill_(-1)
-@@ -1099,6 +1118,23 @@ class DiffusionGemmaModelState(ModelState):
+             self._dgkv_v1_denoising_forwards[req_index] = 0
+             self._dgkv_v1_causal_encoder_forwards[req_index] = 0
+             self._dgkv_v1_finalized_tokens[req_index] = 0
+-        if not new_req_data.req_id.startswith("_warmup_"):
++        if hasattr(new_req_data, "prompt_token_ids"):
+             prompt_len = len(new_req_data.prompt_token_ids)
+-            self.diffusion_states.prompt_len[req_index] = prompt_len
++            if not new_req_data.req_id.startswith("_warmup_"):
++                self.diffusion_states.prompt_len[req_index] = prompt_len
++            if self._dgkv_int4_enabled:
++                self._prompt_lens_cpu[req_index] = prompt_len
++                self._dgkv_committed_tokens_cpu[req_index] = 0
+ 
+     def remove_request(self, req_id: str) -> None:
          idx = self._req_id_to_index.pop(req_id, None)
          if idx is not None:
              if self._dgkv_v1_telemetry is not None:
@@ -77,7 +117,7 @@ index 753b8f89a..06fdbd1e3 100644
                  event_count = int(self._dgkv_v1_event_counts[idx].item())
                  phase_codes = [
                      int(value)
-@@ -1116,6 +1152,7 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1121,6 +1174,7 @@ class DiffusionGemmaModelState(ModelState):
                          ),
                          "finalized_tokens": int(self._dgkv_v1_finalized_tokens[idx].item()),
                      },
@@ -85,7 +125,7 @@ index 753b8f89a..06fdbd1e3 100644
                  )
              self.diffusion_states.remove_request(idx)
  
-@@ -1305,6 +1342,33 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1310,6 +1364,49 @@ class DiffusionGemmaModelState(ModelState):
              self._dgkv_request_slots[:actual_num_reqs].copy_(slots)
              if actual_num_reqs < num_reqs:
                  self._dgkv_request_slots[actual_num_reqs:num_reqs] = 0
@@ -116,10 +156,26 @@ index 753b8f89a..06fdbd1e3 100644
 +            self.diffusion_states.dgkv_pending_valid_tokens[slots] = (
 +                valid_write_lengths
 +            )
++            is_prefill_t = torch.from_numpy(
++                input_batch.is_prefilling_np[:actual_num_reqs]
++            ).to(self.device)
++            slots_cpu = input_batch.idx_mapping_np[:actual_num_reqs]
++            committed_gpu = torch.where(
++                is_prefill_t,
++                torch.zeros_like(self.diffusion_states.dgkv_committed_tokens[slots]),
++                self.diffusion_states.dgkv_committed_tokens[slots],
++            )
++            committed_cpu = np.where(
++                input_batch.is_prefilling_np[:actual_num_reqs],
++                0,
++                self._dgkv_committed_tokens_cpu[slots_cpu],
++            )
++            self._dgkv_committed_tokens_gpu_slice = committed_gpu
++            self._dgkv_committed_tokens_cpu_slice = torch.from_numpy(committed_cpu)
          if actual_num_reqs < num_reqs:
              self._causal_buf[actual_num_reqs:num_reqs] = False
          causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
-@@ -1318,6 +1382,7 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1323,13 +1420,34 @@ class DiffusionGemmaModelState(ModelState):
              max_query_len=max_query_len,
              seq_lens=input_batch.seq_lens,
              max_seq_len=self.max_model_len,
@@ -127,10 +183,79 @@ index 753b8f89a..06fdbd1e3 100644
              block_tables=block_tables,
              slot_mappings=slot_mappings,
              kv_cache_config=kv_cache_config,
-diff --git i/vllm/model_executor/models/gemma4.py w/vllm/model_executor/models/gemma4.py
+             causal=causal,
+             positions=input_batch.positions[:num_tokens],
++            model_specific_attn_metadata=self if self._dgkv_int4_enabled else None,
+         )
+ 
++    def get_extra_common_attn_kwargs(
++        self,
++        kv_cache_group_id: int,
++        num_reqs: int,
++    ) -> dict[str, Any]:
++        if not self._dgkv_int4_enabled:
++            return {}
++        return {
++            "encoder_seq_lens": self._dgkv_committed_tokens_gpu_slice,
++            "encoder_seq_lens_cpu": self._dgkv_committed_tokens_cpu_slice,
++        }
++
++    def get_extra_attn_kwargs(
++        self,
++        attn_metadata_builder: Any,
++        num_reqs: int,
++    ) -> dict[str, Any]:
++        return {}
++
+     num_new_sampled_tokens_per_step: int = 0
+ 
+ 
+@@ -1360,6 +1478,8 @@ class DiffusionSampler:
+         entropy_bound: float,
+         embed_weight: torch.Tensor,
+         normalizer: torch.Tensor,
++        dgkv_committed_tokens_cpu: np.ndarray | None = None,
++        prompt_lens_cpu: np.ndarray | None = None,
+     ):
+         self.sampling_states = sampler.sampling_states
+         self.req_states = sampler.req_states
+@@ -1376,6 +1496,8 @@ class DiffusionSampler:
+         self.vocab_size = vocab_size
+         self.diffusion_states = diffusion_states
+         self.entropy_bound = entropy_bound
++        self._dgkv_committed_tokens_cpu = dgkv_committed_tokens_cpu
++        self._prompt_lens_cpu = prompt_lens_cpu
+ 
+         max_num_reqs = diffusion_states.max_num_reqs
+         device = diffusion_states.device
+@@ -1450,6 +1572,8 @@ class DiffusionSampler:
+             ps.astype(np.int64), device=states.is_encoder_phase.device
+         )
+         states.is_encoder_phase.index_fill_(0, ps_gpu, False)
++        if self._dgkv_committed_tokens_cpu is not None and self._prompt_lens_cpu is not None:
++            self._dgkv_committed_tokens_cpu[ps] = self._prompt_lens_cpu[ps]
+ 
+     def _handle_prefill(
+         self,
+@@ -1672,6 +1796,14 @@ class DiffusionSampler:
+                         argmax_tokens[local_idx][:k_i],
+                     )
+ 
++            if self._dgkv_committed_tokens_cpu is not None and is_committing.any():
++                is_comm_cpu = is_committing.cpu().numpy()
++                comm_toks_cpu = committed_tokens.cpu().numpy()
++                slots_cpu = decode_slots.cpu().numpy()
++                for is_c, c_tok, slot in zip(is_comm_cpu, comm_toks_cpu, slots_cpu):
++                    if is_c:
++                        self._dgkv_committed_tokens_cpu[int(slot)] += int(c_tok)
++
+             # Commit steps: is_committing was True at entry. Reassemble
+             # previously stashed logprobs and attach to SamplerOutput.
+             if is_committing.any() and self._pending_logprobs:
+diff --git a/vllm/model_executor/models/gemma4.py b/vllm/model_executor/models/gemma4.py
 index 56ec92fa0..92dd59b5f 100644
---- i/vllm/model_executor/models/gemma4.py
-+++ w/vllm/model_executor/models/gemma4.py
+--- a/vllm/model_executor/models/gemma4.py
++++ b/vllm/model_executor/models/gemma4.py
 @@ -522,6 +522,11 @@ class Gemma4Attention(nn.Module):
                  ),
                  persistent=False,

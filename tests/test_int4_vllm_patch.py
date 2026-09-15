@@ -22,6 +22,7 @@ def test_int4_vllm_patch_declares_storage_and_metadata_contract() -> None:
     assert "class FullAttentionSpec(AttentionSpec):" in patch
     assert "class SlidingWindowSpec(AttentionSpec):" in patch
     assert "((self.head_size // 2) + (self.head_size_v // 2))" in patch
+    assert "dgkv_committed_tokens" in patch
 
 
 
@@ -40,3 +41,6 @@ def test_eos_patch_limits_causal_write_before_attention_metadata_is_built() -> N
     assert "(canvas == 1) | (canvas == 106) | (canvas == 50)" in patch
     assert "dgkv_pending_valid_tokens" in patch
     assert "seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound" in patch
+    assert "_dgkv_committed_tokens_cpu" in patch
+    assert "model_specific_attn_metadata=self if self._dgkv_int4_enabled else None" in patch
+    assert "get_extra_common_attn_kwargs" in patch

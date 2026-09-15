@@ -73,6 +73,7 @@ class DGKVInt4Metadata(AttentionMetadata):
     max_query_len: int
     max_seq_len: int
     prefix_len_cpu: int
+    encoder_seq_lens: torch.Tensor | None = None
 
 
 class DGKVInt4MetadataBuilder(AttentionMetadataBuilder[DGKVInt4Metadata]):
@@ -98,11 +99,14 @@ class DGKVInt4MetadataBuilder(AttentionMetadataBuilder[DGKVInt4Metadata]):
             raise DGKVBackendError("INT4_CANVAS256 requires original token positions")
         if not isinstance(metadata.causal, torch.Tensor) or metadata.causal.numel() != 1:
             raise DGKVBackendError("INT4_CANVAS256 requires one GPU causal flag")
-        if metadata.seq_lens_cpu_upper_bound is None:
-            raise DGKVBackendError("INT4_CANVAS256 requires CPU scheduler sequence lengths")
         query_len = int(metadata.query_start_loc_cpu[1] - metadata.query_start_loc_cpu[0])
-        seq_len = int(metadata.seq_lens_cpu_upper_bound[0])
-        prefix_len = seq_len - query_len
+        if metadata.encoder_seq_lens_cpu is not None:
+            prefix_len = int(metadata.encoder_seq_lens_cpu[0])
+        elif metadata.seq_lens_cpu_upper_bound is not None:
+            seq_len = int(metadata.seq_lens_cpu_upper_bound[0])
+            prefix_len = seq_len - query_len
+        else:
+            raise DGKVBackendError("INT4_CANVAS256 requires sequence lengths")
         if query_len <= 0 or prefix_len < 0:
             raise DGKVBackendError("scheduler produced invalid query/prefix lengths")
         return DGKVInt4Metadata(
@@ -116,6 +120,7 @@ class DGKVInt4MetadataBuilder(AttentionMetadataBuilder[DGKVInt4Metadata]):
             max_query_len=metadata.max_query_len,
             max_seq_len=metadata.max_seq_len,
             prefix_len_cpu=prefix_len,
+            encoder_seq_lens=metadata.encoder_seq_lens,
         )
 
 
@@ -453,10 +458,13 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                     prefix_output,
                 )
             else:
-                prefix_len = attn_metadata.seq_lens[0] - (
-                    attn_metadata.query_start_loc[1]
-                    - attn_metadata.query_start_loc[0]
-                )
+                if attn_metadata.encoder_seq_lens is not None:
+                    prefix_len = attn_metadata.encoder_seq_lens[0]
+                else:
+                    prefix_len = attn_metadata.seq_lens[0] - (
+                        attn_metadata.query_start_loc[1]
+                        - attn_metadata.query_start_loc[0]
+                    )
                 has_prefix = (prefix_len > 0).to(torch.int64)
                 slot = layer.dgkv_request_slots[0]
                 committed_groups = layer.dgkv_group_count[slot].to(torch.int64)

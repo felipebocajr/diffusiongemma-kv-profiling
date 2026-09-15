@@ -45,8 +45,7 @@ def _reserve_groups_kernel(
 def _write_group_headers_kernel(
     request_slots_ptr,
     causal_ptr,
-    seq_lens_ptr,
-    query_start_ptr,
+    committed_tokens_ptr,
     pending_valid_tokens_ptr,
     pending_start_ptr,
     group_start_ptr,
@@ -59,8 +58,7 @@ def _write_group_headers_kernel(
     local_group = tl.program_id(0)
     slot = tl.load(request_slots_ptr)
     causal = tl.load(causal_ptr).to(tl.int1)
-    query_len = tl.load(query_start_ptr + 1) - tl.load(query_start_ptr)
-    logical_start = tl.load(seq_lens_ptr) - query_len
+    logical_start = tl.load(committed_tokens_ptr + slot)
     valid_tokens = tl.load(pending_valid_tokens_ptr + slot)
     base = tl.load(pending_start_ptr + slot)
     group_id = base + local_group
@@ -78,8 +76,7 @@ def _write_group_headers_kernel(
 def _write_token_metadata_kernel(
     request_slots_ptr,
     causal_ptr,
-    seq_lens_ptr,
-    query_start_ptr,
+    committed_tokens_ptr,
     positions_ptr,
     pending_valid_tokens_ptr,
     pending_start_ptr,
@@ -94,8 +91,7 @@ def _write_token_metadata_kernel(
     local = block * block_tokens + tl.arange(0, block_tokens)
     slot = tl.load(request_slots_ptr)
     causal = tl.load(causal_ptr).to(tl.int1)
-    query_len = tl.load(query_start_ptr + 1) - tl.load(query_start_ptr)
-    logical_start = tl.load(seq_lens_ptr) - query_len
+    logical_start = tl.load(committed_tokens_ptr + slot)
     valid_tokens = tl.load(pending_valid_tokens_ptr + slot)
     base = tl.load(pending_start_ptr + slot)
     logical = logical_start + local
@@ -133,8 +129,7 @@ def begin_causal_groups(layer: object, metadata: object, num_tokens: int) -> Non
     _write_group_headers_kernel[(num_groups,)](
         layer.dgkv_request_slots,
         metadata.causal,
-        metadata.seq_lens,
-        metadata.query_start_loc,
+        layer.dgkv_committed_tokens,
         layer.dgkv_pending_valid_tokens,
         layer.dgkv_pending_group_start,
         layer.dgkv_group_start,
@@ -148,8 +143,7 @@ def begin_causal_groups(layer: object, metadata: object, num_tokens: int) -> Non
     _write_token_metadata_kernel[(triton.cdiv(valid_tokens, 256),)](
         layer.dgkv_request_slots,
         metadata.causal,
-        metadata.seq_lens,
-        metadata.query_start_loc,
+        layer.dgkv_committed_tokens,
         metadata.positions,
         layer.dgkv_pending_valid_tokens,
         layer.dgkv_pending_group_start,
@@ -385,6 +379,8 @@ def _commit_groups_kernel(
     causal_ptr,
     pending_start_ptr,
     pending_count_ptr,
+    pending_valid_tokens_ptr,
+    committed_tokens_ptr,
     group_count_ptr,
     group_state_ptr,
     layer_mask_ptr,
@@ -412,6 +408,13 @@ def _commit_groups_kernel(
             COMMITTED,
             mask=causal & active_group & complete,
         )
+    valid_tokens = tl.load(pending_valid_tokens_ptr + slot)
+    old_committed = tl.load(committed_tokens_ptr + slot)
+    tl.store(
+        committed_tokens_ptr + slot,
+        old_committed + valid_tokens,
+        mask=causal & all_complete,
+    )
     tl.store(group_count_ptr + slot, base + pending_count, mask=causal & all_complete)
     tl.store(request_valid_ptr + slot, 0, mask=causal & ~all_complete)
     tl.store(pending_start_ptr + slot, -1, mask=causal & all_complete)
@@ -496,6 +499,8 @@ def quantize_store_groups(
             metadata.causal,
             layer.dgkv_pending_group_start,
             layer.dgkv_pending_group_count,
+            layer.dgkv_pending_valid_tokens,
+            layer.dgkv_committed_tokens,
             layer.dgkv_group_count,
             layer.dgkv_group_state,
             layer.dgkv_layer_write_mask,
@@ -607,6 +612,7 @@ def _direct_prefix_attention_kernel(
     query_positions_ptr,
     seq_lens_ptr,
     query_start_ptr,
+    committed_tokens_ptr,
     block_table_ptr,
     request_slots_ptr,
     token_to_group_ptr,
@@ -668,9 +674,7 @@ def _direct_prefix_attention_kernel(
     ).to(tl.float32)
     query_position = tl.load(query_positions_ptr + query_token)
     slot = tl.load(request_slots_ptr)
-    prefix_len = tl.load(seq_lens_ptr) - (
-        tl.load(query_start_ptr + 1) - tl.load(query_start_ptr)
-    )
+    prefix_len = tl.load(committed_tokens_ptr + slot)
     kv_head = query_head // (num_query_heads // num_kv_heads)
     half = head_dim // 2
     paired_channel = tl.where(channel < half, channel + half, channel - half)
@@ -864,6 +868,7 @@ def direct_prefix_attention(
         metadata.positions,
         metadata.seq_lens,
         metadata.query_start_loc,
+        layer.dgkv_committed_tokens,
         metadata.block_table,
         layer.dgkv_request_slots,
         layer.dgkv_token_to_group,

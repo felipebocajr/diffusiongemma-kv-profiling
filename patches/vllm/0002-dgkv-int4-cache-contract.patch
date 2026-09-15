@@ -4,10 +4,10 @@
 # the custom backend, and places request/group metadata on the GPU. It does not
 # by itself make INT4_CANVAS256 eligible for throughput results; the Triton
 # reader/writer and GPU parity gate remain required.
-diff --git i/vllm/config/cache.py w/vllm/config/cache.py
+diff --git a/vllm/config/cache.py b/vllm/config/cache.py
 index 9b96c6451..d0126797a 100644
---- i/vllm/config/cache.py
-+++ w/vllm/config/cache.py
+--- a/vllm/config/cache.py
++++ b/vllm/config/cache.py
 @@ -32,6 +32,7 @@ CacheDType = Literal[
      "int8_per_token_head",
      "fp8_per_token_head",
@@ -16,10 +16,10 @@ index 9b96c6451..d0126797a 100644
  ]
  MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
  MambaCacheMode = Literal["all", "align", "none"]
-diff --git i/vllm/model_executor/models/diffusion_gemma.py w/vllm/model_executor/models/diffusion_gemma.py
-index 5722cbde0..753b8f89a 100644
---- i/vllm/model_executor/models/diffusion_gemma.py
-+++ w/vllm/model_executor/models/diffusion_gemma.py
+diff --git a/vllm/model_executor/models/diffusion_gemma.py b/vllm/model_executor/models/diffusion_gemma.py
+index 5722cbde0..b8b3866af 100644
+--- a/vllm/model_executor/models/diffusion_gemma.py
++++ b/vllm/model_executor/models/diffusion_gemma.py
 @@ -73,6 +73,7 @@ DGKV_V1_TEST_TELEMETRY_SCHEMA = 1
  _DGKV_V1_PREFILL = 0
  _DGKV_V1_DENOISE = 1
@@ -28,7 +28,7 @@ index 5722cbde0..753b8f89a 100644
  
  
  class _DgkvV1Telemetry:
-@@ -844,6 +845,58 @@ class DiffusionGemmaRequestStates:
+@@ -844,6 +845,62 @@ class DiffusionGemmaRequestStates:
          self.accepted_canvas_history_len[slot_idx] = 0
          self.self_conditioning_embeds[slot_idx] = 0
  
@@ -70,6 +70,9 @@ index 5722cbde0..753b8f89a 100644
 +        self.dgkv_pending_valid_tokens = torch.zeros(
 +            self.max_num_reqs, dtype=torch.int32, device=self.device
 +        )
++        self.dgkv_committed_tokens = torch.zeros(
++            self.max_num_reqs, dtype=torch.int32, device=self.device
++        )
 +
 +    def reset_dgkv_int4_slot(self, slot_idx: int) -> None:
 +        self.dgkv_group_start[slot_idx].fill_(-1)
@@ -83,11 +86,12 @@ index 5722cbde0..753b8f89a 100644
 +        self.dgkv_pending_group_start[slot_idx] = -1
 +        self.dgkv_pending_group_count[slot_idx] = 0
 +        self.dgkv_pending_valid_tokens[slot_idx] = 0
++        self.dgkv_committed_tokens[slot_idx] = 0
 +
      def record_dgkv_v1_phases(
          self,
          slots: Any,
-@@ -925,6 +978,36 @@ class DiffusionGemmaModelState(ModelState):
+@@ -925,6 +982,37 @@ class DiffusionGemmaModelState(ModelState):
              hidden_size=text_config.hidden_size,
              stability_threshold=self.gen_config["stability_threshold"],
          )
@@ -111,6 +115,7 @@ index 5722cbde0..753b8f89a 100644
 +                "dgkv_pending_group_start",
 +                "dgkv_pending_group_count",
 +                "dgkv_pending_valid_tokens",
++                "dgkv_committed_tokens",
 +            )
 +            for decoder_layer in self.model.model.layers:
 +                attention = decoder_layer.self_attn.attn
@@ -124,7 +129,7 @@ index 5722cbde0..753b8f89a 100644
          self._req_id_to_index: dict[str, int] = {}
          self.diffusion_states.record_dgkv_v1_phases = self.record_dgkv_v1_phases
          self._dgkv_v1_telemetry = _DgkvV1Telemetry.from_environment()
-@@ -1000,6 +1083,8 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1000,6 +1088,8 @@ class DiffusionGemmaModelState(ModelState):
      def add_request(self, req_index: int, new_req_data: Any) -> None:
          self._req_id_to_index[new_req_data.req_id] = req_index
          self.diffusion_states.add_request(req_index)
@@ -133,7 +138,7 @@ index 5722cbde0..753b8f89a 100644
          if self._dgkv_v1_telemetry is not None:
              self._dgkv_v1_event_counts[req_index] = 0
              self._dgkv_v1_phase_codes[req_index].fill_(-1)
-@@ -1216,6 +1301,10 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1216,6 +1306,10 @@ class DiffusionGemmaModelState(ModelState):
          self._causal_buf[:actual_num_reqs] = self.diffusion_states.is_encoder_phase[
              slots
          ]
@@ -144,7 +149,7 @@ index 5722cbde0..753b8f89a 100644
          if actual_num_reqs < num_reqs:
              self._causal_buf[actual_num_reqs:num_reqs] = False
          causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
-@@ -1233,6 +1322,7 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1233,6 +1327,7 @@ class DiffusionGemmaModelState(ModelState):
              slot_mappings=slot_mappings,
              kv_cache_config=kv_cache_config,
              causal=causal,
@@ -152,10 +157,10 @@ index 5722cbde0..753b8f89a 100644
          )
  
      num_new_sampled_tokens_per_step: int = 0
-diff --git i/vllm/model_executor/models/gemma4.py w/vllm/model_executor/models/gemma4.py
+diff --git a/vllm/model_executor/models/gemma4.py b/vllm/model_executor/models/gemma4.py
 index 03e67c4ad..56ec92fa0 100644
---- i/vllm/model_executor/models/gemma4.py
-+++ w/vllm/model_executor/models/gemma4.py
+--- a/vllm/model_executor/models/gemma4.py
++++ b/vllm/model_executor/models/gemma4.py
 @@ -27,7 +27,7 @@ import torch
  from torch import nn
  
@@ -217,10 +222,10 @@ index 03e67c4ad..56ec92fa0 100644
  
              v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
              v = self.v_norm(v)
-diff --git i/vllm/utils/torch_utils.py w/vllm/utils/torch_utils.py
+diff --git a/vllm/utils/torch_utils.py b/vllm/utils/torch_utils.py
 index 9269fbb44..89e693414 100644
---- i/vllm/utils/torch_utils.py
-+++ w/vllm/utils/torch_utils.py
+--- a/vllm/utils/torch_utils.py
++++ b/vllm/utils/torch_utils.py
 @@ -48,6 +48,7 @@ STR_DTYPE_TO_TORCH_DTYPE = {
      "turboquant_k3v4_nc": torch.uint8,
      "turboquant_3bit_nc": torch.uint8,
@@ -229,10 +234,10 @@ index 9269fbb44..89e693414 100644
  }
  
  TORCH_DTYPE_TO_NUMPY_DTYPE = {
-diff --git i/vllm/v1/kv_cache_interface.py w/vllm/v1/kv_cache_interface.py
+diff --git a/vllm/v1/kv_cache_interface.py b/vllm/v1/kv_cache_interface.py
 index 5a2a5c5e2..f51f673bc 100644
---- i/vllm/v1/kv_cache_interface.py
-+++ w/vllm/v1/kv_cache_interface.py
+--- a/vllm/v1/kv_cache_interface.py
++++ b/vllm/v1/kv_cache_interface.py
 @@ -42,6 +42,7 @@ class KVQuantMode(IntEnum):
      INT8_PER_TOKEN_HEAD = 2  # per-token-head dynamic scales for int8
      FP8_PER_TOKEN_HEAD = 3  # per-token-head dynamic scales for fp8
