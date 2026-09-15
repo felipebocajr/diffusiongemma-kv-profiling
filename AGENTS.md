@@ -90,5 +90,6 @@ uv run pytest
 - Never create, start, stop, or terminate a RunPod Pod automatically from tests, notebooks, image entrypoints, or repository scripts.
 - Never start inference at container boot. Execution requires an explicit CLI command or an explicit notebook opt-in.
 - Before any billable RunPod action, re-check live H100 price and availability, volume, image digest, registry access, and the exact experiment command, then require explicit user authorization.
+- If off-pod debugging, local patch development, or an image build/publish cycle is required, proactively warn the user about running GPU costs and request authorization to stop the Pod rather than letting it idle during development.
 - GPU fixes belong in this repository and require a new image. Do not leave manual patches only on a Pod.
 - Before terminating a Pod, retrieve every artifact, verify checksums locally, and confirm that the only copy is not on ephemeral storage.
