@@ -64,7 +64,7 @@ def _write_group_headers_kernel(
     group_id = base + local_group
     group_offset = local_group * group_size
     length = tl.minimum(group_size, valid_tokens - group_offset)
-    in_range = causal & (length > 0) & (group_id < max_groups)
+    in_range = causal & (length > 0) & (group_id >= 0) & (group_id < max_groups)
     offset = slot * max_groups + group_id
     tl.store(group_start_ptr + offset, logical_start + group_offset, mask=in_range)
     tl.store(group_length_ptr + offset, length, mask=in_range)
@@ -223,8 +223,9 @@ def _quantize_store_kernel(
     )
     pair_mask = channel1 < head_dim
     token_mask = token < group_length
-    matrix_mask = causal & (state == WRITING) & token_mask[:, None] & pair_mask[None, :]
     source_token = group_begin + token[:, None]
+    token_in_bounds = (source_token < num_tokens) & token_mask[:, None]
+    matrix_mask = causal & (state == WRITING) & token_in_bounds & pair_mask[None, :]
     offset0 = (
         source_token * stride_x_t
         + kv_head * stride_x_h
@@ -310,7 +311,11 @@ def _quantize_store_kernel(
     tl.store(payload_ptr + payload_offset, packed.to(tl.uint8), mask=payload_mask)
 
     if keep_shadow:
-        logical_group_start = tl.load(group_start_ptr + state_offset)
+        logical_group_start = tl.load(
+            group_start_ptr + state_offset,
+            mask=(group_id >= 0) & (group_id < max_groups),
+            other=0,
+        )
         logical_token = logical_group_start + token[:, None]
         shadow_offset0 = (
             kind * stride_sh_kind
@@ -432,6 +437,8 @@ def quantize_store_groups(
 ) -> None:
     """Quantize all causal groups for one layer and finalize the layer bit."""
     valid_upper_bound = key.shape[0]
+    if valid_upper_bound <= 0:
+        return
     num_groups = triton.cdiv(valid_upper_bound, GROUP_SIZE)
     head_dim = key.shape[-1]
     grid = (2 * key.shape[1], num_groups, triton.cdiv(head_dim // 2, 32))
@@ -526,6 +533,7 @@ def _rope_current_kernel(
     num_heads: tl.constexpr,
     head_dim: tl.constexpr,
     block_dim: tl.constexpr,
+    max_position: tl.constexpr,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
@@ -537,15 +545,16 @@ def _rope_current_kernel(
     value = tl.load(source_ptr + base + channel * stride_d, mask=valid, other=0.0)
     paired = tl.load(source_ptr + base + pair * stride_d, mask=valid, other=0.0)
     position = tl.load(positions_ptr + token)
+    position_valid = (position >= 0) & (position < max_position)
     rotary_channel = tl.where(channel < half, channel, channel - half)
     cos = tl.load(
         cos_sin_ptr + position * stride_cs_p + rotary_channel * stride_cs_d,
-        mask=valid,
+        mask=valid & position_valid,
         other=0.0,
     )
     sin = tl.load(
         cos_sin_ptr + position * stride_cs_p + (half + rotary_channel) * stride_cs_d,
-        mask=valid,
+        mask=valid & position_valid,
         other=0.0,
     )
     rotated = tl.where(channel < half, value * cos - paired * sin, value * cos + paired * sin)
@@ -558,6 +567,8 @@ def apply_current_rope(
     cos_sin_cache: torch.Tensor,
     output: torch.Tensor,
 ) -> None:
+    if source.shape[0] <= 0:
+        return
     block_dim = triton.next_power_of_2(source.shape[-1])
     _rope_current_kernel[(source.shape[0], source.shape[1])](
         source,
@@ -573,6 +584,7 @@ def apply_current_rope(
         num_heads=source.shape[1],
         head_dim=source.shape[2],
         block_dim=block_dim,
+        max_position=cos_sin_cache.shape[0],
         num_warps=8,
     )
 
@@ -713,7 +725,7 @@ def _direct_prefix_attention_kernel(
             active_token &= key_position >= query_position - (sliding_window - 1)
         logical_block = logical // block_size
         physical_block_raw = tl.load(
-            block_table_ptr + logical_block * stride_bt_block,
+            block_table_ptr + slot * stride_bt_row + logical_block * stride_bt_block,
             mask=active_token,
             other=0,
         )
@@ -768,8 +780,8 @@ def _direct_prefix_attention_kernel(
             mask=matrix_active,
             other=0.0,
         ).to(tl.float32)
-        key_value = signed_k.to(tl.float32) * scale_k
-        key_pair = signed_pair.to(tl.float32) * scale_pair
+        key_value = (signed_k.to(tl.float32) * scale_k).to(tl.float16).to(tl.float32)
+        key_pair = (signed_pair.to(tl.float32) * scale_pair).to(tl.float16).to(tl.float32)
         cos = tl.load(
             cos_sin_ptr
             + key_position[:, None] * stride_cs_p
@@ -811,7 +823,7 @@ def _direct_prefix_attention_kernel(
             mask=matrix_active,
             other=0.0,
         ).to(tl.float32)
-        values = signed_v.to(tl.float32) * scale_v
+        values = (signed_v.to(tl.float32) * scale_v).to(tl.float16).to(tl.float32)
         invalid = active_token & (tl.max((signed_k == -8).to(tl.int32), axis=1) > 0)
         invalid |= active_token & (tl.max((signed_v == -8).to(tl.int32), axis=1) > 0)
         if tl.max(invalid.to(tl.int32), axis=0) > 0:
@@ -862,6 +874,8 @@ def direct_prefix_attention(
     logits_soft_cap: float,
 ) -> None:
     """Run packed-prefix attention without allocating a whole-cache F16 tensor."""
+    if query.shape[0] <= 0:
+        return
     block_d = triton.next_power_of_2(query.shape[-1])
     _direct_prefix_attention_kernel[(query.shape[0], query.shape[1])](
         query,
@@ -932,6 +946,7 @@ def _materialize_prefix_kernel(
     request_valid_ptr,
     key_output_ptr,
     value_output_ptr,
+    stride_bt_row: tl.constexpr,
     stride_bt_block: tl.constexpr,
     stride_p_kind: tl.constexpr,
     stride_p_block: tl.constexpr,
@@ -989,7 +1004,7 @@ def _materialize_prefix_kernel(
         tl.store(request_valid_ptr + slot, 0)
     active_token = token_mask & metadata_valid
     physical_block_raw = tl.load(
-        block_table_ptr + (token // block_size) * stride_bt_block,
+        block_table_ptr + slot * stride_bt_row + (token // block_size) * stride_bt_block,
         mask=active_token,
         other=0,
     )
@@ -1104,6 +1119,8 @@ def materialize_prefix_f16(
     prefix_len: int,
 ) -> None:
     """Dequantize the complete committed prefix and apply K RoPE."""
+    if prefix_len <= 0:
+        return
     head_dim = key_output.shape[-1]
     block_dim = triton.next_power_of_2(head_dim)
     _materialize_prefix_kernel[(triton.cdiv(prefix_len, 8), key_output.shape[1])](
@@ -1118,6 +1135,7 @@ def materialize_prefix_f16(
         layer.dgkv_request_valid,
         key_output,
         value_output,
+        stride_bt_row=metadata.block_table.stride(0),
         stride_bt_block=metadata.block_table.stride(1),
         stride_p_kind=payload.stride(0),
         stride_p_block=payload.stride(1),

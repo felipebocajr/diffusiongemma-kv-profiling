@@ -37,3 +37,8 @@ artifacts/**
 # OS/editor
 .DS_Store
 .vscode/
+
+# Teamwork and agent session logs
+.agents/
+ORIGINAL_REQUEST.md
+
