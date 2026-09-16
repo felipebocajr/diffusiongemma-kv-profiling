@@ -177,6 +177,12 @@ network volume contains model snapshots, dataset snapshots, and artifacts. The
 image entrypoint starts SSH and an idle foreground process only; inference
 begins only through the explicit experiment command.
 
+For the eight capacity-only processes, `total_bytes` is the exact sum of
+`numel * element_size` for cache and request-metadata tensors.
+`torch.cuda.memory_allocated()` is a separate allocator observation. Its
+non-negative difference from the logical tensor sum is recorded as
+`cuda_allocator_overhead_bytes` and excluded from the cache-capacity result.
+
 ## Implemented code and remaining execution gate
 
 The current repository contains:

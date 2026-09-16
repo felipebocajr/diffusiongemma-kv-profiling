@@ -375,6 +375,48 @@ def _run_generation_stage(
     }
 
 
+def _validate_capacity_measurement(
+    *,
+    tensor_contract_bytes: int,
+    expected_total_bytes: int,
+    cuda_allocated_delta_bytes: int,
+) -> int:
+    """Validate logical tensor bytes without treating allocator rounding as payload."""
+    if tensor_contract_bytes != expected_total_bytes:
+        raise ExperimentWorkerError(
+            "allocated tensors disagree with the capacity contract: "
+            f"{tensor_contract_bytes} logical bytes versus {expected_total_bytes} expected"
+        )
+    allocator_overhead_bytes = cuda_allocated_delta_bytes - tensor_contract_bytes
+    if allocator_overhead_bytes < 0:
+        raise ExperimentWorkerError(
+            "CUDA allocator accounting is smaller than the tensor contract: "
+            f"{cuda_allocated_delta_bytes} allocated bytes versus "
+            f"{tensor_contract_bytes} logical bytes"
+        )
+    return allocator_overhead_bytes
+
+
+def _memory_allocator_overhead(result: Mapping[str, Any]) -> int:
+    included = result.get("included")
+    if not isinstance(included, Mapping):
+        raise ExperimentWorkerError("memory result is missing included byte accounting")
+    total_bytes = int(included["total_bytes"])
+    tensor_contract_bytes = int(result.get("tensor_contract_bytes", total_bytes))
+    measured_delta = int(result["cuda_memory_allocated_delta_bytes"])
+    derived = _validate_capacity_measurement(
+        tensor_contract_bytes=tensor_contract_bytes,
+        expected_total_bytes=total_bytes,
+        cuda_allocated_delta_bytes=measured_delta,
+    )
+    reported = result.get("cuda_allocator_overhead_bytes")
+    if reported is not None and int(reported) != derived:
+        raise ExperimentWorkerError(
+            "memory result reports allocator overhead inconsistent with its byte accounting"
+        )
+    return derived
+
+
 def _allocate_memory(
     config: H100INT4Config,
     mode: str,
@@ -425,7 +467,7 @@ def _allocate_memory(
             )
             tensors.append(torch.empty(payload_spec.shape, dtype=torch.uint8, device="cuda"))
             tensors.append(torch.empty(scale_spec.shape, dtype=torch.float16, device="cuda"))
-        metadata_spec = DGKVRequestMetadataSpec(1, max_groups, capacity)
+        DGKVRequestMetadataSpec(1, max_groups, capacity).validate()
         tensors.extend(
             (
                 torch.empty((1, max_groups), dtype=torch.int32, device="cuda"),
@@ -440,22 +482,18 @@ def _allocate_memory(
                 torch.empty((1, 3), dtype=torch.int32, device="cuda"),
             )
         )
-        if sum(tensor.numel() * tensor.element_size() for tensor in tensors) != (
-            expected["total_bytes"]
-        ):
-            raise ExperimentWorkerError(
-                f"allocated INT4 tensors disagree with metadata contract {metadata_spec.total_nbytes}"
-            )
     else:
         raise ExperimentWorkerError("memory stage accepts only formal comparison modes")
+    tensor_contract_bytes = sum(tensor.numel() * tensor.element_size() for tensor in tensors)
     torch.cuda.synchronize()
     after_allocated = int(torch.cuda.memory_allocated())
     after_reserved = int(torch.cuda.memory_reserved())
     measured_delta = after_allocated - before_allocated
-    if measured_delta != expected["total_bytes"]:
-        raise ExperimentWorkerError(
-            f"CUDA allocated {measured_delta} bytes; tensor contract is {expected['total_bytes']}"
-        )
+    allocator_overhead_bytes = _validate_capacity_measurement(
+        tensor_contract_bytes=tensor_contract_bytes,
+        expected_total_bytes=expected["total_bytes"],
+        cuda_allocated_delta_bytes=measured_delta,
+    )
     return {
         "schema_version": 1,
         "stage": "memory",
@@ -471,7 +509,9 @@ def _allocate_memory(
             "fragmentation",
             "mechanism_telemetry_counters",
         ],
+        "tensor_contract_bytes": tensor_contract_bytes,
         "cuda_memory_allocated_delta_bytes": measured_delta,
+        "cuda_allocator_overhead_bytes": allocator_overhead_bytes,
         "cuda_memory_reserved_delta_bytes": after_reserved - before_reserved,
         "gpu": gpu,
     }
@@ -620,6 +660,7 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
             "cuda_memory_allocated_delta_bytes": row[
                 "cuda_memory_allocated_delta_bytes"
             ],
+            "cuda_allocator_overhead_bytes": _memory_allocator_overhead(row),
         }
         for row in memory
     ]

@@ -60,6 +60,7 @@
 - The generation contract is seed 42, up to four 256-token canvases, at most 48 Entropy-Bound steps, and EOS honored before the 1,024-token maximum.
 - An INT4 numerical-validation implementation may dequantize the complete committed cache to F16 before attention, but results from that implementation are ineligible for throughput claims. Final throughput requires an attention/read implementation that consumes the packed INT4 payload and F16 scales without whole-cache F16 materialization, an F16 mirror, or attention fallback.
 - The 1K/16K/64K/128K memory experiment reserves cache capacity only. It does not construct a long prompt and excludes activations, CUDA workspaces, allocator overhead, and fragmentation.
+- Memory `total_bytes` is the exact logical tensor sum. Record `torch.cuda.memory_allocated()` and its non-negative allocator overhead separately; never require allocator-accounted bytes to equal the logical contract exactly.
 
 ## Final measurement protocol
 

@@ -3,6 +3,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from dgkv.int4_runtime.experiment_worker import (
+    ExperimentWorkerError,
+    _memory_allocator_overhead,
+    _validate_capacity_measurement,
+)
 from dgkv.int4_runtime.layout import (
     DGKVLayerScaleBankSpec,
     DGKVPagedPayloadSpec,
@@ -75,6 +80,55 @@ def test_int4_capacity_is_smaller_than_f16_at_every_measured_capacity() -> None:
         f16 = f16_cache_capacity_bytes(capacity)
 
         assert int4["total_bytes"] < f16["total_bytes"]
+
+
+def test_capacity_measurement_keeps_cuda_allocator_rounding_out_of_contract() -> None:
+    overhead = _validate_capacity_measurement(
+        tensor_contract_bytes=1025,
+        expected_total_bytes=1025,
+        cuda_allocated_delta_bytes=1536,
+    )
+
+    assert overhead == 511
+
+
+def test_capacity_measurement_rejects_a_logical_tensor_contract_mismatch() -> None:
+    with pytest.raises(ExperimentWorkerError, match="capacity contract"):
+        _validate_capacity_measurement(
+            tensor_contract_bytes=1024,
+            expected_total_bytes=1025,
+            cuda_allocated_delta_bytes=1536,
+        )
+
+
+def test_capacity_measurement_rejects_impossible_cuda_accounting() -> None:
+    with pytest.raises(ExperimentWorkerError, match="smaller than the tensor contract"):
+        _validate_capacity_measurement(
+            tensor_contract_bytes=1025,
+            expected_total_bytes=1025,
+            cuda_allocated_delta_bytes=1024,
+        )
+
+
+def test_memory_aggregation_derives_overhead_for_pre_fix_result() -> None:
+    result = {
+        "included": {"total_bytes": 1025},
+        "cuda_memory_allocated_delta_bytes": 1536,
+    }
+
+    assert _memory_allocator_overhead(result) == 511
+
+
+def test_memory_aggregation_rejects_inconsistent_reported_overhead() -> None:
+    result = {
+        "included": {"total_bytes": 1025},
+        "tensor_contract_bytes": 1025,
+        "cuda_memory_allocated_delta_bytes": 1536,
+        "cuda_allocator_overhead_bytes": 0,
+    }
+
+    with pytest.raises(ExperimentWorkerError, match="inconsistent"):
+        _memory_allocator_overhead(result)
 
 
 def test_metadata_spec_rejects_insufficient_group_capacity() -> None:
