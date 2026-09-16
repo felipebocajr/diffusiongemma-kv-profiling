@@ -132,10 +132,9 @@ class H100INT4Config:
                 },
             },
         }
-        if mode == CACHE_MODE_VALIDATE:
-            # Complete-cache F16 materialization changes size as canvases are
-            # committed. This validation-only engine runs eagerly; the direct
-            # packed reader keeps its length on GPU and remains graph eligible.
+        if mode in (CACHE_MODE_DIRECT, CACHE_MODE_VALIDATE):
+            # Custom INT4 runtime uses dynamic canvas-group tracking and Triton
+            # kernels that execute eagerly without CUDA graph capture overhead.
             kwargs["enforce_eager"] = True
         return kwargs
 

@@ -44,6 +44,9 @@ def test_engine_kwargs_keep_model_fp8_separate_from_kv_cache_format() -> None:
     }
     assert direct["enable_prefix_caching"] is False
     assert direct["enable_chunked_prefill"] is False
+    assert direct.get("enforce_eager") is True
+    assert validation.get("enforce_eager") is True
+    assert "enforce_eager" not in baseline
 
 
 def test_config_rejects_group_size_drift(tmp_path: Path) -> None:
