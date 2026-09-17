@@ -1,13 +1,8 @@
-# Applies after 0002-dgkv-int4-cache-contract.patch at vLLM commit
-# ee0da84ab9e04ac7610e28580af62c365e898389.
-# Computes causal-write lengths on GPU before attention, keeps committed-prefix
-# state GPU-resident for the packed reader, and exports post-request mechanism
-# counters with a layout shared by the Triton kernels.
-diff --git a/vllm/model_executor/models/diffusion_gemma.py b/vllm/model_executor/models/diffusion_gemma.py
-index b8b3866af..1f98e81b0 100644
---- a/vllm/model_executor/models/diffusion_gemma.py
-+++ b/vllm/model_executor/models/diffusion_gemma.py
-@@ -74,6 +74,31 @@ _DGKV_V1_PREFILL = 0
+diff --git i/vllm/model_executor/models/diffusion_gemma.py w/vllm/model_executor/models/diffusion_gemma.py
+index 34952e1e9..9d6e99d4f 100644
+--- i/vllm/model_executor/models/diffusion_gemma.py
++++ w/vllm/model_executor/models/diffusion_gemma.py
+@@ -74,6 +74,32 @@ _DGKV_V1_PREFILL = 0
  _DGKV_V1_DENOISE = 1
  _DGKV_V1_CAUSAL_APPEND = 2
  _DGKV_INT4_CACHE_DTYPE = "dgkv_int4_canvas256"
@@ -36,19 +31,19 @@ index b8b3866af..1f98e81b0 100644
 +    != "invalid_nibble_codes"
 +):
 +    raise RuntimeError("DGKV INT4 runtime counter layout drifted from its kernels")
++_DGKV_INT4_CACHE_DTYPE = "dgkv_int4_canvas256"
  
  
  class _DgkvV1Telemetry:
-@@ -134,6 +159,7 @@ class _DgkvV1Telemetry:
-         req_id: str,
+@@ -138,6 +164,7 @@ class _DgkvV1Telemetry:
          phase_codes: list[int],
          counters: dict[str, int],
          request_wall_seconds: float,
 +        int4_runtime: dict[str, Any] | None = None,
      ) -> None:
-         if req_id in self._active:
-             raise RuntimeError(f"dgkv telemetry request {req_id} ended with an active step")
-@@ -166,6 +192,8 @@ class _DgkvV1Telemetry:
+         if request_wall_seconds <= 0:
+             raise RuntimeError("dgkv telemetry request wall time must be positive")
+@@ -188,6 +215,8 @@ class _DgkvV1Telemetry:
                      "causal_append_cuda_seconds": cuda_seconds["causal_append"],
                  }
              )
@@ -57,7 +52,7 @@ index b8b3866af..1f98e81b0 100644
          self.output_path.parent.mkdir(parents=True, exist_ok=True)
          with self.output_path.open("a", encoding="utf-8") as handle:
              handle.write(json.dumps(payload, sort_keys=True) + "\n")
-@@ -1090,6 +1118,8 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1112,6 +1141,8 @@ class DiffusionGemmaModelState(ModelState):
          self.diffusion_states.add_request(req_index)
          if self._dgkv_int4_enabled:
              self.diffusion_states.reset_dgkv_int4_slot(req_index)
@@ -66,11 +61,10 @@ index b8b3866af..1f98e81b0 100644
          if self._dgkv_v1_telemetry is not None:
              self._dgkv_v1_event_counts[req_index] = 0
              self._dgkv_v1_phase_codes[req_index].fill_(-1)
-@@ -1121,6 +1150,23 @@ class DiffusionGemmaModelState(ModelState):
-         idx = self._req_id_to_index.pop(req_id, None)
+@@ -1128,6 +1159,27 @@ class DiffusionGemmaModelState(ModelState):
          if idx is not None:
              if self._dgkv_v1_telemetry is not None:
-                request_wall_seconds = self._dgkv_v1_telemetry.mark_request_terminal(req_id)
+                 request_wall_seconds = self._dgkv_v1_telemetry.mark_request_terminal(req_id)
 +                # The terminal time was captured before all counter readbacks.
 +                int4_runtime = None
 +                if self._dgkv_int4_enabled:
@@ -95,8 +89,7 @@ index b8b3866af..1f98e81b0 100644
                  event_count = int(self._dgkv_v1_event_counts[idx].item())
                  phase_codes = [
                      int(value)
-@@ -1144,6 +1190,7 @@ class DiffusionGemmaModelState(ModelState):
-                         ),
+@@ -1146,6 +1198,7 @@ class DiffusionGemmaModelState(ModelState):
                          "finalized_tokens": int(self._dgkv_v1_finalized_tokens[idx].item()),
                      },
                      request_wall_seconds,
@@ -104,7 +97,7 @@ index b8b3866af..1f98e81b0 100644
                  )
              self.diffusion_states.remove_request(idx)
  
-@@ -1310,6 +1358,36 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1335,6 +1388,36 @@ class DiffusionGemmaModelState(ModelState):
              self._dgkv_request_slots[:actual_num_reqs].copy_(slots)
              if actual_num_reqs < num_reqs:
                  self._dgkv_request_slots[actual_num_reqs:num_reqs] = 0
@@ -141,7 +134,7 @@ index b8b3866af..1f98e81b0 100644
          if actual_num_reqs < num_reqs:
              self._causal_buf[actual_num_reqs:num_reqs] = False
          causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
-@@ -1323,6 +1401,7 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1348,6 +1431,7 @@ class DiffusionGemmaModelState(ModelState):
              max_query_len=max_query_len,
              seq_lens=input_batch.seq_lens,
              max_seq_len=self.max_model_len,
@@ -149,10 +142,10 @@ index b8b3866af..1f98e81b0 100644
              block_tables=block_tables,
              slot_mappings=slot_mappings,
              kv_cache_config=kv_cache_config,
-diff --git a/vllm/model_executor/models/gemma4.py b/vllm/model_executor/models/gemma4.py
+diff --git i/vllm/model_executor/models/gemma4.py w/vllm/model_executor/models/gemma4.py
 index 56ec92fa0..8e21a3bbe 100644
---- a/vllm/model_executor/models/gemma4.py
-+++ b/vllm/model_executor/models/gemma4.py
+--- i/vllm/model_executor/models/gemma4.py
++++ w/vllm/model_executor/models/gemma4.py
 @@ -522,6 +522,13 @@ class Gemma4Attention(nn.Module):
                  ),
                  persistent=False,
@@ -166,3 +159,4 @@ index 56ec92fa0..8e21a3bbe 100644
 +            )
              self.attn.dgkv_layer_index = layer_idx
              self.attn.dgkv_rope_cos_sin_cache = self.rotary_emb.cos_sin_cache
+ 
