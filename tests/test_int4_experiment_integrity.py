@@ -1,0 +1,669 @@
+"""CPU coverage for schema-v2 orchestration and parent-side finalization."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from dgkv.capture_io import atomic_write_json, atomic_write_text, sha256_file
+from dgkv.int4_runtime.experiment import (
+    CHECKSUM_NAME,
+    CONFIG_SNAPSHOT_NAME,
+    LOCK_NAME,
+    ExperimentOrchestrationError,
+    ProcessSpec,
+    _artifact_lock,
+    _artifact_root,
+    _ensure_predecessors_complete,
+    _finalize,
+    _initial_state,
+    _new_manifest,
+    _plan_sha256,
+    _record_complete,
+    _validate_complete_record,
+    _validate_manifest,
+    _validate_result_envelope,
+    _validate_result_references,
+    _verify_sha256sums,
+    build_process_plan,
+)
+from dgkv.int4_runtime.experiment_worker import _completed_results
+from dgkv.int4_runtime.input_stage import InputStageError
+
+ROOT = Path(__file__).parents[1]
+CONFIG = ROOT / "configs" / "h100_fp8_int4.yaml"
+RELEASE = {"image_reference": "image@sha256:" + "a" * 64, "source_commit": "b" * 40}
+CONFIG_SHA = "c" * 64
+H100_RELEASE = {
+    "image_reference": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:"
+    + "a" * 64,
+    "source_commit": "b" * 40,
+}
+
+
+@pytest.fixture(autouse=True)
+def _persistent_root_for_result_reference_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DGKV_PERSISTENT_ROOT", str(tmp_path))
+
+
+def _complete_raw_result(
+    root: Path,
+    spec: ProcessSpec,
+    state: dict[str, object],
+    plan_sha: str,
+    config_sha: str = CONFIG_SHA,
+    release_identity: dict[str, str] = RELEASE,
+) -> None:
+    result = root / "processes" / spec.process_id / "result.json"
+    result.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {"stage": spec.stage}
+    if spec.mode is not None:
+        payload["mode"] = spec.mode
+    if spec.capacity is not None:
+        payload["token_capacity"] = spec.capacity
+    if spec.profile_cuda:
+        payload["profile_cuda"] = True
+    atomic_write_json(result, payload)
+    _record_complete(
+        spec,
+        artifact_root=root,
+        state=state,  # type: ignore[arg-type]
+        release_identity=release_identity,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+
+
+def _finalizable_root(
+    tmp_path: Path,
+    *,
+    include_aggregate: bool = False,
+) -> tuple[ProcessSpec, tuple[ProcessSpec, ...], dict[str, object], str, str]:
+    """Build the smallest sealed-root candidate without invoking a worker."""
+    spec = ProcessSpec("00-data", "data")
+    plan = (
+        spec,
+        ProcessSpec("01-aggregate", "aggregate", depends_on=(spec.process_id,)),
+    ) if include_aggregate else (spec,)
+    plan_sha = _plan_sha256(plan)
+    config_sha = sha256_file(CONFIG)
+    atomic_write_text(
+        tmp_path / CONFIG_SNAPSHOT_NAME,
+        CONFIG.read_text(encoding="utf-8"),
+    )
+    state = _initial_state(
+        plan,
+        release_identity=RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+    atomic_write_json(
+        tmp_path / "run_manifest.json",
+        _new_manifest(
+            config_path=CONFIG,
+            plan=plan,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        ),
+    )
+    log = tmp_path / "processes" / spec.process_id / "process.log"
+    atomic_write_text(log, "worker exited\n")
+    _complete_raw_result(tmp_path, spec, state, plan_sha, config_sha)
+    return spec, plan, state, plan_sha, config_sha
+
+
+def _finalized_h100_root(tmp_path: Path) -> tuple[tuple[ProcessSpec, ...], dict[str, object]]:
+    """Create a complete canonical envelope set without invoking GPU workers."""
+    plan = build_process_plan(CONFIG)
+    plan_sha = _plan_sha256(plan)
+    config_sha = sha256_file(CONFIG)
+    atomic_write_text(tmp_path / CONFIG_SNAPSHOT_NAME, CONFIG.read_text(encoding="utf-8"))
+    state = _initial_state(
+        plan,
+        release_identity=H100_RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+    atomic_write_json(
+        tmp_path / "run_manifest.json",
+        _new_manifest(
+            config_path=CONFIG,
+            plan=plan,
+            release_identity=H100_RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        ),
+    )
+    for spec in plan:
+        _complete_raw_result(
+            tmp_path,
+            spec,
+            state,
+            plan_sha,
+            config_sha,
+            release_identity=H100_RELEASE,
+        )
+        state["processes"][spec.process_id]["returncode"] = 0  # type: ignore[index]
+    _finalize(
+        artifact_root=tmp_path,
+        state=state,
+        plan=plan,
+        release_identity=H100_RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+    return plan, state
+
+
+def test_plan_models_the_full_validated_predecessor_chain() -> None:
+    plan = build_process_plan(CONFIG)
+    by_id = {spec.process_id: spec for spec in plan}
+
+    assert by_id["01-preflight"].depends_on == ("00-data-stage",)
+    assert by_id["02-kernel-validation"].depends_on == ("01-preflight",)
+    assert by_id["03-numerical-validation"].depends_on == ("02-kernel-validation",)
+    assert by_id["04-direct-parity"].depends_on == ("03-numerical-validation",)
+    assert all(
+        by_id[spec.process_id].depends_on == ("04-direct-parity",)
+        for spec in plan
+        if spec.stage == "memory"
+    )
+    assert plan[-1].stage == "aggregate"
+    assert len(plan[-1].depends_on) == 2
+
+
+def test_manifest_rejects_release_or_plan_identity_drift() -> None:
+    plan = (ProcessSpec("00-data-stage", "data"),)
+    plan_sha = _plan_sha256(plan)
+    manifest = _new_manifest(
+        config_path=CONFIG,
+        plan=plan,
+        release_identity=RELEASE,
+        config_sha256=CONFIG_SHA,
+        process_plan_sha256=plan_sha,
+    )
+    _validate_manifest(
+        manifest,
+        plan=plan,
+        release_identity=RELEASE,
+        config_sha256=CONFIG_SHA,
+        process_plan_sha256=plan_sha,
+    )
+    manifest["release_identity"] = {**RELEASE, "source_commit": "d" * 40}
+
+    with pytest.raises(ExperimentOrchestrationError, match="release_identity"):
+        _validate_manifest(
+            manifest,
+            plan=plan,
+            release_identity=RELEASE,
+            config_sha256=CONFIG_SHA,
+            process_plan_sha256=plan_sha,
+        )
+
+
+def test_result_envelope_binds_the_full_process_spec() -> None:
+    spec = ProcessSpec("05-profile", "profile", "KV_F16", profile_cuda=True)
+    state = _initial_state(
+        (spec,),
+        release_identity=RELEASE,
+        config_sha256=CONFIG_SHA,
+        process_plan_sha256=_plan_sha256((spec,)),
+    )
+    root = Path.cwd() / ".pytest-result-envelope-unused"
+    # Construct the deterministic envelope through a temporary root instead
+    # of invoking a worker or GPU process.
+    del root
+    payload = {
+        "schema_version": 2,
+        "process_id": spec.process_id,
+        "stage": spec.stage,
+        "mode": spec.mode,
+        "capacity": spec.capacity,
+        "profile_cuda": True,
+        "process_spec": {
+            "process_id": spec.process_id,
+            "stage": spec.stage,
+            "mode": spec.mode,
+            "capacity": spec.capacity,
+            "profile_cuda": True,
+            "depends_on": [],
+        },
+        "release_identity": RELEASE,
+        "config_sha256": CONFIG_SHA,
+        "process_plan_sha256": _plan_sha256((spec,)),
+    }
+    del state
+    _validate_result_envelope(
+        payload,
+        spec=spec,
+        release_identity=RELEASE,
+        config_sha256=CONFIG_SHA,
+        process_plan_sha256=_plan_sha256((spec,)),
+    )
+    payload["process_spec"] = {**payload["process_spec"], "profile_cuda": False}  # type: ignore[arg-type]
+
+    with pytest.raises(ExperimentOrchestrationError, match="process_spec"):
+        _validate_result_envelope(
+            payload,
+            spec=spec,
+            release_identity=RELEASE,
+            config_sha256=CONFIG_SHA,
+            process_plan_sha256=_plan_sha256((spec,)),
+        )
+
+
+def test_stage_dependency_validation_walks_the_full_chain(tmp_path: Path) -> None:
+    first = ProcessSpec("00-data", "data")
+    second = ProcessSpec("01-preflight", "preflight", "KV_F16", depends_on=(first.process_id,))
+    third = ProcessSpec("02-kernels", "kernels", depends_on=(second.process_id,))
+    plan = (first, second, third)
+    plan_sha = _plan_sha256(plan)
+    state = _initial_state(
+        plan,
+        release_identity=RELEASE,
+        config_sha256=CONFIG_SHA,
+        process_plan_sha256=plan_sha,
+    )
+    _complete_raw_result(tmp_path, second, state, plan_sha)
+
+    with pytest.raises(ExperimentOrchestrationError, match="00-data is not complete"):
+        _ensure_predecessors_complete(
+            third,
+            artifact_root=tmp_path,
+            state=state,
+            plan_by_id={spec.process_id: spec for spec in plan},
+            release_identity=RELEASE,
+            config_sha256=CONFIG_SHA,
+            process_plan_sha256=plan_sha,
+        )
+
+
+def test_recovered_result_is_eligible_for_aggregate_loading(tmp_path: Path) -> None:
+    """A validated orphan result carries the success state aggregate requires."""
+    spec, _plan, state, plan_sha, config_sha = _finalizable_root(
+        tmp_path,
+        include_aggregate=True,
+    )
+    record = state["processes"][spec.process_id]  # type: ignore[index]
+    record["status"] = "running"  # type: ignore[index]
+    record.pop("result", None)  # type: ignore[union-attr]
+    record.pop("result_sha256", None)  # type: ignore[union-attr]
+    record.pop("returncode", None)  # type: ignore[union-attr]
+
+    _record_complete(
+        spec,
+        artifact_root=tmp_path,
+        state=state,  # type: ignore[arg-type]
+        release_identity=RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+        recovered=True,
+    )
+    recovered = state["processes"][spec.process_id]  # type: ignore[index]
+    assert recovered["returncode"] == 0  # type: ignore[index]
+    assert recovered["recovered_on_resume"] is True  # type: ignore[index]
+    assert isinstance(recovered["recovered_at_utc"], str)  # type: ignore[index]
+    atomic_write_json(tmp_path / "state.json", state)
+
+    manifest, completed = _completed_results(tmp_path)
+
+    assert manifest["schema_version"] == 2
+    assert [entry[1]["process_id"] for entry in completed] == [spec.process_id]
+
+
+def test_parent_finalizer_seals_after_result_and_log_then_can_recover_missing_sums(
+    tmp_path: Path,
+) -> None:
+    spec = ProcessSpec("00-data", "data")
+    plan = (spec,)
+    plan_sha = _plan_sha256(plan)
+    config_sha = sha256_file(CONFIG)
+    atomic_write_text(
+        tmp_path / CONFIG_SNAPSHOT_NAME,
+        CONFIG.read_text(encoding="utf-8"),
+    )
+    state = _initial_state(
+        plan,
+        release_identity=RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+    atomic_write_json(
+        tmp_path / "run_manifest.json",
+        _new_manifest(
+            config_path=CONFIG,
+            plan=plan,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        ),
+    )
+    log = tmp_path / "processes" / spec.process_id / "process.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("worker exited\n", encoding="utf-8")
+    _complete_raw_result(tmp_path, spec, state, plan_sha, config_sha)
+
+    _finalize(
+        artifact_root=tmp_path,
+        state=state,
+        plan=plan,
+        release_identity=RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+    assert (tmp_path / CHECKSUM_NAME).is_file()
+    _verify_sha256sums(tmp_path)
+
+    # A crash between the final state write and checksum write is recoverable;
+    # the parent only regenerates the missing manifest after revalidating all
+    # immutable results.
+    (tmp_path / CHECKSUM_NAME).unlink()
+    _finalize(
+        artifact_root=tmp_path,
+        state=state,
+        plan=plan,
+        release_identity=RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+    _verify_sha256sums(tmp_path)
+
+
+def test_artifact_root_lock_rejects_a_concurrent_resume(tmp_path: Path) -> None:
+    with _artifact_lock(tmp_path), pytest.raises(
+        ExperimentOrchestrationError, match="already being orchestrated"
+    ), _artifact_lock(tmp_path):
+        pass
+
+
+def test_artifact_root_lock_rejects_a_symlinked_lock(tmp_path: Path) -> None:
+    target = tmp_path / "lock-target"
+    atomic_write_text(target, "unrelated\n")
+    (tmp_path / LOCK_NAME).symlink_to(target)
+
+    with pytest.raises(ExperimentOrchestrationError, match="lock must not be a symlink"), _artifact_lock(
+        tmp_path
+    ):
+        pass
+
+
+def test_artifact_root_rejects_a_root_mount_before_creating_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DGKV_PERSISTENT_ROOT", "/")
+
+    def reject_root_mount(_: Path) -> Path:
+        raise InputStageError("persistent_root must be below a dedicated mounted volume")
+
+    monkeypatch.setattr("dgkv.int4_runtime.experiment.validate_persistent_root", reject_root_mount)
+
+    with pytest.raises(ExperimentOrchestrationError, match="dedicated persistent mount"):
+        _artifact_root(str(tmp_path / "would-not-be-created"))
+
+
+@pytest.mark.parametrize(
+    ("tamper", "message"),
+    (
+        ("manifest", "manifest automatic_runpod_actions"),
+        ("snapshot", "config snapshot hash changed"),
+    ),
+)
+def test_finalizer_refuses_tampered_immutable_provenance(
+    tmp_path: Path,
+    tamper: str,
+    message: str,
+) -> None:
+    _, plan, state, plan_sha, config_sha = _finalizable_root(tmp_path)
+    if tamper == "manifest":
+        manifest = _new_manifest(
+            config_path=CONFIG,
+            plan=plan,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        )
+        manifest["automatic_runpod_actions"] = True
+        atomic_write_json(tmp_path / "run_manifest.json", manifest)
+    else:
+        atomic_write_text(tmp_path / CONFIG_SNAPSHOT_NAME, "tampered: true\n")
+
+    with pytest.raises(ExperimentOrchestrationError, match=message):
+        _finalize(
+            artifact_root=tmp_path,
+            state=state,  # type: ignore[arg-type]
+            plan=plan,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        )
+
+    assert not (tmp_path / CHECKSUM_NAME).exists()
+
+
+def test_result_references_validate_basename_and_reject_symlink(tmp_path: Path) -> None:
+    atomic_write_text(tmp_path / "summary.json", "{}\n")
+    _validate_result_references(tmp_path, {"summary_path": "summary.json"})
+
+    with pytest.raises(ExperimentOrchestrationError, match="is missing"):
+        _validate_result_references(tmp_path, {"summary_path": "missing.json"})
+    with pytest.raises(ExperimentOrchestrationError, match="is missing"):
+        _validate_result_references(tmp_path, {"profile_csv": "missing-profile.csv"})
+
+    atomic_write_text(tmp_path / "target.json", "{}\n")
+    (tmp_path / "linked.json").symlink_to("target.json")
+    with pytest.raises(ExperimentOrchestrationError, match="must not be a symlink"):
+        _validate_result_references(tmp_path, {"summary_path": "linked.json"})
+
+
+def test_result_references_validate_nested_generic_path_for_quality_telemetry(
+    tmp_path: Path,
+) -> None:
+    """Quality telemetry `path` fields are checked before a result is complete."""
+    payload = {"telemetry_files": [{"path": "missing-telemetry.jsonl"}]}
+    with pytest.raises(ExperimentOrchestrationError, match="is missing"):
+        _validate_result_references(tmp_path, payload)
+
+    atomic_write_text(tmp_path / "telemetry-target.jsonl", "{}\n")
+    (tmp_path / "linked-telemetry.jsonl").symlink_to("telemetry-target.jsonl")
+    payload = {"telemetry_files": [{"path": "linked-telemetry.jsonl"}]}
+    with pytest.raises(ExperimentOrchestrationError, match="must not be a symlink"):
+        _validate_result_references(tmp_path, payload)
+
+
+def test_result_references_ignore_runtime_class_and_relative_provenance_paths(
+    tmp_path: Path,
+) -> None:
+    """Only artifact files are validated; labels must not block a real preflight."""
+    atomic_write_text(tmp_path / "telemetry.jsonl", "{}\n")
+
+    _validate_result_references(
+        tmp_path,
+        {
+            "runtime": {
+                "attention_backend_path": "dgkv.int4_runtime.vllm_backend.DGKVPersistentINT4Backend"
+            },
+            "model": {"snapshot_relative_path": "hf/snapshot"},
+            "gsm8k": {"lock_relative_path": "datasets/gsm8k/test.jsonl"},
+            "telemetry_path": "telemetry.jsonl",
+        },
+    )
+
+
+def test_aggregate_result_references_require_matching_output_hashes(tmp_path: Path) -> None:
+    payload: dict[str, object] = {"stage": "aggregate"}
+    for field, name in (
+        ("summary", "summary.json"),
+        ("throughput_csv", "throughput.csv"),
+        ("memory_csv", "memory.csv"),
+        ("profile_csv", "profile.csv"),
+        ("numerical_error_csv", "numerical_error.csv"),
+        ("changed_examples", "quality_changed.jsonl"),
+        ("quality_mechanism_summary", "quality_mechanism_summary.json"),
+    ):
+        path = tmp_path / name
+        atomic_write_text(path, "{}\n")
+        payload[field] = name
+        payload[f"{field}_sha256"] = sha256_file(path)
+    _validate_result_references(tmp_path, payload)
+
+    payload["profile_csv_sha256"] = "0" * 64
+    with pytest.raises(ExperimentOrchestrationError, match="profile_csv"):
+        _validate_result_references(tmp_path, payload)
+
+
+def test_result_references_reject_a_symlinked_parent_component(tmp_path: Path) -> None:
+    """A regular leaf below a symlinked directory is not a safe reference."""
+    real_parent = tmp_path / "real-results"
+    atomic_write_text(real_parent / "summary.json", "{}\n")
+    (tmp_path / "linked-results").symlink_to(real_parent, target_is_directory=True)
+
+    with pytest.raises(ExperimentOrchestrationError, match="symlink"):
+        _validate_result_references(
+            tmp_path,
+            {"summary_path": "linked-results/summary.json"},
+        )
+
+
+def test_finalizer_rejects_a_symlinked_config_snapshot_before_sealing(
+    tmp_path: Path,
+) -> None:
+    """The immutable config identity must not be redirected before any sealing work."""
+    _, plan, state, plan_sha, config_sha = _finalizable_root(tmp_path)
+    snapshot = tmp_path / CONFIG_SNAPSHOT_NAME
+    alternate = tmp_path / "alternate-config.yaml"
+    atomic_write_text(alternate, snapshot.read_text(encoding="utf-8"))
+    snapshot.unlink()
+    snapshot.symlink_to(alternate)
+
+    with pytest.raises(ExperimentOrchestrationError, match="config snapshot.*unsafe"):
+        _finalize(
+            artifact_root=tmp_path,
+            state=state,  # type: ignore[arg-type]
+            plan=plan,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        )
+
+    assert not (tmp_path / CHECKSUM_NAME).exists()
+
+
+def test_complete_record_rejects_a_symlinked_result_before_resume(tmp_path: Path) -> None:
+    """A resume must not consume a result redirected outside its process directory."""
+    spec, _plan, state, plan_sha, config_sha = _finalizable_root(tmp_path)
+    result = tmp_path / "processes" / spec.process_id / "result.json"
+    replacement = tmp_path / "redirected-result.json"
+    atomic_write_text(replacement, result.read_text(encoding="utf-8"))
+    result.unlink()
+    result.symlink_to(replacement)
+
+    with pytest.raises(ExperimentOrchestrationError, match="result"):
+        _validate_complete_record(
+            spec,
+            artifact_root=tmp_path,
+            state=state,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        )
+
+
+def test_finalizer_does_not_regenerate_present_invalid_checksums(tmp_path: Path) -> None:
+    _, plan, state, plan_sha, config_sha = _finalizable_root(tmp_path)
+    _finalize(
+        artifact_root=tmp_path,
+        state=state,  # type: ignore[arg-type]
+        plan=plan,
+        release_identity=RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+    checksum_path = tmp_path / CHECKSUM_NAME
+    assert CONFIG_SNAPSHOT_NAME in checksum_path.read_text(encoding="utf-8")
+    atomic_write_text(checksum_path, f"{'0' * 64}  state.json\n")
+
+    with pytest.raises(ExperimentOrchestrationError, match="SHA256SUMS"):
+        _finalize(
+            artifact_root=tmp_path,
+            state=state,  # type: ignore[arg-type]
+            plan=plan,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        )
+
+
+def test_finalizer_rejects_a_symlinked_checksum_manifest(tmp_path: Path) -> None:
+    """A complete root must own its checksum manifest rather than follow a link."""
+    _, plan, state, plan_sha, config_sha = _finalizable_root(tmp_path)
+    _finalize(
+        artifact_root=tmp_path,
+        state=state,  # type: ignore[arg-type]
+        plan=plan,
+        release_identity=RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+    checksum_path = tmp_path / CHECKSUM_NAME
+    detached_copy = tmp_path.parent / f"{tmp_path.name}-detached-sha256sums"
+    atomic_write_text(detached_copy, checksum_path.read_text(encoding="utf-8"))
+    checksum_path.unlink()
+    checksum_path.symlink_to(detached_copy)
+
+    with pytest.raises(ExperimentOrchestrationError, match="symlink"):
+        _finalize(
+            artifact_root=tmp_path,
+            state=state,  # type: ignore[arg-type]
+            plan=plan,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        )
+
+
+def test_finalizer_rejects_a_symlinked_directory_before_checksum_coverage(tmp_path: Path) -> None:
+    """No artifact-root symlink may escape parent-side checksum accounting."""
+    _, plan, state, plan_sha, config_sha = _finalizable_root(tmp_path)
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    (tmp_path / "unsafe-directory").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ExperimentOrchestrationError, match="symlink"):
+        _finalize(
+            artifact_root=tmp_path,
+            state=state,  # type: ignore[arg-type]
+            plan=plan,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        )
+
+
+def test_finalizer_detects_a_permanent_artifact_mutated_after_seal(tmp_path: Path) -> None:
+    spec, plan, state, plan_sha, config_sha = _finalizable_root(tmp_path)
+    _finalize(
+        artifact_root=tmp_path,
+        state=state,  # type: ignore[arg-type]
+        plan=plan,
+        release_identity=RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+    atomic_write_text(
+        tmp_path / "processes" / spec.process_id / "process.log",
+        "tampered after seal\n",
+    )
+
+    with pytest.raises(ExperimentOrchestrationError, match="SHA256SUMS mismatch"):
+        _finalize(
+            artifact_root=tmp_path,
+            state=state,  # type: ignore[arg-type]
+            plan=plan,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        )

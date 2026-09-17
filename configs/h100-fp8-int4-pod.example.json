@@ -1,0 +1,25 @@
+{
+  "name": "diffusiongemma-h100-fp8-int4",
+  "experiment_scope": "H100 FP8 KV_F16 versus INT4_CANVAS256",
+  "gpuTypeId": "NVIDIA H100 80GB HBM3",
+  "gpuCount": 1,
+  "containerDiskInGb": 50,
+  "networkVolumeId": "REPLACE_WITH_PRESERVED_VOLUME_ID",
+  "volumeMountPath": "/workspace/dgkv-data",
+  "ports": ["22/tcp"],
+  "env": {
+    "DGKV_PERSISTENT_ROOT": "/workspace/dgkv-data",
+    "HF_HOME": "/workspace/dgkv-data/hf",
+    "HF_HUB_CACHE": "/workspace/dgkv-data/hf/hub",
+    "HF_HUB_OFFLINE": "1",
+    "HUGGINGFACE_HUB_CACHE": "/workspace/dgkv-data/hf/hub",
+    "TRANSFORMERS_OFFLINE": "1",
+    "TRANSFORMERS_CACHE": "/workspace/dgkv-data/hf/hub",
+    "DGKV_IMAGE_REFERENCE": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:REPLACE_WITH_VERIFIED_DIGEST",
+    "DGKV_SOURCE_COMMIT": "REPLACE_WITH_FULL_40_CHARACTER_COMMIT",
+    "PUBLIC_KEY": "REPLACE_WITH_SSH_PUBLIC_KEY",
+    "PYTHONUNBUFFERED": "1"
+  },
+  "image": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:REPLACE_WITH_VERIFIED_DIGEST",
+  "automatic_inference": false
+}

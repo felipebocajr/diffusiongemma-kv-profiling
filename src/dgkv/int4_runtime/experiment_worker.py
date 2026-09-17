@@ -5,17 +5,27 @@ from __future__ import annotations
 import argparse
 import csv
 import importlib.metadata
+import io
 import json
+import math
 import os
 import re
 import statistics
 import time
+from collections import Counter
 from collections.abc import Mapping
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from dgkv.capture_io import atomic_write_json, atomic_write_text, sha256_file, write_sha256sums
+from dgkv.capture_io import atomic_write_json, atomic_write_text, sha256_file
 from dgkv.int4_runtime.config import H100INT4Config, load_h100_int4_config
+from dgkv.int4_runtime.input_stage import (
+    InputStageError,
+    config_contract_sha256,
+    load_offline_gsm8k_rows,
+    validate_offline_h100_inputs,
+)
 from dgkv.int4_runtime.layout import (
     CACHE_MODE_DIRECT,
     CACHE_MODE_F16,
@@ -51,6 +61,46 @@ class ExperimentWorkerError(RuntimeError):
     """Raised when an isolated experiment process violates its contract."""
 
 
+QUALITY_CHECKPOINT_SCHEMA_VERSION = 2
+RESULT_ENVELOPE_SCHEMA_VERSION = 2
+
+
+def _canonical_sha256(value: Any) -> str:
+    """Return a stable digest for an immutable JSON-compatible contract."""
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _read_json_object(path: Path, label: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise ExperimentWorkerError(f"{label} is missing: {path}")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ExperimentWorkerError(f"{label} is invalid JSON: {path}") from error
+    if not isinstance(payload, dict):
+        raise ExperimentWorkerError(f"{label} must be a JSON object: {path}")
+    return payload
+
+
+def _artifact_file(artifact_root: Path, raw_path: object, label: str) -> Path:
+    """Resolve an artifact reference and reject paths outside the artifact root."""
+    if not isinstance(raw_path, str) or not raw_path:
+        raise ExperimentWorkerError(f"{label} must be a non-empty path")
+    candidate = Path(raw_path)
+    unresolved = candidate if candidate.is_absolute() else artifact_root / candidate
+    if unresolved.is_symlink():
+        raise ExperimentWorkerError(f"{label} must not be a symlink: {unresolved}")
+    path = unresolved.resolve()
+    try:
+        path.relative_to(artifact_root.resolve())
+    except ValueError as error:
+        raise ExperimentWorkerError(f"{label} must stay below the artifact root") from error
+    if not path.is_file() or path.is_symlink():
+        raise ExperimentWorkerError(f"{label} is missing: {path}")
+    return path
+
+
 def _write_result(process_root: Path, payload: dict[str, Any]) -> Path:
     destination = process_root / "result.json"
     if destination.exists():
@@ -63,6 +113,14 @@ def _release_identity() -> tuple[str, str]:
     image = os.environ.get("DGKV_IMAGE_REFERENCE", "")
     commit = os.environ.get("DGKV_SOURCE_COMMIT", "")
     _validate_image_inputs(image, commit)
+    embedded = PROJECT_ROOT / "SOURCE_COMMIT"
+    if not embedded.is_file() or embedded.is_symlink():
+        raise ExperimentWorkerError("the release image must contain a regular SOURCE_COMMIT")
+    image_commit = embedded.read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", image_commit):
+        raise ExperimentWorkerError("the image SOURCE_COMMIT is not a full commit hash")
+    if image_commit != commit:
+        raise ExperimentWorkerError("DGKV_SOURCE_COMMIT does not match the image SOURCE_COMMIT")
     return image, commit
 
 
@@ -94,56 +152,71 @@ def _validate_h100(config: H100INT4Config) -> tuple[Any, dict[str, Any]]:
 
 
 def _stage_data(config: H100INT4Config, process_root: Path) -> dict[str, Any]:
-    """Download and lock the official GSM8K test split before measured stages."""
-    os.environ.pop("HF_HUB_OFFLINE", None)
-    os.environ.pop("TRANSFORMERS_OFFLINE", None)
-    persistent = Path(os.environ["DGKV_PERSISTENT_ROOT"]).resolve()
-    destination = persistent / "datasets" / "gsm8k" / config.gsm8k_revision
-    lock_path = destination / "test.jsonl"
-    manifest_path = destination / "manifest.json"
-    if lock_path.is_file() and manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("sha256") != sha256_file(lock_path):
-            raise ExperimentWorkerError("existing GSM8K lock checksum is invalid")
-        if int(manifest.get("examples", -1)) != config.gsm8k_expected_examples:
-            raise ExperimentWorkerError("existing GSM8K lock has the wrong example count")
-        return {"stage": "data", "reused": True, **manifest}
-
+    """Validate pre-staged H100 inputs without downloading on the GPU pod."""
     try:
-        from datasets import load_dataset
-    except ImportError as error:
-        raise ExperimentWorkerError("the GPU image must include the pinned datasets package") from error
-    dataset = load_dataset(
-        config.gsm8k_repository,
-        "main",
-        revision=config.gsm8k_revision,
-        split="test",
-        cache_dir=str(persistent / "hf" / "datasets"),
-    )
-    if len(dataset) != config.gsm8k_expected_examples:
-        raise ExperimentWorkerError("downloaded GSM8K split does not contain 1,319 examples")
-    rows = [
-        json.dumps(
-            {"index": index, "question": row["question"], "answer": row["answer"]},
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        for index, row in enumerate(dataset)
-    ]
-    atomic_write_text(lock_path, "\n".join(rows) + "\n")
-    manifest = {
+        inputs = validate_offline_h100_inputs(config, process_root)
+    except InputStageError as error:
+        raise ExperimentWorkerError(f"offline H100 input validation failed: {error}") from error
+    source_path = Path(str(inputs["inputs_manifest"])).resolve()
+    source_sha256 = str(inputs["inputs_manifest_sha256"])
+    if not source_path.is_file() or sha256_file(source_path) != source_sha256:
+        raise ExperimentWorkerError("staged inputs manifest changed during offline validation")
+    snapshot_path = process_root / "inputs_manifest.json"
+    if snapshot_path.exists():
+        if not snapshot_path.is_file() or sha256_file(snapshot_path) != source_sha256:
+            raise ExperimentWorkerError("artifact inputs manifest snapshot is inconsistent")
+    else:
+        snapshot_bytes = source_path.read_bytes()
+        if sha256(snapshot_bytes).hexdigest() != source_sha256:
+            raise ExperimentWorkerError("staged inputs manifest changed while being copied")
+        atomic_write_text(snapshot_path, snapshot_bytes.decode("utf-8"))
+    payload = {
         "schema_version": 1,
-        "repository": config.gsm8k_repository,
-        "revision": config.gsm8k_revision,
-        "config": "main",
-        "split": "test",
-        "examples": len(rows),
-        "path": str(lock_path),
-        "sha256": sha256_file(lock_path),
+        "stage": "data",
+        "offline_only": True,
+        **{
+            key: value
+            for key, value in inputs.items()
+            if key not in {"inputs_manifest", "inputs_manifest_sha256"}
+        },
+        "inputs_manifest": str(snapshot_path),
+        "inputs_manifest_sha256": sha256_file(snapshot_path),
+        "inputs_manifest_source_path": str(source_path),
+        "inputs_manifest_source_sha256": source_sha256,
     }
-    atomic_write_json(manifest_path, manifest)
-    atomic_write_json(process_root / "data_manifest.json", manifest)
-    return {"stage": "data", "reused": False, **manifest}
+    atomic_write_json(process_root / "data_manifest.json", payload)
+    return payload
+
+
+def _validate_data_stage_snapshot(config: H100INT4Config, artifact_root: Path) -> None:
+    """Require every later worker to use the exact input identity stage 00 sealed.
+
+    The H100 must not silently switch to a revised GSM8K lock or model-stage
+    manifest while a resumable experiment is in progress.  Revalidating the
+    live offline inputs first catches damaged staged files; comparing their
+    manifest hash to stage 00 then catches a coherent-but-different restage.
+    """
+    data_result_path = artifact_root / "processes" / "00-data-stage" / "result.json"
+    data_result = _read_json_object(data_result_path, "stage 00 data result")
+    snapshot = _artifact_file(
+        artifact_root,
+        data_result.get("inputs_manifest"),
+        "stage 00 inputs manifest snapshot",
+    )
+    snapshot_sha256 = data_result.get("inputs_manifest_sha256")
+    if not isinstance(snapshot_sha256, str) or snapshot_sha256 != sha256_file(snapshot):
+        raise ExperimentWorkerError("stage 00 inputs manifest snapshot checksum is invalid")
+    try:
+        current = validate_offline_h100_inputs(config, artifact_root)
+    except InputStageError as error:
+        raise ExperimentWorkerError(f"offline H100 input validation failed: {error}") from error
+    if current.get("inputs_manifest_sha256") != snapshot_sha256:
+        raise ExperimentWorkerError(
+            "staged inputs no longer match the immutable stage 00 inputs manifest"
+        )
+    source_sha256 = data_result.get("inputs_manifest_source_sha256")
+    if source_sha256 != snapshot_sha256 or current.get("inputs_manifest_sha256") != source_sha256:
+        raise ExperimentWorkerError("stage 00 inputs manifest provenance is inconsistent")
 
 
 def _load_locked_prompt(config: H100INT4Config) -> tuple[list[int], Any]:
@@ -205,7 +278,12 @@ def _initialize_engine(
         os.environ["DGKV_INT4_RUNTIME_MODE"] = mode
     else:
         os.environ.pop("DGKV_INT4_RUNTIME_MODE", None)
-    llm = LLM(**config.engine_kwargs(mode))
+    engine_kwargs = config.engine_kwargs(mode)
+    if engine_kwargs.get("enforce_eager") is not True:
+        raise ExperimentWorkerError(
+            "the formal H100 comparison requires enforce_eager=True for every cache mode"
+        )
+    llm = LLM(**engine_kwargs)
     resolved = llm.llm_engine.vllm_config
     resolved_backend = resolved.attention_config.backend
     backend_name, backend_path = _resolved_attention_backend(resolved_backend)
@@ -250,6 +328,8 @@ def _initialize_engine(
             "attention_backend": backend_name,
             "attention_backend_path": backend_path,
             "flash_attn_version": int(resolved.attention_config.flash_attn_version),
+            "enforce_eager": True,
+            "cuda_graph_replay": False,
             "sampler_source": sampler_source,
             "gpu": gpu,
             "offline_model_stage": storage,
@@ -257,39 +337,107 @@ def _initialize_engine(
     }
 
 
+def _termination_kind(
+    token_ids: list[int],
+    *,
+    finish_reason: str,
+    stop_reason: str,
+    config: H100INT4Config,
+) -> str:
+    """Normalize vLLM's version-dependent termination surface into one contract."""
+    normalized = " ".join((finish_reason, stop_reason)).strip().lower()
+    if any(token_id in config.eos_token_ids for token_id in token_ids) or any(
+        marker in normalized for marker in ("eos", "end_of_turn", "stop")
+    ):
+        return "eos"
+    if len(token_ids) >= config.max_output_tokens or any(
+        marker in normalized for marker in ("length", "max_tokens", "max token")
+    ):
+        return "max_output_tokens"
+    if normalized:
+        return "runtime_stop"
+    return "unknown"
+
+
 def _one_generation(
     initialized: Mapping[str, Any],
     config: H100INT4Config,
     telemetry_path: Path,
 ) -> dict[str, Any]:
+    """Generate once, excluding post-terminal telemetry work from observed TPS."""
     started = time.perf_counter()
     outputs = initialized["llm"].generate(
         {"prompt_token_ids": initialized["prompt_ids"]},
         initialized["sampling"],
         use_tqdm=False,
     )
-    wall_seconds = time.perf_counter() - started
+    llm_return_wall_seconds = time.perf_counter() - started
     if len(outputs) != 1 or len(outputs[0].outputs) != 1:
         raise ExperimentWorkerError("batch size one returned an unexpected output count")
     request = outputs[0]
     completion = request.outputs[0]
     token_ids = [int(value) for value in completion.token_ids]
+    finish_reason = str(getattr(completion, "finish_reason", ""))
+    stop_reason = str(getattr(completion, "stop_reason", ""))
     telemetry = _load_telemetry_record(telemetry_path, str(request.request_id))
+    generation_seconds, post_terminal_telemetry_seconds = _terminal_generation_timing(
+        telemetry,
+        llm_return_wall_seconds=llm_return_wall_seconds,
+    )
     metrics = derive_metrics(
         output_tokens=len(token_ids),
-        generation_seconds=wall_seconds,
+        generation_seconds=generation_seconds,
         telemetry=telemetry,
         config=initialized["v1_config"],
     )
     return {
         **metrics,
+        # ``generation_wall_seconds`` above ends when vLLM marks the request
+        # terminal. Counter snapshots, optional CUDA-event synchronization,
+        # JSONL writing, and fsync occur only afterward.
+        "llm_generate_return_wall_seconds": llm_return_wall_seconds,
+        "post_terminal_telemetry_seconds": post_terminal_telemetry_seconds,
+        "timing_scope": "request_terminal_excludes_post_request_telemetry",
         "request_id": str(request.request_id),
-        "finish_reason": str(getattr(completion, "finish_reason", "")),
-        "stop_reason": str(getattr(completion, "stop_reason", "")),
+        "finish_reason": finish_reason,
+        "stop_reason": stop_reason,
+        "termination_kind": _termination_kind(
+            token_ids,
+            finish_reason=finish_reason,
+            stop_reason=stop_reason,
+            config=config,
+        ),
         "generated_token_ids": token_ids,
         "generated_token_ids_sha256": token_ids_sha256(token_ids),
         "telemetry": telemetry,
     }
+
+
+def _terminal_generation_timing(
+    telemetry: Mapping[str, Any],
+    *,
+    llm_return_wall_seconds: float,
+) -> tuple[float, float]:
+    """Validate the terminal timestamp captured before post-request diagnostics.
+
+    The vLLM patch records ``request_wall_seconds`` at terminal request state,
+    before GPU counter readbacks and artifact I/O. The outer ``LLM.generate``
+    duration remains as auditable diagnostic evidence but is deliberately not
+    used for observed throughput.
+    """
+    if not math.isfinite(llm_return_wall_seconds) or llm_return_wall_seconds <= 0:
+        raise ExperimentWorkerError("LLM.generate wall time must be positive and finite")
+    value = telemetry.get("request_wall_seconds")
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ExperimentWorkerError("telemetry is missing a numeric request_wall_seconds")
+    request_wall_seconds = float(value)
+    if not math.isfinite(request_wall_seconds) or request_wall_seconds <= 0:
+        raise ExperimentWorkerError("telemetry request_wall_seconds must be positive and finite")
+    if request_wall_seconds > llm_return_wall_seconds:
+        raise ExperimentWorkerError(
+            "telemetry request_wall_seconds exceeds the LLM.generate return duration"
+        )
+    return request_wall_seconds, llm_return_wall_seconds - request_wall_seconds
 
 
 def _assert_int4_runtime_contract(mode: str, telemetry: Mapping[str, Any]) -> None:
@@ -346,10 +494,66 @@ def _assert_int4_runtime_contract(mode: str, telemetry: Mapping[str, Any]) -> No
             raise ExperimentWorkerError(f"INT4_CANVAS256 did not record {name}")
 
 
+def _direct_parity_reference(artifact_root: Path) -> tuple[Path, dict[str, Any]]:
+    """Load the deterministic VALIDATE trace that gates the DIRECT reader."""
+    path = artifact_root / "processes" / "03-numerical-validation" / "result.json"
+    payload = _read_json_object(path, "03-numerical-validation result")
+    if payload.get("stage") != "numerical" or payload.get("mode") != CACHE_MODE_VALIDATE:
+        raise ExperimentWorkerError("03-numerical-validation does not contain the VALIDATE trace")
+    generation = payload.get("generation")
+    if not isinstance(generation, dict):
+        raise ExperimentWorkerError("03-numerical-validation has no generation trace")
+    for field in (
+        "finalized_output_tokens",
+        "generated_token_ids_sha256",
+        "finish_reason",
+        "stop_reason",
+        "termination_kind",
+    ):
+        if field not in generation:
+            raise ExperimentWorkerError(
+                f"03-numerical-validation trace is missing {field}; old artifact roots cannot resume"
+            )
+    return path, payload
+
+
+def _assert_direct_parity(
+    artifact_root: Path,
+    generation: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Require the packed reader to reproduce the exact validation trace."""
+    reference_path, reference = _direct_parity_reference(artifact_root)
+    validation = reference["generation"]
+    compared = (
+        "finalized_output_tokens",
+        "generated_token_ids_sha256",
+        "finish_reason",
+        "stop_reason",
+        "termination_kind",
+    )
+    mismatch = {
+        field: {"validation": validation.get(field), "direct": generation.get(field)}
+        for field in compared
+        if generation.get(field) != validation.get(field)
+    }
+    if mismatch:
+        raise ExperimentWorkerError(
+            f"INT4_CANVAS256 direct reader diverged from the validation trace: {mismatch}"
+        )
+    return {
+        "reference_process_id": "03-numerical-validation",
+        "reference_result_path": str(reference_path),
+        "reference_result_sha256": sha256_file(reference_path),
+        "compared_fields": list(compared),
+        "passed": True,
+    }
+
+
 def _run_generation_stage(
     config: H100INT4Config,
     mode: str,
     process_root: Path,
+    artifact_root: Path,
     stage: str,
     profile_cuda: bool,
 ) -> dict[str, Any]:
@@ -362,7 +566,7 @@ def _run_generation_stage(
     initialized = _initialize_engine(config, mode, process_root)
     generation = _one_generation(initialized, config, telemetry_path)
     _assert_int4_runtime_contract(mode, generation["telemetry"])
-    return {
+    payload: dict[str, Any] = {
         "schema_version": 1,
         "stage": stage,
         "mode": mode,
@@ -373,6 +577,9 @@ def _run_generation_stage(
         "runtime": initialized["runtime"],
         "generation": generation,
     }
+    if stage == "numerical" and mode == CACHE_MODE_DIRECT:
+        payload["direct_parity"] = _assert_direct_parity(artifact_root, generation)
+    return payload
 
 
 def _validate_capacity_measurement(
@@ -430,6 +637,7 @@ def _allocate_memory(
     num_blocks = (capacity + config.block_size - 1) // config.block_size
     max_groups = (capacity + 255) // 256
     tensors: list[Any] = []
+    metadata_tensor_bytes: dict[str, int] = {}
     if mode == CACHE_MODE_F16:
         expected = f16_cache_capacity_bytes(capacity, block_size=config.block_size)
         for layer_index in range(30):
@@ -468,20 +676,33 @@ def _allocate_memory(
             tensors.append(torch.empty(payload_spec.shape, dtype=torch.uint8, device="cuda"))
             tensors.append(torch.empty(scale_spec.shape, dtype=torch.float16, device="cuda"))
         DGKVRequestMetadataSpec(1, max_groups, capacity).validate()
-        tensors.extend(
-            (
-                torch.empty((1, max_groups), dtype=torch.int32, device="cuda"),
-                torch.empty((1, max_groups), dtype=torch.int32, device="cuda"),
-                torch.empty((1, max_groups), dtype=torch.uint8, device="cuda"),
-                torch.empty((1,), dtype=torch.int32, device="cuda"),
-                torch.empty((1, capacity), dtype=torch.int32, device="cuda"),
-                torch.empty((1, capacity), dtype=torch.int32, device="cuda"),
-                torch.empty((1,), dtype=torch.bool, device="cuda"),
-                torch.empty((1,), dtype=torch.int32, device="cuda"),
-                torch.empty((1, max_groups), dtype=torch.int32, device="cuda"),
-                torch.empty((1, 3), dtype=torch.int32, device="cuda"),
+        metadata_tensors = {
+            "group_start": torch.empty((1, max_groups), dtype=torch.int32, device="cuda"),
+            "group_valid_length": torch.empty(
+                (1, max_groups), dtype=torch.int32, device="cuda"
+            ),
+            "group_state": torch.empty((1, max_groups), dtype=torch.uint8, device="cuda"),
+            "group_count": torch.empty((1,), dtype=torch.int32, device="cuda"),
+            "token_to_group": torch.empty((1, capacity), dtype=torch.int32, device="cuda"),
+            "original_position": torch.empty((1, capacity), dtype=torch.int32, device="cuda"),
+            "request_valid": torch.empty((1,), dtype=torch.bool, device="cuda"),
+            "dgkv_committed_tokens": torch.empty((1,), dtype=torch.int32, device="cuda"),
+            # The model state owns this scheduler-row-to-request-slot map.  It
+            # is read by every packed reader launch, so the logical capacity
+            # contract must reserve it too.
+            "dgkv_request_slots": torch.empty((1,), dtype=torch.int32, device="cuda"),
+            "layer_write_mask": torch.empty((1, max_groups), dtype=torch.int32, device="cuda"),
+            "pending_group_control": torch.empty((1, 3), dtype=torch.int32, device="cuda"),
+        }
+        metadata_tensor_bytes = {
+            name: tensor.numel() * tensor.element_size()
+            for name, tensor in metadata_tensors.items()
+        }
+        if sum(metadata_tensor_bytes.values()) != expected["metadata_bytes"]:
+            raise ExperimentWorkerError(
+                "INT4 metadata tensor allocation disagrees with the logical metadata contract"
             )
-        )
+        tensors.extend(metadata_tensors.values())
     else:
         raise ExperimentWorkerError("memory stage accepts only formal comparison modes")
     tensor_contract_bytes = sum(tensor.numel() * tensor.element_size() for tensor in tensors)
@@ -510,6 +731,7 @@ def _allocate_memory(
             "mechanism_telemetry_counters",
         ],
         "tensor_contract_bytes": tensor_contract_bytes,
+        "metadata_tensor_bytes": metadata_tensor_bytes,
         "cuda_memory_allocated_delta_bytes": measured_delta,
         "cuda_allocator_overhead_bytes": allocator_overhead_bytes,
         "cuda_memory_reserved_delta_bytes": after_reserved - before_reserved,
@@ -518,6 +740,8 @@ def _allocate_memory(
 
 
 _NUMBER = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
+QUALITY_PROMPT_TEMPLATE = "Question: {question}\nAnswer:"
+_TERMINATION_KINDS = frozenset({"eos", "max_output_tokens", "runtime_stop", "unknown"})
 
 
 def _normalize_answer(value: str) -> str:
@@ -525,57 +749,368 @@ def _normalize_answer(value: str) -> str:
     return values[-1].replace(",", "") if values else ""
 
 
-def _gsm8k_rows(config: H100INT4Config) -> list[dict[str, Any]]:
-    root = Path(os.environ["DGKV_PERSISTENT_ROOT"]).resolve()
-    path = root / "datasets" / "gsm8k" / config.gsm8k_revision / "test.jsonl"
-    if not path.is_file():
-        raise ExperimentWorkerError("GSM8K lock is missing; run the data stage")
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    if len(rows) != config.gsm8k_expected_examples:
-        raise ExperimentWorkerError("GSM8K lock does not contain exactly 1,319 examples")
-    return rows
+def _gsm8k_rows(config: H100INT4Config) -> tuple[list[dict[str, str | int]], dict[str, Any]]:
+    """Load the staging-verified GSM8K lock; quality never downloads data on H100."""
+    try:
+        return load_offline_gsm8k_rows(config)
+    except InputStageError as error:
+        raise ExperimentWorkerError(f"offline GSM8K validation failed: {error}") from error
+
+
+def _quality_prompt(question: str) -> str:
+    return QUALITY_PROMPT_TEMPLATE.format(question=question)
+
+
+def _quality_identity(
+    config: H100INT4Config,
+    mode: str,
+    initialized: Mapping[str, Any],
+    gsm8k: Mapping[str, Any],
+) -> dict[str, Any]:
+    runtime = initialized.get("runtime")
+    if not isinstance(runtime, Mapping):
+        raise ExperimentWorkerError("quality engine has no runtime provenance")
+    return {
+        "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
+        "stage": "quality",
+        "mode": mode,
+        "release_identity": {
+            "image_reference": runtime.get("image_reference"),
+            "source_commit": runtime.get("source_commit"),
+        },
+        "config_contract_sha256": config_contract_sha256(config),
+        "model": {
+            "repository": config.execution_repository,
+            "revision": config.execution_revision,
+        },
+        "dataset": {
+            "repository": config.gsm8k_repository,
+            "revision": config.gsm8k_revision,
+            "examples": config.gsm8k_expected_examples,
+            "lock_sha256": gsm8k.get("sha256"),
+            "manifest_sha256": gsm8k.get("manifest_sha256"),
+        },
+        "prompt": {
+            "template": QUALITY_PROMPT_TEMPLATE,
+            "template_sha256": sha256(QUALITY_PROMPT_TEMPLATE.encode("utf-8")).hexdigest(),
+        },
+        "sampling": {
+            "seed": config.seed,
+            "max_tokens": config.max_output_tokens,
+            "ignore_eos": False,
+        },
+    }
+
+
+def _quality_checkpoint_manifest(
+    process_root: Path,
+    identity: Mapping[str, Any],
+    *,
+    expected_examples: int,
+) -> tuple[Path, str]:
+    """Create or validate the immutable identity for a resumable quality run."""
+    path = process_root / "quality_checkpoint_manifest.json"
+    identity_payload = dict(identity)
+    identity_sha256 = _canonical_sha256(identity_payload)
+    expected = {
+        "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
+        "identity": identity_payload,
+        "identity_sha256": identity_sha256,
+        "expected_examples": expected_examples,
+    }
+    if path.exists():
+        actual = _read_json_object(path, "quality checkpoint manifest")
+        if actual != expected:
+            raise ExperimentWorkerError(
+                "quality checkpoint identity does not match this release, config, dataset, "
+                "prompt, or sampling contract"
+            )
+    else:
+        legacy = process_root / "per_example.jsonl"
+        if legacy.exists():
+            raise ExperimentWorkerError(
+                "legacy quality checkpoint cannot be resumed without a schema-v2 identity manifest"
+            )
+        atomic_write_json(path, expected)
+    return path, identity_sha256
+
+
+def _quality_record_path(records_root: Path, index: int) -> Path:
+    return records_root / f"{index:04d}.json"
+
+
+def _quality_expected_answer(row: Mapping[str, Any]) -> str:
+    answer = row.get("answer")
+    if not isinstance(answer, str):
+        raise ExperimentWorkerError("GSM8K row has no answer")
+    return _normalize_answer(answer.split("####")[-1])
+
+
+def _quality_question_sha256(row: Mapping[str, Any]) -> str:
+    question = row.get("question")
+    if not isinstance(question, str):
+        raise ExperimentWorkerError("GSM8K row has no question")
+    return sha256(_quality_prompt(question).encode("utf-8")).hexdigest()
+
+
+def _quality_telemetry(
+    mode: str,
+    telemetry_path: Path,
+    request_id: str,
+) -> dict[str, Any]:
+    telemetry = _load_telemetry_record(telemetry_path, request_id)
+    _assert_int4_runtime_contract(mode, telemetry)
+    return telemetry
+
+
+_QUALITY_TELEMETRY_NAME = re.compile(r"^quality_telemetry_attempt_[0-9]{2,}\.jsonl$")
+
+
+def _next_quality_telemetry_path(process_root: Path) -> Path:
+    """Allocate a fresh per-attempt telemetry file without appending retries."""
+    legacy = process_root / "quality_telemetry.jsonl"
+    if legacy.exists():
+        raise ExperimentWorkerError(
+            "legacy quality telemetry cannot be resumed under the schema-v2 checkpoint contract"
+        )
+    attempt = 1
+    while (process_root / f"quality_telemetry_attempt_{attempt:02d}.jsonl").exists():
+        attempt += 1
+    return process_root / f"quality_telemetry_attempt_{attempt:02d}.jsonl"
+
+
+def _validate_quality_record(
+    record: Mapping[str, Any],
+    row: Mapping[str, Any],
+    *,
+    mode: str,
+    config: H100INT4Config,
+    identity_sha256: str,
+    artifact_root: Path,
+) -> dict[str, Any]:
+    index = row.get("index")
+    if not isinstance(index, int):
+        raise ExperimentWorkerError("GSM8K row has an invalid index")
+    if record.get("schema_version") != QUALITY_CHECKPOINT_SCHEMA_VERSION:
+        raise ExperimentWorkerError(f"quality checkpoint {index} has an unsupported schema")
+    expected = {
+        "index": index,
+        "mode": mode,
+        "checkpoint_identity_sha256": identity_sha256,
+        "question_sha256": _quality_question_sha256(row),
+        "expected_answer": _quality_expected_answer(row),
+    }
+    mismatch = {key: {"expected": value, "actual": record.get(key)} for key, value in expected.items()
+                if record.get(key) != value}
+    if mismatch:
+        raise ExperimentWorkerError(f"quality checkpoint {index} identity mismatch: {mismatch}")
+    token_ids = record.get("generated_token_ids")
+    if not isinstance(token_ids, list) or not all(isinstance(value, int) for value in token_ids):
+        raise ExperimentWorkerError(f"quality checkpoint {index} has invalid generated token IDs")
+    if record.get("generated_token_ids_sha256") != token_ids_sha256(token_ids):
+        raise ExperimentWorkerError(f"quality checkpoint {index} has an invalid token hash")
+    if record.get("finalized_output_tokens") != len(token_ids):
+        raise ExperimentWorkerError(f"quality checkpoint {index} has inconsistent token accounting")
+    if record.get("termination_kind") not in _TERMINATION_KINDS:
+        raise ExperimentWorkerError(f"quality checkpoint {index} has an invalid termination kind")
+    if not isinstance(record.get("finish_reason"), str) or not isinstance(record.get("stop_reason"), str):
+        raise ExperimentWorkerError(f"quality checkpoint {index} has invalid termination provenance")
+    expected_termination = _termination_kind(
+        token_ids,
+        finish_reason=str(record["finish_reason"]),
+        stop_reason=str(record["stop_reason"]),
+        config=config,
+    )
+    if record.get("termination_kind") != expected_termination:
+        raise ExperimentWorkerError(
+            f"quality checkpoint {index} termination kind does not match its completion"
+        )
+    generated_text = record.get("generated_text")
+    predicted_answer = record.get("predicted_answer")
+    if not isinstance(generated_text, str) or not isinstance(predicted_answer, str):
+        raise ExperimentWorkerError(f"quality checkpoint {index} has invalid generated text")
+    if predicted_answer != _normalize_answer(generated_text):
+        raise ExperimentWorkerError(f"quality checkpoint {index} predicted answer does not match its text")
+    expected_match = predicted_answer == _quality_expected_answer(row)
+    if record.get("exact_match") is not expected_match:
+        raise ExperimentWorkerError(f"quality checkpoint {index} exact_match is inconsistent")
+    request_id = record.get("telemetry_request_id")
+    if not isinstance(request_id, str) or not request_id:
+        raise ExperimentWorkerError(f"quality checkpoint {index} has no telemetry request ID")
+    telemetry_path = _artifact_file(
+        artifact_root,
+        record.get("telemetry_path"),
+        f"quality checkpoint {index} telemetry",
+    )
+    if not _QUALITY_TELEMETRY_NAME.fullmatch(telemetry_path.name):
+        raise ExperimentWorkerError(f"quality checkpoint {index} uses an invalid telemetry attempt path")
+    telemetry = _quality_telemetry(mode, telemetry_path, request_id)
+    runtime = telemetry.get("int4_runtime")
+    if mode == CACHE_MODE_DIRECT:
+        if not isinstance(runtime, dict):
+            raise ExperimentWorkerError(f"quality checkpoint {index} has no INT4 mechanism counters")
+        if record.get("int4_runtime") != runtime:
+            raise ExperimentWorkerError(f"quality checkpoint {index} INT4 counters do not match telemetry")
+    elif record.get("int4_runtime") is not None:
+        raise ExperimentWorkerError(f"KV_F16 quality checkpoint {index} contains INT4 counters")
+    return dict(record)
+
+
+def _quality_mechanism_summary(
+    *,
+    mode: str,
+    records: list[Mapping[str, Any]],
+    artifact_root: Path,
+    checkpoint_manifest_path: Path,
+) -> dict[str, Any]:
+    termination_kinds = Counter(str(record["termination_kind"]) for record in records)
+    summary: dict[str, Any] = {
+        "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
+        "stage": "quality",
+        "mode": mode,
+        "requests": len(records),
+        "all_request_contracts_valid": True,
+        "termination_kinds": dict(sorted(termination_kinds.items())),
+        "checkpoint_manifest_path": str(checkpoint_manifest_path),
+        "checkpoint_manifest_sha256": sha256_file(checkpoint_manifest_path),
+    }
+    telemetry_paths: dict[str, Path] = {}
+    for index, record in enumerate(records):
+        path = _artifact_file(
+            artifact_root,
+            record.get("telemetry_path"),
+            f"quality checkpoint {index} telemetry",
+        )
+        telemetry_paths[str(path)] = path
+    summary["telemetry_files"] = [
+        {"path": path, "sha256": sha256_file(candidate)}
+        for path, candidate in sorted(telemetry_paths.items())
+    ]
+    if mode == CACHE_MODE_DIRECT:
+        totals: Counter[str] = Counter()
+        for record in records:
+            runtime = record.get("int4_runtime")
+            if not isinstance(runtime, Mapping):
+                raise ExperimentWorkerError("INT4 quality record is missing mechanism counters")
+            if runtime.get("request_valid") is not True:
+                raise ExperimentWorkerError("INT4 quality record invalidated its packed request")
+            for name, value in runtime.items():
+                if name != "request_valid":
+                    totals[name] += int(value)
+        summary["int4_runtime_counter_totals"] = dict(sorted(totals.items()))
+        summary["request_valid_count"] = len(records)
+    return summary
 
 
 def _run_quality(
     config: H100INT4Config,
     mode: str,
     process_root: Path,
+    artifact_root: Path,
 ) -> dict[str, Any]:
-    os.environ.pop("DGKV_V1_TELEMETRY_PATH", None)
+    telemetry_path = _next_quality_telemetry_path(process_root)
+    os.environ["DGKV_V1_TELEMETRY_PATH"] = str(telemetry_path)
+    os.environ["DGKV_V1_TELEMETRY_PROFILE"] = "0"
     initialized = _initialize_engine(config, mode, process_root)
-    rows = _gsm8k_rows(config)
-    checkpoint = process_root / "per_example.jsonl"
+    rows, gsm8k = _gsm8k_rows(config)
+    checkpoint_manifest_path, identity_sha256 = _quality_checkpoint_manifest(
+        process_root,
+        _quality_identity(config, mode, initialized, gsm8k),
+        expected_examples=config.gsm8k_expected_examples,
+    )
+    records_root = process_root / "per_example"
+    records_root.mkdir(parents=True, exist_ok=True)
     completed: dict[int, dict[str, Any]] = {}
-    if checkpoint.exists():
-        for line in checkpoint.read_text(encoding="utf-8").splitlines():
-            record = json.loads(line)
-            completed[int(record["index"])] = record
+    expected_paths = {
+        _quality_record_path(records_root, int(row["index"])).name for row in rows
+    }
+    actual_paths = {path.name for path in records_root.glob("*.json")}
+    unexpected = actual_paths - expected_paths
+    if unexpected:
+        raise ExperimentWorkerError(f"quality checkpoint contains unexpected records: {sorted(unexpected)}")
+    for row in rows:
+        index = int(row["index"])
+        record_path = _quality_record_path(records_root, index)
+        if record_path.exists():
+            completed[index] = _validate_quality_record(
+                _read_json_object(record_path, f"quality checkpoint {index}"),
+                row,
+                mode=mode,
+                config=config,
+                identity_sha256=identity_sha256,
+                artifact_root=artifact_root,
+            )
     for row in rows:
         index = int(row["index"])
         if index in completed:
             continue
-        prompt = f"Question: {row['question']}\nAnswer:"
+        question = row.get("question")
+        if not isinstance(question, str):
+            raise ExperimentWorkerError(f"GSM8K row {index} has no question")
+        prompt = _quality_prompt(question)
         outputs = initialized["llm"].generate(
             [prompt], initialized["sampling"], use_tqdm=False
         )
+        if len(outputs) != 1 or len(outputs[0].outputs) != 1:
+            raise ExperimentWorkerError(f"GSM8K row {index} returned an unexpected output count")
+        request = outputs[0]
         completion = outputs[0].outputs[0]
+        token_ids = [int(value) for value in completion.token_ids]
+        finish_reason = str(getattr(completion, "finish_reason", ""))
+        stop_reason = str(getattr(completion, "stop_reason", ""))
+        telemetry = _quality_telemetry(mode, telemetry_path, str(request.request_id))
         predicted = _normalize_answer(str(completion.text))
-        expected = _normalize_answer(str(row["answer"]).split("####")[-1])
+        expected = _quality_expected_answer(row)
         record = {
+            "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
             "index": index,
-            "question_sha256": token_ids_sha256(list(prompt.encode("utf-8"))),
+            "mode": mode,
+            "checkpoint_identity_sha256": identity_sha256,
+            "question_sha256": _quality_question_sha256(row),
             "expected_answer": expected,
             "predicted_answer": predicted,
             "exact_match": predicted == expected,
             "generated_text": str(completion.text),
-            "generated_token_ids": [int(value) for value in completion.token_ids],
-            "finish_reason": str(getattr(completion, "finish_reason", "")),
+            "generated_token_ids": token_ids,
+            "generated_token_ids_sha256": token_ids_sha256(token_ids),
+            "finalized_output_tokens": len(token_ids),
+            "finish_reason": finish_reason,
+            "stop_reason": stop_reason,
+            "termination_kind": _termination_kind(
+                token_ids,
+                finish_reason=finish_reason,
+                stop_reason=stop_reason,
+                config=config,
+            ),
+            "telemetry_request_id": str(request.request_id),
+            "telemetry_path": str(telemetry_path),
+            "int4_runtime": telemetry.get("int4_runtime"),
         }
-        with checkpoint.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-        completed[index] = record
+        record_path = _quality_record_path(records_root, index)
+        atomic_write_json(record_path, record)
+        completed[index] = _validate_quality_record(
+            record,
+            row,
+            mode=mode,
+            config=config,
+            identity_sha256=identity_sha256,
+            artifact_root=artifact_root,
+        )
     ordered = [completed[index] for index in range(config.gsm8k_expected_examples)]
     correct = sum(bool(row["exact_match"]) for row in ordered)
+    checkpoint = process_root / "per_example.jsonl"
+    atomic_write_text(
+        checkpoint,
+        "".join(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n" for record in ordered),
+    )
+    mechanism_summary = _quality_mechanism_summary(
+        mode=mode,
+        records=ordered,
+        artifact_root=artifact_root,
+        checkpoint_manifest_path=checkpoint_manifest_path,
+    )
+    mechanism_summary_path = process_root / "quality_mechanism_summary.json"
+    atomic_write_json(mechanism_summary_path, mechanism_summary)
     return {
         "schema_version": 1,
         "stage": "quality",
@@ -587,116 +1122,736 @@ def _run_quality(
         "exact_match": correct / len(ordered),
         "per_example_path": str(checkpoint),
         "per_example_sha256": sha256_file(checkpoint),
+        "quality_checkpoint_manifest_path": str(checkpoint_manifest_path),
+        "quality_checkpoint_manifest_sha256": sha256_file(checkpoint_manifest_path),
+        "quality_mechanism_summary_path": str(mechanism_summary_path),
+        "quality_mechanism_summary_sha256": sha256_file(mechanism_summary_path),
+        # Keep the sealed telemetry references in the outer result as well.
+        # The parent validates every result reference before it marks this
+        # quality process complete, rather than deferring a missing or linked
+        # telemetry file until aggregate.
+        "telemetry_files": mechanism_summary["telemetry_files"],
+        "termination_kinds": mechanism_summary["termination_kinds"],
         "runtime": initialized["runtime"],
     }
 
 
-def _read_results(artifact_root: Path) -> list[dict[str, Any]]:
-    results = []
-    for path in sorted((artifact_root / "processes").glob("*/result.json")):
-        results.append(json.loads(path.read_text(encoding="utf-8")))
-    return results
-
-
 def _write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(rows)
+    atomic_write_text(path, buffer.getvalue())
+
+
+def _manifest_context(
+    artifact_root: Path,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    manifest = _read_json_object(artifact_root / "run_manifest.json", "run manifest")
+    if manifest.get("schema_version") != RESULT_ENVELOPE_SCHEMA_VERSION:
+        raise ExperimentWorkerError("aggregate requires a schema-v2 run manifest")
+    if manifest.get("experiment") != "h100_fp8_int4":
+        raise ExperimentWorkerError("aggregate requires the H100 FP8 INT4 experiment manifest")
+    for field in (
+        "release_identity",
+        "config_sha256",
+        "config_snapshot",
+        "config_snapshot_sha256",
+        "process_plan_sha256",
+        "process_plan",
+    ):
+        if field not in manifest:
+            raise ExperimentWorkerError(f"run manifest is missing {field}")
+    if not isinstance(manifest["release_identity"], Mapping):
+        raise ExperimentWorkerError("run manifest.release_identity must be an object")
+    plan = manifest["process_plan"]
+    if not isinstance(plan, list) or not plan:
+        raise ExperimentWorkerError("run manifest.process_plan must be a non-empty list")
+    if _canonical_sha256(plan) != manifest["process_plan_sha256"]:
+        raise ExperimentWorkerError("run manifest process_plan_sha256 does not match its process plan")
+    config_snapshot = _artifact_file(
+        artifact_root,
+        manifest["config_snapshot"],
+        "run manifest config snapshot",
+    )
+    if (
+        config_snapshot.name != "h100_fp8_int4.config.yaml"
+        or manifest["config_snapshot_sha256"] != manifest["config_sha256"]
+        or sha256_file(config_snapshot) != manifest["config_sha256"]
+    ):
+        raise ExperimentWorkerError("run manifest config snapshot is invalid or changed")
+    normalized_plan: list[dict[str, Any]] = []
+    process_ids: set[str] = set()
+    for raw_spec in plan:
+        if not isinstance(raw_spec, Mapping):
+            raise ExperimentWorkerError("run manifest contains a non-object process specification")
+        spec = dict(raw_spec)
+        expected_spec_fields = {
+            "process_id",
+            "stage",
+            "mode",
+            "capacity",
+            "profile_cuda",
+            "depends_on",
+        }
+        if set(spec) != expected_spec_fields:
+            raise ExperimentWorkerError("run manifest process specification is not complete")
+        process_id = spec.get("process_id")
+        stage = spec.get("stage")
+        if not isinstance(process_id, str) or not process_id or not isinstance(stage, str) or not stage:
+            raise ExperimentWorkerError("run manifest process specification is missing process_id or stage")
+        if process_id in process_ids:
+            raise ExperimentWorkerError("run manifest has duplicate process IDs")
+        process_ids.add(process_id)
+        dependencies = spec.get("depends_on")
+        if not isinstance(dependencies, list) or not all(
+            isinstance(process_id, str) and process_id for process_id in dependencies
+        ):
+            raise ExperimentWorkerError("run manifest process specification has invalid dependencies")
+        normalized_plan.append(spec)
+    aggregate_specs = [spec for spec in normalized_plan if spec["stage"] == "aggregate"]
+    if len(aggregate_specs) != 1 or normalized_plan[-1] != aggregate_specs[0]:
+        raise ExperimentWorkerError("run manifest must end with exactly one aggregate process")
+    state = _read_json_object(artifact_root / "state.json", "experiment state")
+    if state.get("schema_version") != RESULT_ENVELOPE_SCHEMA_VERSION:
+        raise ExperimentWorkerError("aggregate requires schema-v2 experiment state")
+    for field in ("experiment", "release_identity", "config_sha256", "process_plan_sha256"):
+        if state.get(field) != manifest.get(field):
+            raise ExperimentWorkerError(f"experiment state {field} does not match the manifest")
+    if not isinstance(state.get("processes"), Mapping):
+        raise ExperimentWorkerError("experiment state.processes must be an object")
+    if set(state["processes"]) != process_ids:
+        raise ExperimentWorkerError("experiment state process IDs do not match the manifest")
+    specs_by_id = {str(spec["process_id"]): spec for spec in normalized_plan}
+    for process_id, spec in specs_by_id.items():
+        record = state["processes"].get(process_id)
+        if not isinstance(record, Mapping):
+            raise ExperimentWorkerError(f"experiment state record is invalid: {process_id}")
+        for field, expected in spec.items():
+            if record.get(field) != expected:
+                raise ExperimentWorkerError(
+                    f"experiment state {process_id}.{field} does not match the process plan"
+                )
+        status = record.get("status")
+        if status not in {"pending", "running", "failed", "complete"}:
+            raise ExperimentWorkerError(f"experiment state has invalid status for {process_id}")
+    return manifest, state, normalized_plan
+
+
+def _completed_results(
+    artifact_root: Path,
+) -> tuple[dict[str, Any], list[tuple[dict[str, Any], dict[str, Any], Path]]]:
+    """Load only complete, immutable schema-v2 results in canonical plan order."""
+    manifest, state, plan = _manifest_context(artifact_root)
+    expected_specs = [spec for spec in plan if spec["stage"] != "aggregate"]
+    expected_ids = {str(spec["process_id"]) for spec in expected_specs}
+    actual_paths = {
+        path.parent.name: path
+        for path in (artifact_root / "processes").glob("*/result.json")
+    }
+    if set(actual_paths) != expected_ids:
+        missing = sorted(expected_ids - set(actual_paths))
+        extra = sorted(set(actual_paths) - expected_ids)
+        raise ExperimentWorkerError(
+            f"aggregate result set is incomplete or unexpected; missing={missing}, extra={extra}"
+        )
+    completed: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
+    for spec in expected_specs:
+        process_id = str(spec["process_id"])
+        state_record = state["processes"].get(process_id)
+        if not isinstance(state_record, Mapping) or state_record.get("status") != "complete":
+            raise ExperimentWorkerError(f"{process_id} is not marked complete in schema-v2 state")
+        if state_record.get("returncode") != 0:
+            raise ExperimentWorkerError(f"{process_id} does not record a successful worker return code")
+        result_path = _artifact_file(
+            artifact_root,
+            state_record.get("result"),
+            f"state result for {process_id}",
+        )
+        if result_path != actual_paths[process_id].resolve():
+            raise ExperimentWorkerError(f"state result path for {process_id} does not match its process root")
+        result_sha256 = state_record.get("result_sha256")
+        if not isinstance(result_sha256, str) or result_sha256 != sha256_file(result_path):
+            raise ExperimentWorkerError(f"state result hash for {process_id} is missing or invalid")
+        payload = _read_json_object(result_path, f"result for {process_id}")
+        if payload.get("schema_version") != RESULT_ENVELOPE_SCHEMA_VERSION:
+            raise ExperimentWorkerError(f"{process_id} did not receive a schema-v2 result envelope")
+        expected_fields = {
+            "process_id": process_id,
+            "stage": spec["stage"],
+            "mode": spec["mode"],
+            "capacity": spec["capacity"],
+            "profile_cuda": bool(spec["profile_cuda"]),
+            "process_spec": spec,
+            "release_identity": manifest["release_identity"],
+            "config_sha256": manifest["config_sha256"],
+            "process_plan_sha256": manifest["process_plan_sha256"],
+        }
+        mismatch = {
+            field: {"expected": value, "actual": payload.get(field)}
+            for field, value in expected_fields.items()
+            if payload.get(field) != value
+        }
+        if mismatch:
+            raise ExperimentWorkerError(f"result envelope for {process_id} is inconsistent: {mismatch}")
+        completed.append((spec, payload, result_path))
+    return manifest, completed
+
+
+def _stage_results(
+    completed: list[tuple[dict[str, Any], dict[str, Any], Path]],
+    stage: str,
+) -> list[tuple[dict[str, Any], dict[str, Any], Path]]:
+    return [entry for entry in completed if entry[0]["stage"] == stage]
+
+
+def _require_mapping(value: object, label: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ExperimentWorkerError(f"{label} must be an object")
+    return value
+
+
+def _require_nonnegative_number(value: object, label: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as error:
+        raise ExperimentWorkerError(f"{label} must be a finite number") from error
+    if not math.isfinite(number) or number < 0:
+        raise ExperimentWorkerError(f"{label} must be a non-negative finite number")
+    return number
+
+
+def _require_positive_number(value: object, label: str) -> float:
+    number = _require_nonnegative_number(value, label)
+    if number <= 0:
+        raise ExperimentWorkerError(f"{label} must be a positive finite number")
+    return number
+
+
+def _validate_profile_result(
+    artifact_root: Path,
+    spec: Mapping[str, Any],
+    result: Mapping[str, Any],
+) -> dict[str, Any]:
+    if result.get("profile_cuda") is not True:
+        raise ExperimentWorkerError(f"{spec['process_id']} did not enable CUDA profiling")
+    generation = _require_mapping(result.get("generation"), f"{spec['process_id']}.generation")
+    telemetry = _require_mapping(generation.get("telemetry"), f"{spec['process_id']}.telemetry")
+    if telemetry.get("profile_cuda") is not True:
+        raise ExperimentWorkerError(f"{spec['process_id']} did not record CUDA Event telemetry")
+    for field in (
+        "prefill_cuda_seconds",
+        "denoise_cuda_seconds",
+        "causal_append_cuda_seconds",
+    ):
+        _require_positive_number(telemetry.get(field), f"{spec['process_id']}.{field}")
+    telemetry_path = _artifact_file(
+        artifact_root,
+        result.get("telemetry_path"),
+        f"{spec['process_id']} telemetry path",
+    )
+    return {
+        "process_id": str(spec["process_id"]),
+        "mode": str(result["mode"]),
+        "telemetry_path": str(telemetry_path),
+        "prefill_cuda_seconds": telemetry["prefill_cuda_seconds"],
+        "denoise_cuda_seconds": telemetry["denoise_cuda_seconds"],
+        "causal_append_cuda_seconds": telemetry["causal_append_cuda_seconds"],
+    }
+
+
+def _quality_records(
+    path: Path,
+    *,
+    mode: str,
+    expected_examples: int,
+) -> dict[int, dict[str, Any]]:
+    records: dict[int, dict[str, Any]] = {}
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line:
+            raise ExperimentWorkerError(f"quality JSONL contains a blank line at {line_number}")
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise ExperimentWorkerError(
+                f"quality JSONL contains invalid JSON at line {line_number}"
+            ) from error
+        if not isinstance(record, dict) or not isinstance(record.get("index"), int):
+            raise ExperimentWorkerError(f"quality JSONL has an invalid record at line {line_number}")
+        index = int(record["index"])
+        if index in records or record.get("mode") != mode:
+            raise ExperimentWorkerError(f"quality JSONL has duplicate or mismatched record {index}")
+        if record.get("termination_kind") not in _TERMINATION_KINDS:
+            raise ExperimentWorkerError(f"quality JSONL has an invalid termination kind at index {index}")
+        records[index] = record
+    expected_indices = set(range(expected_examples))
+    if set(records) != expected_indices:
+        raise ExperimentWorkerError("quality JSONL does not have exactly the canonical GSM8K indices")
+    return records
+
+
+def _validate_quality_result(
+    artifact_root: Path,
+    config: H100INT4Config,
+    result: Mapping[str, Any],
+    *,
+    expected_examples: int,
+) -> dict[int, dict[str, Any]]:
+    mode = str(result.get("mode"))
+    _validate_eager_runtime(result, label=f"quality {mode}")
+    if int(result.get("examples", -1)) != expected_examples:
+        raise ExperimentWorkerError(f"quality {mode} has an incomplete GSM8K result")
+    per_example_path = _artifact_file(
+        artifact_root,
+        result.get("per_example_path"),
+        f"quality {mode} per-example JSONL",
+    )
+    if result.get("per_example_sha256") != sha256_file(per_example_path):
+        raise ExperimentWorkerError(f"quality {mode} per-example JSONL checksum is invalid")
+    checkpoint_path = _artifact_file(
+        artifact_root,
+        result.get("quality_checkpoint_manifest_path"),
+        f"quality {mode} checkpoint manifest",
+    )
+    if result.get("quality_checkpoint_manifest_sha256") != sha256_file(checkpoint_path):
+        raise ExperimentWorkerError(f"quality {mode} checkpoint manifest checksum is invalid")
+    checkpoint = _read_json_object(checkpoint_path, f"quality {mode} checkpoint manifest")
+    rows, gsm8k = _gsm8k_rows(config)
+    expected_identity = {
+        "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
+        "stage": "quality",
+        "mode": mode,
+        "release_identity": result.get("release_identity"),
+        "config_contract_sha256": config_contract_sha256(config),
+        "model": {
+            "repository": config.execution_repository,
+            "revision": config.execution_revision,
+        },
+        "dataset": {
+            "repository": config.gsm8k_repository,
+            "revision": config.gsm8k_revision,
+            "examples": config.gsm8k_expected_examples,
+            "lock_sha256": gsm8k.get("sha256"),
+            "manifest_sha256": gsm8k.get("manifest_sha256"),
+        },
+        "prompt": {
+            "template": QUALITY_PROMPT_TEMPLATE,
+            "template_sha256": sha256(QUALITY_PROMPT_TEMPLATE.encode("utf-8")).hexdigest(),
+        },
+        "sampling": {
+            "seed": config.seed,
+            "max_tokens": config.max_output_tokens,
+            "ignore_eos": False,
+        },
+    }
+    expected_checkpoint = {
+        "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
+        "identity": expected_identity,
+        "identity_sha256": _canonical_sha256(expected_identity),
+        "expected_examples": expected_examples,
+    }
+    if checkpoint != expected_checkpoint:
+        raise ExperimentWorkerError(
+            f"quality {mode} checkpoint manifest does not match the immutable quality contract"
+        )
+    mechanism_path = _artifact_file(
+        artifact_root,
+        result.get("quality_mechanism_summary_path"),
+        f"quality {mode} mechanism summary",
+    )
+    if result.get("quality_mechanism_summary_sha256") != sha256_file(mechanism_path):
+        raise ExperimentWorkerError(f"quality {mode} mechanism summary checksum is invalid")
+    mechanism = _read_json_object(mechanism_path, f"quality {mode} mechanism summary")
+    if (
+        mechanism.get("schema_version") != QUALITY_CHECKPOINT_SCHEMA_VERSION
+        or mechanism.get("stage") != "quality"
+        or mechanism.get("mode") != mode
+        or mechanism.get("requests") != expected_examples
+        or mechanism.get("all_request_contracts_valid") is not True
+    ):
+        raise ExperimentWorkerError(f"quality {mode} mechanism summary is incomplete")
+    if (
+        mechanism.get("checkpoint_manifest_path") != str(checkpoint_path)
+        or mechanism.get("checkpoint_manifest_sha256") != sha256_file(checkpoint_path)
+    ):
+        raise ExperimentWorkerError(
+            f"quality {mode} mechanism summary does not bind its checkpoint manifest"
+        )
+    records = _quality_records(per_example_path, mode=mode, expected_examples=expected_examples)
+    if len(rows) != expected_examples:
+        raise ExperimentWorkerError(f"quality {mode} GSM8K lock has an unexpected row count")
+    identity_sha256 = expected_checkpoint["identity_sha256"]
+    validated_records: dict[int, dict[str, Any]] = {}
+    request_ids: set[str] = set()
+    for row in rows:
+        index = int(row["index"])
+        validated_records[index] = _validate_quality_record(
+            records[index],
+            row,
+            mode=mode,
+            config=config,
+            identity_sha256=identity_sha256,
+            artifact_root=artifact_root,
+        )
+        per_index_path = _artifact_file(
+            artifact_root,
+            f"processes/{result['process_id']}/per_example/{index:04d}.json",
+            f"quality {mode} per-index checkpoint {index}",
+        )
+        if _read_json_object(per_index_path, f"quality {mode} per-index checkpoint {index}") != validated_records[index]:
+            raise ExperimentWorkerError(
+                f"quality {mode} ordered JSONL differs from atomic checkpoint {index}"
+            )
+        request_id = str(validated_records[index]["telemetry_request_id"])
+        if request_id in request_ids:
+            raise ExperimentWorkerError(f"quality {mode} reuses telemetry request ID {request_id}")
+        request_ids.add(request_id)
+    expected_telemetry_files: dict[str, str] = {}
+    for index, record in validated_records.items():
+        telemetry_path = _artifact_file(
+            artifact_root,
+            record.get("telemetry_path"),
+            f"quality {mode} checkpoint {index} telemetry",
+        )
+        expected_telemetry_files[str(telemetry_path)] = sha256_file(telemetry_path)
+    telemetry_files = mechanism.get("telemetry_files")
+    expected_telemetry_payload = [
+        {"path": path, "sha256": digest}
+        for path, digest in sorted(expected_telemetry_files.items())
+    ]
+    if telemetry_files != expected_telemetry_payload:
+        raise ExperimentWorkerError(f"quality {mode} telemetry files do not match its checkpoints")
+    if result.get("telemetry_files") != expected_telemetry_payload:
+        raise ExperimentWorkerError(
+            f"quality {mode} result telemetry files do not match its checkpoints"
+        )
+    if dict(sorted(Counter(record["termination_kind"] for record in records.values()).items())) != mechanism.get(
+        "termination_kinds"
+    ):
+        raise ExperimentWorkerError(f"quality {mode} termination summary does not match its records")
+    correct = sum(bool(record["exact_match"]) for record in validated_records.values())
+    if result.get("correct") != correct or result.get("exact_match") != correct / expected_examples:
+        raise ExperimentWorkerError(f"quality {mode} accuracy does not match its checkpoint records")
+    if result.get("termination_kinds") != mechanism.get("termination_kinds"):
+        raise ExperimentWorkerError(f"quality {mode} result termination summary is inconsistent")
+    if mode == CACHE_MODE_DIRECT:
+        if mechanism.get("request_valid_count") != expected_examples:
+            raise ExperimentWorkerError("INT4 quality does not prove request validity for every example")
+        totals = _require_mapping(
+            mechanism.get("int4_runtime_counter_totals"), "INT4 quality mechanism counters"
+        )
+        for name in (
+            "attention_fallbacks",
+            "denoiser_persistent_writes",
+            "committed_group_rewrites",
+            "invalid_nibble_codes",
+            "whole_cache_f16_materializations",
+            "whole_cache_f16_bytes",
+            "f16_shadow_allocated_bytes",
+        ):
+            if int(totals.get(name, -1)) != 0:
+                raise ExperimentWorkerError(f"INT4 quality recorded prohibited {name}")
+        for name in (
+            "packed_attention_calls",
+            "packed_payload_logical_bytes",
+            "scale_bank_logical_bytes",
+        ):
+            if int(totals.get(name, 0)) <= 0:
+                raise ExperimentWorkerError(f"INT4 quality did not record {name}")
+        recomputed: Counter[str] = Counter()
+        for record in validated_records.values():
+            runtime = record.get("int4_runtime")
+            if not isinstance(runtime, Mapping) or runtime.get("request_valid") is not True:
+                raise ExperimentWorkerError("INT4 quality checkpoint does not prove request validity")
+            for name, value in runtime.items():
+                if name != "request_valid":
+                    if isinstance(value, bool) or not isinstance(value, int):
+                        raise ExperimentWorkerError(
+                            f"INT4 quality checkpoint has invalid counter {name}"
+                        )
+                    recomputed[name] += value
+        if dict(sorted(recomputed.items())) != dict(totals):
+            raise ExperimentWorkerError("INT4 quality mechanism totals do not match request telemetry")
+    elif mechanism.get("int4_runtime_counter_totals") is not None:
+        raise ExperimentWorkerError("KV_F16 quality mechanism summary contains INT4 counters")
+    return validated_records
+
+
+def _assert_same_termination_contract(
+    records_by_mode: Mapping[str, list[Mapping[str, Any]]],
+    *,
+    label: str,
+) -> dict[str, list[str]]:
+    classes = {
+        mode: sorted({str(record.get("termination_kind")) for record in records})
+        for mode, records in records_by_mode.items()
+    }
+    expected = classes.get(CACHE_MODE_F16)
+    actual = classes.get(CACHE_MODE_DIRECT)
+    if not expected or not actual or expected != actual:
+        raise ExperimentWorkerError(
+            f"{label} termination classes differ between KV_F16 and INT4_CANVAS256: {classes}"
+        )
+    return classes
+
+
+def _validate_eager_runtime(result: Mapping[str, Any], *, label: str) -> Mapping[str, Any]:
+    runtime = _require_mapping(result.get("runtime"), f"{label}.runtime")
+    if runtime.get("enforce_eager") is not True or runtime.get("cuda_graph_replay") is not False:
+        raise ExperimentWorkerError(f"{label} does not record the required eager graph policy")
+    return runtime
+
+
+def _validate_generation_runtime(result: Mapping[str, Any], *, label: str) -> Mapping[str, Any]:
+    _validate_eager_runtime(result, label=label)
+    return _require_mapping(result.get("generation"), f"{label}.generation")
+
+
+def _validate_memory_results(
+    config: H100INT4Config,
+    entries: list[tuple[dict[str, Any], dict[str, Any], Path]],
+) -> list[dict[str, Any]]:
+    expected_pairs = {
+        (capacity, mode)
+        for capacity in config.memory_token_capacities
+        for mode in config.formal_comparison_modes
+    }
+    actual_pairs = {(entry[1].get("token_capacity"), entry[1].get("mode")) for entry in entries}
+    if len(entries) != len(expected_pairs) or actual_pairs != expected_pairs:
+        raise ExperimentWorkerError("memory results do not contain exactly the eight planned capacities")
+    rows: list[dict[str, Any]] = []
+    for _, result, _ in entries:
+        if result.get("measurement_scope") != "cache_capacity_only":
+            raise ExperimentWorkerError("memory result has an invalid measurement scope")
+        included = _require_mapping(result.get("included"), "memory result.included")
+        mode = str(result.get("mode"))
+        capacity = int(result.get("token_capacity", -1))
+        expected = (
+            f16_cache_capacity_bytes(capacity, block_size=config.block_size)
+            if mode == CACHE_MODE_F16
+            else cache_capacity_bytes(capacity, block_size=config.block_size)
+        )
+        if dict(included) != expected:
+            raise ExperimentWorkerError("memory result included bytes differ from the logical contract")
+        total_bytes = int(included.get("total_bytes", -1))
+        if total_bytes <= 0:
+            raise ExperimentWorkerError("memory result has an invalid logical total")
+        if result.get("mode") == CACHE_MODE_DIRECT:
+            metadata = _require_mapping(result.get("metadata_tensor_bytes"), "INT4 metadata tensors")
+            if int(metadata.get("dgkv_committed_tokens", -1)) != 4:
+                raise ExperimentWorkerError(
+                    "INT4 memory result does not include dgkv_committed_tokens in its contract"
+                )
+            if sum(int(value) for value in metadata.values()) != int(included.get("metadata_bytes", -1)):
+                raise ExperimentWorkerError("INT4 metadata tensor accounting does not match metadata_bytes")
+        rows.append(
+            {
+                "token_capacity": int(result["token_capacity"]),
+                "mode": mode,
+                "total_bytes": total_bytes,
+                "tensor_contract_bytes": int(result["tensor_contract_bytes"]),
+                "cuda_memory_allocated_delta_bytes": int(result["cuda_memory_allocated_delta_bytes"]),
+                "cuda_allocator_overhead_bytes": _memory_allocator_overhead(result),
+            }
+        )
+    mode_order = {mode: index for index, mode in enumerate(config.formal_comparison_modes)}
+    rows.sort(key=lambda row: (int(row["token_capacity"]), mode_order[str(row["mode"])]))
+    return rows
 
 
 def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
-    results = _read_results(artifact_root)
-    kernel_results = [row for row in results if row.get("stage") == "kernels"]
-    if len(kernel_results) != 1 or kernel_results[0].get("all_cases_passed") is not True:
-        raise ExperimentWorkerError("aggregate requires one passing H100 kernel result")
-    numerical_error_rows = list(kernel_results[0].get("cases", []))
-    if not numerical_error_rows:
-        raise ExperimentWorkerError("H100 kernel result contains no numerical cases")
+    manifest, completed = _completed_results(artifact_root)
+    data = _stage_results(completed, "data")
+    preflight = _stage_results(completed, "preflight")
+    kernels = _stage_results(completed, "kernels")
+    numerical = _stage_results(completed, "numerical")
+    memory = _stage_results(completed, "memory")
+    warmups = _stage_results(completed, "warmup")
+    throughput = _stage_results(completed, "throughput")
+    profiles = _stage_results(completed, "profile")
+    quality_entries = _stage_results(completed, "quality")
+    if len(data) != 1 or len(preflight) != 1 or len(kernels) != 1:
+        raise ExperimentWorkerError("aggregate requires exactly one data, preflight, and kernel result")
+    if len(warmups) != len(config.formal_comparison_modes) or {
+        entry[1].get("mode") for entry in warmups
+    } != set(config.formal_comparison_modes):
+        raise ExperimentWorkerError("aggregate requires exactly one excluded warmup per formal mode")
+    kernel_result = kernels[0][1]
+    if kernel_result.get("all_cases_passed") is not True:
+        raise ExperimentWorkerError("aggregate requires a passing H100 kernel result")
+    numerical_error_rows = list(kernel_result.get("cases", []))
+    if not numerical_error_rows or not all(isinstance(row, dict) for row in numerical_error_rows):
+        raise ExperimentWorkerError("H100 kernel result contains no valid numerical cases")
+    mechanism_cases = kernel_result.get("mechanism_cases")
+    required_mechanism_cases = {
+        "eos_intra_canvas",
+        "sequential_slot_reuse",
+        "direct_no_f16_shadow_or_fallback",
+        "invalid_nibble_fault",
+        "committed_group_rewrite_fault",
+        "noncausal_persistent_write_fault",
+        "prefix_length_prelaunch_fault",
+    }
+    if not isinstance(mechanism_cases, list) or {
+        case.get("case") for case in mechanism_cases if isinstance(case, Mapping)
+    } != required_mechanism_cases or not all(
+        isinstance(case, Mapping) and case.get("passed") is True for case in mechanism_cases
+    ):
+        raise ExperimentWorkerError("H100 kernel result is missing required direct-mechanism evidence")
     numerical_error_csv = artifact_root / "results" / "numerical_error.csv"
-    _write_csv(
-        numerical_error_csv,
-        numerical_error_rows,
-        list(numerical_error_rows[0]),
+    _write_csv(numerical_error_csv, numerical_error_rows, list(numerical_error_rows[0]))
+
+    numerical_by_mode = {str(entry[1].get("mode")): entry for entry in numerical}
+    if len(numerical) != 2 or set(numerical_by_mode) != {CACHE_MODE_VALIDATE, CACHE_MODE_DIRECT}:
+        raise ExperimentWorkerError("numerical stage requires exactly validation and direct results")
+    validation_spec, validation_result, validation_path = numerical_by_mode[CACHE_MODE_VALIDATE]
+    direct_spec, direct_result, _ = numerical_by_mode[CACHE_MODE_DIRECT]
+    validation_generation = _validate_generation_runtime(
+        validation_result, label=str(validation_spec["process_id"])
     )
-    throughput = [row for row in results if row.get("stage") == "throughput"]
-    if [row.get("mode") for row in throughput] != list(config.throughput_process_order):
+    direct_generation = _validate_generation_runtime(direct_result, label=str(direct_spec["process_id"]))
+    direct_parity = _require_mapping(direct_result.get("direct_parity"), "direct parity evidence")
+    if direct_parity.get("passed") is not True or direct_parity.get("reference_process_id") != str(
+        validation_spec["process_id"]
+    ):
+        raise ExperimentWorkerError("direct reader is missing a passing validation-trace parity gate")
+    reference_path = _artifact_file(
+        artifact_root,
+        direct_parity.get("reference_result_path"),
+        "direct parity reference result",
+    )
+    if reference_path != validation_path.resolve() or direct_parity.get("reference_result_sha256") != sha256_file(
+        validation_path
+    ):
+        raise ExperimentWorkerError("direct parity evidence does not reference the immutable validation result")
+    for field in (
+        "finalized_output_tokens",
+        "generated_token_ids_sha256",
+        "finish_reason",
+        "stop_reason",
+        "termination_kind",
+    ):
+        if direct_generation.get(field) != validation_generation.get(field):
+            raise ExperimentWorkerError(f"direct reader diverged from validation for {field}")
+    numerical_generated_hashes = {
+        CACHE_MODE_VALIDATE: validation_generation["generated_token_ids_sha256"],
+        CACHE_MODE_DIRECT: direct_generation["generated_token_ids_sha256"],
+    }
+
+    memory_rows = _validate_memory_results(config, memory)
+    memory_csv = artifact_root / "results" / "memory.csv"
+    _write_csv(memory_csv, memory_rows, list(memory_rows[0]))
+
+    throughput_modes = [str(entry[1].get("mode")) for entry in throughput]
+    if len(throughput) != len(config.throughput_process_order) or throughput_modes != list(
+        config.throughput_process_order
+    ):
         raise ExperimentWorkerError("throughput results do not follow the six-process order")
-    throughput_rows = [
-        {
-            "process_order": index,
-            "mode": row["mode"],
-            "finalized_output_tokens": row["generation"]["finalized_output_tokens"],
-            "generation_wall_seconds": row["generation"]["generation_wall_seconds"],
-            "tps_observed": row["generation"]["tps_observed"],
-            "tpf": row["generation"]["tpf"],
-            "t_fwd_denoise_seconds": row["generation"]["t_fwd_denoise_seconds"],
-            "tps_report_style": row["generation"]["tps_report_style"],
-        }
-        for index, row in enumerate(throughput, start=1)
-    ]
+    throughput_rows: list[dict[str, Any]] = []
+    throughput_generations: dict[str, list[Mapping[str, Any]]] = {
+        mode: [] for mode in config.formal_comparison_modes
+    }
+    for index, (spec, result, _) in enumerate(throughput, start=1):
+        generation = _validate_generation_runtime(result, label=str(spec["process_id"]))
+        for field in (
+            "finalized_output_tokens",
+            "generation_wall_seconds",
+            "tps_observed",
+            "tpf",
+            "t_fwd_denoise_seconds",
+            "tps_report_style",
+            "termination_kind",
+        ):
+            if field not in generation:
+                raise ExperimentWorkerError(f"{spec['process_id']} generation is missing {field}")
+        mode = str(result["mode"])
+        throughput_generations[mode].append(generation)
+        throughput_rows.append(
+            {
+                "process_order": index,
+                "process_id": str(spec["process_id"]),
+                "mode": mode,
+                "finalized_output_tokens": generation["finalized_output_tokens"],
+                "termination_kind": generation["termination_kind"],
+                "generation_wall_seconds": generation["generation_wall_seconds"],
+                "tps_observed": generation["tps_observed"],
+                "tpf": generation["tpf"],
+                "t_fwd_denoise_seconds": generation["t_fwd_denoise_seconds"],
+                "tps_report_style": generation["tps_report_style"],
+            }
+        )
+    throughput_termination_classes = _assert_same_termination_contract(
+        throughput_generations, label="throughput"
+    )
     throughput_csv = artifact_root / "results" / "throughput.csv"
     _write_csv(throughput_csv, throughput_rows, list(throughput_rows[0]))
-    throughput_summary = {}
+    throughput_summary: dict[str, Any] = {}
     for mode in config.formal_comparison_modes:
         selected = [row for row in throughput_rows if row["mode"] == mode]
         throughput_summary[mode] = {
             "runs": len(selected),
-            "tps_observed_median": statistics.median(
-                float(row["tps_observed"]) for row in selected
-            ),
+            "tps_observed_median": statistics.median(float(row["tps_observed"]) for row in selected),
             "tps_report_style_median": statistics.median(
                 float(row["tps_report_style"]) for row in selected
             ),
         }
 
-    memory = [row for row in results if row.get("stage") == "memory"]
-    memory_rows = [
-        {
-            "token_capacity": row["token_capacity"],
-            "mode": row["mode"],
-            "total_bytes": row["included"]["total_bytes"],
-            "cuda_memory_allocated_delta_bytes": row[
-                "cuda_memory_allocated_delta_bytes"
-            ],
-            "cuda_allocator_overhead_bytes": _memory_allocator_overhead(row),
-        }
-        for row in memory
+    if len(profiles) != len(config.formal_comparison_modes) or {
+        entry[1].get("mode") for entry in profiles
+    } != set(config.formal_comparison_modes):
+        raise ExperimentWorkerError("aggregate requires exactly two CUDA Event profile results")
+    profile_rows = [
+        _validate_profile_result(artifact_root, spec, result) for spec, result, _ in profiles
     ]
-    memory_rows.sort(key=lambda row: (int(row["token_capacity"]), str(row["mode"])))
-    memory_csv = artifact_root / "results" / "memory.csv"
-    _write_csv(memory_csv, memory_rows, list(memory_rows[0]))
+    profile_rows.sort(key=lambda row: list(config.formal_comparison_modes).index(row["mode"]))
+    profile_csv = artifact_root / "results" / "profile.csv"
+    _write_csv(profile_csv, profile_rows, list(profile_rows[0]))
 
-    numerical = [row for row in results if row.get("stage") == "numerical"]
-    if {row.get("mode") for row in numerical} != {CACHE_MODE_VALIDATE, CACHE_MODE_DIRECT}:
-        raise ExperimentWorkerError("numerical stage requires validation and direct results")
-    generated_hashes = {
-        str(row["mode"]): row["generation"]["generated_token_ids_sha256"]
-        for row in numerical
-    }
-
-    quality = {str(row["mode"]): row for row in results if row.get("stage") == "quality"}
-    if set(quality) != set(config.formal_comparison_modes):
-        raise ExperimentWorkerError("quality stage requires both formal comparison modes")
-    f16_records = {
-        int(row["index"]): row
-        for row in map(
-            json.loads,
-            Path(quality[CACHE_MODE_F16]["per_example_path"])
-            .read_text(encoding="utf-8")
-            .splitlines(),
+    quality = {str(entry[1].get("mode")): entry[1] for entry in quality_entries}
+    if len(quality_entries) != len(config.formal_comparison_modes) or set(quality) != set(
+        config.formal_comparison_modes
+    ):
+        raise ExperimentWorkerError("quality stage requires exactly both formal comparison modes")
+    f16_records = _validate_quality_result(
+        artifact_root,
+        config,
+        quality[CACHE_MODE_F16],
+        expected_examples=config.gsm8k_expected_examples,
+    )
+    int4_records = _validate_quality_result(
+        artifact_root,
+        config,
+        quality[CACHE_MODE_DIRECT],
+        expected_examples=config.gsm8k_expected_examples,
+    )
+    quality_termination_classes = _assert_same_termination_contract(
+        {
+            CACHE_MODE_F16: list(f16_records.values()),
+            CACHE_MODE_DIRECT: list(int4_records.values()),
+        },
+        label="quality",
+    )
+    quality_mechanisms = {
+        mode: _read_json_object(
+            _artifact_file(
+                artifact_root,
+                quality[mode].get("quality_mechanism_summary_path"),
+                f"quality {mode} mechanism summary",
+            ),
+            f"quality {mode} mechanism summary",
         )
+        for mode in config.formal_comparison_modes
     }
-    int4_records = {
-        int(row["index"]): row
-        for row in map(
-            json.loads,
-            Path(quality[CACHE_MODE_DIRECT]["per_example_path"])
-            .read_text(encoding="utf-8")
-            .splitlines(),
-        )
-    }
+    quality_mechanism_summary_path = artifact_root / "results" / "quality_mechanism_summary.json"
+    atomic_write_json(
+        quality_mechanism_summary_path,
+        {
+            "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
+            "experiment": "h100_fp8_int4",
+            "all_quality_request_contracts_valid": True,
+            "modes": quality_mechanisms,
+        },
+    )
     changed = []
     for index in range(config.gsm8k_expected_examples):
         f16 = f16_records[index]
@@ -713,15 +1868,17 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
                 }
             )
     changed_path = artifact_root / "results" / "quality_changed.jsonl"
-    atomic_write_text(
-        changed_path,
-        "".join(json.dumps(row, sort_keys=True) + "\n" for row in changed),
-    )
+    atomic_write_text(changed_path, "".join(json.dumps(row, sort_keys=True) + "\n" for row in changed))
     summary = {
-        "schema_version": 1,
+        "schema_version": RESULT_ENVELOPE_SCHEMA_VERSION,
         "experiment": "h100_fp8_int4",
+        "release_identity": manifest["release_identity"],
+        "config_sha256": manifest["config_sha256"],
+        "process_plan_sha256": manifest["process_plan_sha256"],
         "throughput": throughput_summary,
+        "throughput_termination_classes": throughput_termination_classes,
         "memory_rows": len(memory_rows),
+        "profile_rows": len(profile_rows),
         "numerical_error_cases": len(numerical_error_rows),
         "numerical_error_maxima": {
             field: max(float(row[field]) for row in numerical_error_rows)
@@ -734,7 +1891,7 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
                 "max_lse_abs_error",
             )
         },
-        "numerical_generated_token_hashes": generated_hashes,
+        "numerical_generated_token_hashes": numerical_generated_hashes,
         "quality": {
             mode: {
                 "examples": quality[mode]["examples"],
@@ -743,6 +1900,8 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
             }
             for mode in config.formal_comparison_modes
         },
+        "quality_termination_classes": quality_termination_classes,
+        "quality_mechanism_summary": str(quality_mechanism_summary_path),
         "quality_changed_examples": len(changed),
         "observed_tps_is_separate_from_derived_tps": True,
     }
@@ -752,18 +1911,27 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
     atomic_write_text(
         readme,
         "# H100 FP8 and persistent KV-cache experiment\n\n"
-        "The formal comparison is KV_F16 versus INT4_CANVAS256. "
+        "The formal comparison is eager KV_F16 versus eager INT4_CANVAS256. "
         "Observed request TPS and TPF-derived TPS are reported separately.\n",
     )
     return {
         "schema_version": 1,
         "stage": "aggregate",
         "summary": str(summary_path),
+        "summary_sha256": sha256_file(summary_path),
         "throughput_csv": str(throughput_csv),
+        "throughput_csv_sha256": sha256_file(throughput_csv),
         "memory_csv": str(memory_csv),
+        "memory_csv_sha256": sha256_file(memory_csv),
+        "profile_csv": str(profile_csv),
+        "profile_csv_sha256": sha256_file(profile_csv),
         "numerical_error_csv": str(numerical_error_csv),
+        "numerical_error_csv_sha256": sha256_file(numerical_error_csv),
         "changed_examples": str(changed_path),
-        "sha256sums": str(artifact_root / "SHA256SUMS"),
+        "changed_examples_sha256": sha256_file(changed_path),
+        "quality_mechanism_summary": str(quality_mechanism_summary_path),
+        "quality_mechanism_summary_sha256": sha256_file(quality_mechanism_summary_path),
+        "checksum_finalization": "orchestrator_parent_required",
     }
 
 
@@ -772,7 +1940,9 @@ def _preflight(config: H100INT4Config, process_root: Path) -> dict[str, Any]:
     return {
         "schema_version": 1,
         "stage": "preflight",
+        "mode": CACHE_MODE_F16,
         "generated_text": False,
+        "profile_cuda": False,
         "runtime": initialized["runtime"],
     }
 
@@ -782,6 +1952,8 @@ def run_worker(args: argparse.Namespace) -> Path:
     process_root = Path(args.process_root).resolve()
     artifact_root = Path(args.artifact_root).resolve()
     process_root.mkdir(parents=True, exist_ok=True)
+    if args.stage not in {"data", "aggregate"}:
+        _validate_data_stage_snapshot(config, artifact_root)
     if args.stage == "data":
         payload = _stage_data(config, process_root)
     elif args.stage == "preflight":
@@ -797,6 +1969,7 @@ def run_worker(args: argparse.Namespace) -> Path:
             config,
             args.mode,
             process_root,
+            artifact_root,
             args.stage,
             args.profile_cuda,
         )
@@ -807,19 +1980,13 @@ def run_worker(args: argparse.Namespace) -> Path:
     elif args.stage == "quality":
         if args.mode is None:
             raise ExperimentWorkerError("quality requires --mode")
-        payload = _run_quality(config, args.mode, process_root)
+        payload = _run_quality(config, args.mode, process_root, artifact_root)
     elif args.stage == "aggregate":
+        _validate_data_stage_snapshot(config, artifact_root)
         payload = _aggregate(config, artifact_root)
     else:
         raise ExperimentWorkerError(f"unsupported stage: {args.stage}")
     result = _write_result(process_root, payload)
-    if args.stage == "aggregate":
-        artifacts = [
-            path
-            for path in artifact_root.rglob("*")
-            if path.is_file() and path.name != "SHA256SUMS"
-        ]
-        write_sha256sums(artifact_root, artifacts)
     return result
 
 

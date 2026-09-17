@@ -12,7 +12,7 @@ from dgkv.capture_io import (
     write_sha256sums,
 )
 from dgkv.contracts import ContractError
-from dgkv.integrity import verify_sha256sums
+from dgkv.integrity import IntegrityError, verify_finalized_artifact, verify_sha256sums
 from tests.helpers import write_raw_segment, write_raw_tree
 
 
@@ -63,3 +63,38 @@ def test_atomic_text_and_sha256_manifest_are_verifiable(tmp_path) -> None:
 
     assert sums.is_file()
     assert verify_sha256sums(output_root) == [artifact]
+
+
+def test_strict_checksum_verification_rejects_uncovered_h100_artifacts(tmp_path) -> None:
+    output_root = tmp_path / "artifact"
+    output_root.mkdir()
+    artifact = output_root / "result.json"
+    atomic_write_text(artifact, "{}\n")
+    write_sha256sums(output_root, [artifact])
+    atomic_write_text(output_root / "process.log", "closed\n")
+
+    with pytest.raises(IntegrityError, match="cover exactly"):
+        verify_sha256sums(output_root, require_complete=True)
+
+
+@pytest.mark.parametrize("nested_name", (".orchestration.lock", "SHA256SUMS"))
+def test_strict_checksum_verification_covers_nested_reserved_names(tmp_path, nested_name) -> None:
+    """Only the root manifest and root transient lock are outside coverage."""
+    output_root = tmp_path / "artifact"
+    output_root.mkdir()
+    artifact = output_root / "result.json"
+    atomic_write_text(artifact, "{}\n")
+    atomic_write_text(output_root / "processes" / "00" / nested_name, "unexpected\n")
+    write_sha256sums(output_root, [artifact])
+
+    with pytest.raises(IntegrityError, match="cover exactly"):
+        verify_sha256sums(output_root, require_complete=True)
+
+
+def test_finalized_artifact_rejects_non_mapping_finalization_state(tmp_path) -> None:
+    output_root = tmp_path / "artifact"
+    output_root.mkdir()
+    atomic_write_text(output_root / "state.json", '{"finalization":[]}\n')
+
+    with pytest.raises(IntegrityError, match="not finalized"):
+        verify_finalized_artifact(output_root)

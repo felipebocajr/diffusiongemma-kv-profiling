@@ -90,9 +90,12 @@ not one physical block.
 | `DiffusionGemmaRequestStates` | `group_valid_length` `int32` | `[request_slots, max_groups]` | Number of valid tokens, excluding padding and tokens after EOS. |
 | `DiffusionGemmaRequestStates` | `group_state` `uint8` | `[request_slots, max_groups]` | `FREE`, `WRITING`, or `COMMITTED`. |
 | `DiffusionGemmaRequestStates` | `group_count` `int32` | `[request_slots]` | Number of committed groups. |
+| `DiffusionGemmaRequestStates` | `dgkv_committed_tokens` `int32` | `[request_slots]` | GPU-resident logical prefix length read directly by packed attention; it is persistent metadata included in the exact capacity contract. |
 | `DiffusionGemmaRequestStates` | `token_to_group` `int32` | `[request_slots, max_model_len]` | Resolves explicit group identity without using `position // 256`. |
 | `DiffusionGemmaRequestStates` | `original_position` `int32` | `[request_slots, max_model_len]` | Selects the layer RoPE row when K is read. |
+| `DiffusionGemmaRequestStates` | `dgkv_request_valid` `bool` | `[request_slots]` | Fails the request closed when any writer or reader invariant is violated. |
 | `DiffusionGemmaRequestStates` writer control | `layer_write_mask` `int32` | `[request_slots, max_groups]` | Proves that all 30 layers wrote payload and scales before commit; bits 0 through 29 correspond to model layers. |
+| `DiffusionGemmaRequestStates` writer control | `dgkv_pending_group_start`, `dgkv_pending_group_count`, `dgkv_pending_valid_tokens` `int32` | `[request_slots]` each | Holds a causal append transaction until all layers complete; these three fields are counted separately from persistent reader metadata. |
 | `DiffusionGemmaModelState` | `dgkv_request_slots` `int32` | `[batch_rows]` | Maps the current scheduler row to the request slot used by the group metadata and per-layer scale bank. |
 | Existing vLLM metadata | `block_table` `int32` | `[batch_rows, max_blocks_per_request]` | Maps a logical block to a physical cache block. |
 | Existing vLLM metadata | `slot_mapping` `int64` | `[current_tokens]` | Maps a causal write token to a physical cache slot. |
@@ -150,8 +153,9 @@ the runner does not reuse its slot without resetting every metadata field.
 
 ```mermaid
 flowchart TD
-    C[Explicit run_h100_fp8_int4_experiment --all] --> DS[Lock official GSM8K test revision on the volume]
-    DS --> PF[Preflight: H100 sm90, image digest, source commit, offline model and datasets]
+    S[Separate authorized input staging] --> DS[FP8 and GSM8K inputs_manifest on persistent volume]
+    C[Explicit run_h100_fp8_int4_experiment --all] --> PF[Preflight: H100 sm90, image digest, source commit, exact config and offline inputs]
+    DS --> PF
     PF --> KU[Compile/load Triton kernels and run GPU unit cases]
     KU --> VD[INT4_DEQUANT_F16_VALIDATE]
     VD --> DP[Direct packed-attention parity gate]
@@ -167,8 +171,9 @@ flowchart TD
     T6 --> PF16[Separate CUDA-event profile: KV_F16]
     PF16 --> PI4[Separate CUDA-event profile: INT4_CANVAS256]
     PI4 --> GF[Full GSM8K test: one process per mode]
-    GF --> AR[Aggregate reports and write SHA256SUMS]
-    AR --> RV[Retrieve and verify checksums locally]
+    GF --> AR[Aggregate exact canonical process plan]
+    AR --> FS[Parent finalizes state and writes SHA256SUMS]
+    FS --> RV[Retrieve and verify checksums locally]
     RV --> AU{Separate authorization to terminate Pod}
 ```
 
@@ -176,6 +181,24 @@ The image contains source, dependencies, vLLM patches, and Triton code. The
 network volume contains model snapshots, dataset snapshots, and artifacts. The
 image entrypoint starts SSH and an idle foreground process only; inference
 begins only through the explicit experiment command.
+Input staging runs from a separately authorized CPU checkout with an explicit
+authorization variable; the H100 experiment image rejects staging downloads and
+the experiment runner validates only the sealed offline inputs manifest.
+From that CPU checkout, the required staging boundary is:
+
+```bash
+DGKV_INPUT_STAGING_AUTHORIZED=1 \
+  ./scripts/stage_h100_fp8_int4_inputs.sh \
+    --config ./configs/h100_fp8_int4.yaml \
+    --persistent-root /workspace/dgkv-data
+```
+
+`KV_F16`, `INT4_DEQUANT_F16_VALIDATE`, and `INT4_CANVAS256` all use eager
+execution in this formal experiment. The direct reader consumes GPU-resident
+`dgkv_committed_tokens`; it has no CPU commit-state mirror. A fresh artifact
+root uses schema-v2 and records image digest, source commit, config hash, plan
+hash, and a hash of every completed result. Resume rejects any identity
+mismatch.
 
 For the eight capacity-only processes, `total_bytes` is the exact sum of
 `numel * element_size` for cache and request-metadata tensors.
@@ -212,6 +235,7 @@ The current repository contains:
 
 Local CPU tests and patch application verify contracts and syntax. The next
 required evidence is the `kernels` stage on the pinned H100: it compiles Triton
-for `sm_90` and checks lengths 1, 15, 16, 17, 255, 256, 257, 1,024, and 4,096 on
-layers 14 and 29. Until that artifact and the subsequent numerical stage pass,
+for `sm_90` and checks boundary lengths through 5,120 tokens, including 20
+groups, non-contiguous pages, and partial-canvas metadata on layers 14 and 29.
+Until that artifact and the subsequent numerical/direct-parity stage pass,
 `INT4_CANVAS256` is not eligible for throughput results.

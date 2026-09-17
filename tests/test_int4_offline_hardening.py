@@ -111,6 +111,9 @@ def test_materialize_prefix_positive_prefix_invokes_kernel_with_stride_bt_row() 
     tk = _get_triton_kernels()
     with patch.object(tk, "_materialize_prefix_kernel") as mock_kernel:
         mock_layer = MagicMock()
+        mock_layer.dgkv_token_to_group.shape = (1, 5120)
+        mock_layer.dgkv_group_start.shape = (1, 20)
+        mock_layer.dgkv_rope_cos_sin_cache.shape = (5120, 256)
         mock_metadata = MagicMock()
         mock_metadata.block_table.stride.side_effect = lambda dim: 64 if dim == 0 else 1
         mock_payload = MagicMock()
@@ -197,60 +200,30 @@ def test_direct_prefix_attention_zero_tokens_returns_cleanly() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_dual_track_committed_prefix_tracking_prefill_and_canvases() -> None:
-    """Simulate the dual-track CPU/GPU committed token synchronization across prefill and canvases."""
-    # GPU state simulation (dgkv_committed_tokens buffer on GPU)
-    dgkv_committed_tokens_gpu = np.zeros(1, dtype=np.int32)
-    # CPU state simulation (_dgkv_committed_tokens_cpu on CPU)
-    dgkv_committed_tokens_cpu = np.zeros(1, dtype=np.int32)
-
+def test_gpu_resident_committed_prefix_tracks_only_finalized_groups() -> None:
+    """Model the sole GPU-resident commit state across prompt/canvas boundaries."""
+    dgkv_committed_tokens = np.zeros(1, dtype=np.int32)
     prompt_len = 4096
-    slot = 0
+    dgkv_committed_tokens[0] += prompt_len
+    assert dgkv_committed_tokens[0] == prompt_len
 
-    # Step 1: Prefill phase
-    # During prefill forward, prefix_len is 0
-    prefix_len_prefill = int(dgkv_committed_tokens_cpu[slot])
-    assert prefix_len_prefill == 0
-
-    # Prefill converges and commits 4096 tokens
-    dgkv_committed_tokens_gpu[slot] += prompt_len
-    dgkv_committed_tokens_cpu[slot] += prompt_len
-
-    assert dgkv_committed_tokens_gpu[slot] == prompt_len
-    assert dgkv_committed_tokens_cpu[slot] == prompt_len
-
-    # Step 2: Denoise Canvas 0 (48 intermediate forward steps)
-    # During denoising, prefix_len remains 4096 and neither CPU nor GPU counters advance
+    # Denoising is transient: no persistent reader state advances during its
+    # 48 forwards.  The direct reader consumes this one device buffer only.
     for _denoise_step in range(48):
-        prefix_len_denoise = int(dgkv_committed_tokens_cpu[slot])
-        assert prefix_len_denoise == 4096
-        # Invariant: transient denoiser KV is NEVER committed
-        assert dgkv_committed_tokens_gpu[slot] == 4096
-        assert dgkv_committed_tokens_cpu[slot] == 4096
+        assert dgkv_committed_tokens[0] == prompt_len
 
-    # Step 3: Canvas 0 commit (full 256 tokens)
-    canvas0_tokens = 256
-    dgkv_committed_tokens_gpu[slot] += canvas0_tokens
-    dgkv_committed_tokens_cpu[slot] += canvas0_tokens
-    assert dgkv_committed_tokens_gpu[slot] == 4352
-    assert dgkv_committed_tokens_cpu[slot] == 4352
-
-    # Step 4: Canvas 1 denoise & early EOS commit
-    # Suppose EOS is detected on GPU at relative token index 41 (42 valid tokens)
+    dgkv_committed_tokens[0] += 256
     first_eos_rel = 41
-    valid_canvas1_tokens = first_eos_rel + 1  # 42 tokens
-    assert valid_canvas1_tokens < 256
+    finalized_canvas_tokens = first_eos_rel + 1
+    dgkv_committed_tokens[0] += finalized_canvas_tokens
+    assert dgkv_committed_tokens[0] == 4096 + 256 + 42
+    assert 256 - finalized_canvas_tokens == 214
 
-    dgkv_committed_tokens_gpu[slot] += valid_canvas1_tokens
-    dgkv_committed_tokens_cpu[slot] += valid_canvas1_tokens
-
-    assert dgkv_committed_tokens_gpu[slot] == 4352 + 42  # 4394
-    assert dgkv_committed_tokens_cpu[slot] == 4394
-
-    # Trailing draft tokens (42..255) are strictly uncommitted
-    uncommitted_draft_tokens = 256 - valid_canvas1_tokens
-    assert uncommitted_draft_tokens == 214
-    # No further increments occur after EOS termination
+    backend_source = (ROOT / "src" / "dgkv" / "int4_runtime" / "vllm_backend.py").read_text(
+        encoding="utf-8"
+    )
+    assert "_dgkv_committed_tokens_cpu" not in backend_source
+    assert "prefix_len = layer.dgkv_committed_tokens[slot]" in backend_source
 
 
 def test_eos_token_truncation_detection_boundary() -> None:
@@ -569,7 +542,7 @@ def test_triton_kernels_source_contains_all_seven_hardening_fixes() -> None:
     source = KERNELS_FILE.read_text(encoding="utf-8")
 
     # Fix 1: group_id >= 0 in _write_group_headers_kernel
-    assert "in_range = causal & (length > 0) & (group_id >= 0) & (group_id < max_groups)" in source
+    assert "in_range = causal & valid & (length > 0) & (group_id >= 0) & (group_id < max_groups)" in source
 
     # Fix 2: Masked load of group_start_ptr with group_id >= 0
     assert "mask=(group_id >= 0) & (group_id < max_groups)" in source
@@ -577,7 +550,7 @@ def test_triton_kernels_source_contains_all_seven_hardening_fixes() -> None:
 
     # Fix 3: token_in_bounds check in _quantize_store_kernel
     assert "token_in_bounds = (source_token < num_tokens) & token_mask[:, None]" in source
-    assert "matrix_mask = causal & (state == WRITING) & token_in_bounds & pair_mask[None, :]" in source
+    assert "matrix_mask = causal & valid & (state == WRITING) & token_in_bounds & pair_mask[None, :]" in source
 
     # Fix 4: Position bounds check in _rope_current_kernel
     assert "max_position: tl.constexpr" in source
@@ -696,23 +669,24 @@ def test_prefix_length_extraction_rules() -> None:
     mock_meta.positions = MockTensor(10)
     mock_meta.causal = MockTensor(1)
     mock_meta.query_start_loc_cpu = np.array([0, 0])
-    mock_meta.encoder_seq_lens_cpu = np.array([4096])
+    mock_meta.seq_lens_cpu_upper_bound = np.array([4096])
+    mock_meta.max_seq_len = 5120
     with pytest.raises(DGKVBackendError, match="invalid query/prefix lengths"):
         builder.build(0, mock_meta)
 
     # Case 2: negative prefix length (prefix_len < 0)
     mock_meta.query_start_loc_cpu = np.array([0, 256])
-    mock_meta.encoder_seq_lens_cpu = np.array([-1])
+    mock_meta.seq_lens_cpu_upper_bound = np.array([128])
     with pytest.raises(DGKVBackendError, match="invalid query/prefix lengths"):
         builder.build(0, mock_meta)
 
     # Case 3: multi-request rejected (num_reqs != 1)
     mock_meta.num_reqs = 2
-    mock_meta.encoder_seq_lens_cpu = np.array([4096])
     with pytest.raises(DGKVBackendError, match="max_num_seqs=1"):
         builder.build(0, mock_meta)
 
-    # Case 4: valid extraction from encoder_seq_lens_cpu
+    # Case 4: the validation-only size is derived from scheduler metadata;
+    # direct packed attention itself reads dgkv_committed_tokens on GPU.
     mock_meta.num_reqs = 1
     mock_meta.seq_lens = MockTensor(1)
     mock_meta.slot_mapping = MockTensor(1)
@@ -720,16 +694,16 @@ def test_prefix_length_extraction_rules() -> None:
     mock_meta.query_start_loc = MockTensor(1)
     mock_meta.num_actual_tokens = 256
     mock_meta.max_query_len = 256
-    mock_meta.max_seq_len = 4352
-    mock_meta.encoder_seq_lens = MockTensor(1)
+    mock_meta.max_seq_len = 5120
+    mock_meta.seq_lens_cpu_upper_bound = np.array([4352])
     res = builder.build(0, mock_meta)
     assert res.prefix_len_cpu == 4096
 
-    # Case 5: fallback to seq_lens_cpu_upper_bound when encoder_seq_lens_cpu is None
-    mock_meta.encoder_seq_lens_cpu = None
-    mock_meta.seq_lens_cpu_upper_bound = np.array([4352])
-    res_fallback = builder.build(0, mock_meta)
-    assert res_fallback.prefix_len_cpu == 4096
+    # Case 5: a scheduler prefix larger than the declared model limit is
+    # rejected before the validation materialization launch.
+    mock_meta.seq_lens_cpu_upper_bound = np.array([6000])
+    with pytest.raises(DGKVBackendError, match="invalid query/prefix lengths"):
+        builder.build(0, mock_meta)
 
     # Clean up stubs
     if _orig_torch is None and "torch" in sys.modules:

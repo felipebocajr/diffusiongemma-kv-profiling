@@ -43,7 +43,7 @@
   - GPU telemetry: Telemetry must detect EOS tokens (`[1, 106, 50]`) on GPU to maintain exact token alignment without CPU readbacks or synchronization in the inference loop.
   - vLLM INT4 KV-cache page sizing: Both `FullAttentionSpec` and `SlidingWindowSpec` must calculate `real_page_size_bytes` using packed INT4 dimensions `self.block_size * self.num_kv_heads * ((self.head_size // 2) + (self.head_size_v // 2)) * get_dtype_size(self.dtype)` (32,768 bytes/block) rather than falling through to unpacked 16-bit sizing (65,536 bytes/block).
   - Triton sm_90 INT4 kernel invariants: Triton constants must use `tl.constexpr` at module level; launch grids must be 3D with `kind` and `kv_head` flattened on dim 0; reductions must use `tl.max(..., axis=1) > 0` rather than `tl.any`; tie-rounding during quantization division requires upcasting to `tl.float64`; dequantized values in `materialize_prefix` must be explicitly cast to `tl.float16` before RoPE rotation; and all Triton entrypoints (`apply_current_rope`, `quantize_store_groups`, `direct_prefix_attention`, `materialize_prefix_f16`) must early return on zero or negative token/query counts to prevent `cudaErrorInvalidValue`.
-  - Persistent volume path: On pod `pi8z7io0mwfkiq`, the network volume is mounted at `/workspace/dgkv-data`. The environment variable `DGKV_PERSISTENT_ROOT="/workspace/dgkv-data"` must be explicitly exported to ensure artifacts and staged models target persistent rather than ephemeral storage.
+  - Persistent volume path: the H100 network-volume root is `/workspace/dgkv-data`. `DGKV_PERSISTENT_ROOT` and `HF_HOME` must both resolve below that mounted non-overlay filesystem; artifact roots, staged models, datasets, and archives are never written to container storage.
 - The gate requirement is satisfied. Proceed with Phase 2: INT4 implementation and validation.
 
 
@@ -61,6 +61,9 @@
 - An INT4 numerical-validation implementation may dequantize the complete committed cache to F16 before attention, but results from that implementation are ineligible for throughput claims. Final throughput requires an attention/read implementation that consumes the packed INT4 payload and F16 scales without whole-cache F16 materialization, an F16 mirror, or attention fallback.
 - The 1K/16K/64K/128K memory experiment reserves cache capacity only. It does not construct a long prompt and excludes activations, CUDA workspaces, allocator overhead, and fragmentation.
 - Memory `total_bytes` is the exact logical tensor sum. Record `torch.cuda.memory_allocated()` and its non-negative allocator overhead separately; never require allocator-accounted bytes to equal the logical contract exactly.
+- `dgkv_committed_tokens` is persistent reader metadata and belongs in the INT4 logical-capacity contract.
+- The formal comparison runs eager in both `KV_F16` and `INT4_CANVAS256`; CUDA Graph measurements, if added, are a separate operational study.
+- `INT4_CANVAS256` must keep committed-prefix state on GPU throughout the timed loop. CPU mirrors/readbacks of commit state, whole-cache F16 materialization, F16 shadows, attention fallback, and denoiser persistent writes make throughput ineligible.
 
 ## Final measurement protocol
 
@@ -69,15 +72,16 @@
 - Report observed request throughput separately from derived throughput. Use `TPS_observed = finalized_output_tokens / generation_wall_time`; label `TPF / t_fwd_denoise` as derived TPS, not observed TPS. For report-style TPF, use `finalized_output_tokens / (denoising_forwards + canvases - 1)`.
 - Detailed profiling must be separate from the six timed throughput processes. Add CUDA Events or NVTX only when needed to attribute kernel overhead; keep synchronization outside timed regions.
 - Quality uses the official complete GSM8K test split with identical generation settings for both modes and per-example outputs. Accuracy/exact match and changed examples are required; McNemar or bootstrap analysis is optional unless the final claim requires statistical significance.
-- The canonical explicit command is `./scripts/run_h100_fp8_int4_experiment.sh --all`; resume with `./scripts/run_h100_fp8_int4_experiment.sh --resume <artifact-root>`. It runs data staging, preflight, kernel/numerical gates, eight capacity-only memory processes, two excluded warmups, six timed throughput processes, two separate profiling processes, two full GSM8K processes, and aggregation. It never manages Pod lifecycle.
-- The aggregate artifact contract is `results/throughput.csv`, `results/memory.csv`, `results/numerical_error.csv`, `results/quality_changed.jsonl`, `results/summary.json`, per-process raw logs/results, `run_manifest.json`, `state.json`, and `SHA256SUMS` below one timestamped `/workspace/artifacts/h100-fp8-int4-*` directory.
+- Before the H100 run, prepare the pinned FP8 model and GSM8K lock from a separately authorized CPU staging checkout with `DGKV_INPUT_STAGING_AUTHORIZED=1 scripts/stage_h100_fp8_int4_inputs.sh --config <config> --persistent-root /workspace/dgkv-data`. The H100 experiment image deliberately rejects staging downloads; its runner is offline-only and fails before generation if its `inputs_manifest.json` is missing or invalid.
+- The canonical explicit command is `/opt/dgkv/scripts/run_h100_fp8_int4_experiment.sh --all`; resume only a schema-v2 root created by the same image digest, source commit, config hash, and process plan. It runs preflight, kernel/numerical gates, eight capacity-only memory processes, two excluded warmups, six timed throughput processes, two separate profiling processes, two full GSM8K processes, and aggregation. It never manages Pod lifecycle.
+- A final artifact root contains exact per-process provenance and result hashes, `results/throughput.csv`, `results/memory.csv`, `results/profile.csv`, `results/numerical_error.csv`, `results/quality_changed.jsonl`, `results/summary.json`, quality mechanism evidence, `run_manifest.json`, `state.json`, and `SHA256SUMS`. Checksums are generated only after state and logs are immutable, and must verify locally after retrieval.
 
 ## Validation and artifacts
 
 Run from the repository root:
 
 ```bash
-uv sync --extra dev --extra notebook
+uv sync --locked --extra dev --extra notebook --extra h100
 uv run ruff check .
 uv run pytest
 ```

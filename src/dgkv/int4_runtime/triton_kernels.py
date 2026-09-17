@@ -16,6 +16,9 @@ FREE = tl.constexpr(0)
 WRITING = tl.constexpr(1)
 COMMITTED = tl.constexpr(2)
 ALL_LAYER_BITS = tl.constexpr((1 << 30) - 1)
+COUNTER_COMMITTED_GROUP_REWRITES = tl.constexpr(8)
+COUNTER_INVALID_NIBBLE_CODES = tl.constexpr(9)
+COUNTER_DENOISER_PERSISTENT_WRITES = tl.constexpr(7)
 
 
 @triton.jit
@@ -23,21 +26,33 @@ def _reserve_groups_kernel(
     request_slots_ptr,
     causal_ptr,
     group_count_ptr,
+    committed_tokens_ptr,
     pending_valid_tokens_ptr,
     pending_start_ptr,
     pending_count_ptr,
     request_valid_ptr,
     max_groups: tl.constexpr,
+    max_model_len: tl.constexpr,
 ):
     slot = tl.load(request_slots_ptr)
     causal = tl.load(causal_ptr).to(tl.int1)
     valid = tl.load(request_valid_ptr + slot).to(tl.int1)
     base = tl.load(group_count_ptr + slot)
+    committed_tokens = tl.load(committed_tokens_ptr + slot)
     valid_tokens = tl.load(pending_valid_tokens_ptr + slot)
     group_count = (valid_tokens + GROUP_SIZE - 1) // GROUP_SIZE
-    fits = (group_count > 0) & (base + group_count <= max_groups)
+    fits = (
+        (group_count > 0)
+        & (base >= 0)
+        & (base + group_count <= max_groups)
+        & (committed_tokens >= 0)
+        & (committed_tokens <= max_model_len)
+        & (valid_tokens <= max_model_len - committed_tokens)
+    )
     tl.store(pending_start_ptr + slot, base, mask=causal & valid & fits)
     tl.store(pending_count_ptr + slot, group_count, mask=causal & valid & fits)
+    tl.store(pending_start_ptr + slot, -1, mask=causal & valid & ~fits)
+    tl.store(pending_count_ptr + slot, 0, mask=causal & valid & ~fits)
     tl.store(request_valid_ptr + slot, 0, mask=causal & valid & ~fits)
 
 
@@ -52,24 +67,36 @@ def _write_group_headers_kernel(
     group_length_ptr,
     group_state_ptr,
     layer_mask_ptr,
+    request_valid_ptr,
     max_groups: tl.constexpr,
     group_size: tl.constexpr,
+    runtime_counters_ptr,
 ):
     local_group = tl.program_id(0)
     slot = tl.load(request_slots_ptr)
     causal = tl.load(causal_ptr).to(tl.int1)
+    valid = tl.load(request_valid_ptr + slot).to(tl.int1)
     logical_start = tl.load(committed_tokens_ptr + slot)
     valid_tokens = tl.load(pending_valid_tokens_ptr + slot)
     base = tl.load(pending_start_ptr + slot)
     group_id = base + local_group
     group_offset = local_group * group_size
     length = tl.minimum(group_size, valid_tokens - group_offset)
-    in_range = causal & (length > 0) & (group_id >= 0) & (group_id < max_groups)
+    in_range = causal & valid & (length > 0) & (group_id >= 0) & (group_id < max_groups)
     offset = slot * max_groups + group_id
-    tl.store(group_start_ptr + offset, logical_start + group_offset, mask=in_range)
-    tl.store(group_length_ptr + offset, length, mask=in_range)
-    tl.store(group_state_ptr + offset, WRITING, mask=in_range)
-    tl.store(layer_mask_ptr + offset, 0, mask=in_range)
+    existing_state = tl.load(group_state_ptr + offset, mask=in_range, other=FREE)
+    committed_rewrite = in_range & (existing_state == COMMITTED)
+    if committed_rewrite:
+        tl.atomic_add(runtime_counters_ptr + COUNTER_COMMITTED_GROUP_REWRITES, 1)
+        tl.store(request_valid_ptr + slot, 0)
+    writable = in_range & (existing_state == FREE)
+    invalid_state = in_range & ~writable
+    if invalid_state:
+        tl.store(request_valid_ptr + slot, 0)
+    tl.store(group_start_ptr + offset, logical_start + group_offset, mask=writable)
+    tl.store(group_length_ptr + offset, length, mask=writable)
+    tl.store(group_state_ptr + offset, WRITING, mask=writable)
+    tl.store(layer_mask_ptr + offset, 0, mask=writable)
 
 
 @triton.jit
@@ -91,11 +118,12 @@ def _write_token_metadata_kernel(
     local = block * block_tokens + tl.arange(0, block_tokens)
     slot = tl.load(request_slots_ptr)
     causal = tl.load(causal_ptr).to(tl.int1)
+    valid = tl.load(request_valid_ptr + slot).to(tl.int1)
     logical_start = tl.load(committed_tokens_ptr + slot)
     valid_tokens = tl.load(pending_valid_tokens_ptr + slot)
     base = tl.load(pending_start_ptr + slot)
     logical = logical_start + local
-    mask = causal & (local < valid_tokens) & (logical < max_model_len)
+    mask = causal & valid & (local < valid_tokens) & (logical < max_model_len)
     group_id = base + local // group_size
     tl.store(token_to_group_ptr + slot * max_model_len + logical, group_id, mask=mask)
     position = tl.load(positions_ptr + local, mask=mask, other=-1)
@@ -104,7 +132,7 @@ def _write_token_metadata_kernel(
         position,
         mask=mask,
     )
-    overflow = causal & (local < valid_tokens) & (logical >= max_model_len)
+    overflow = causal & valid & (local < valid_tokens) & (logical >= max_model_len)
     if tl.max(overflow.to(tl.int32), axis=0) > 0:
         tl.store(request_valid_ptr + slot, 0)
 
@@ -119,11 +147,13 @@ def begin_causal_groups(layer: object, metadata: object, num_tokens: int) -> Non
         layer.dgkv_request_slots,
         metadata.causal,
         layer.dgkv_group_count,
+        layer.dgkv_committed_tokens,
         layer.dgkv_pending_valid_tokens,
         layer.dgkv_pending_group_start,
         layer.dgkv_pending_group_count,
         layer.dgkv_request_valid,
         max_groups=layer.dgkv_group_start.shape[1],
+        max_model_len=layer.dgkv_token_to_group.shape[1],
         num_warps=1,
     )
     _write_group_headers_kernel[(num_groups,)](
@@ -136,8 +166,10 @@ def begin_causal_groups(layer: object, metadata: object, num_tokens: int) -> Non
         layer.dgkv_group_valid_length,
         layer.dgkv_group_state,
         layer.dgkv_layer_write_mask,
+        layer.dgkv_request_valid,
         max_groups=layer.dgkv_group_start.shape[1],
         group_size=GROUP_SIZE,
+        runtime_counters_ptr=layer.dgkv_runtime_counters,
         num_warps=1,
     )
     _write_token_metadata_kernel[(triton.cdiv(valid_tokens, 256),)](
@@ -166,12 +198,14 @@ def _quantize_store_kernel(
     causal_ptr,
     pending_valid_tokens_ptr,
     pending_start_ptr,
+    pending_count_ptr,
     group_start_ptr,
     group_state_ptr,
     scale_ptr,
     payload_ptr,
     shadow_ptr,
     request_valid_ptr,
+    runtime_counters_ptr,
     stride_x_t: tl.constexpr,
     stride_x_h: tl.constexpr,
     stride_x_d: tl.constexpr,
@@ -211,21 +245,37 @@ def _quantize_store_kernel(
     token = tl.arange(0, GROUP_SIZE)
     slot = tl.load(request_slots_ptr)
     causal = tl.load(causal_ptr).to(tl.int1)
+    valid = tl.load(request_valid_ptr + slot).to(tl.int1)
     valid_tokens = tl.load(pending_valid_tokens_ptr + slot)
     group_begin = local_group * GROUP_SIZE
     group_length = tl.minimum(GROUP_SIZE, valid_tokens - group_begin)
     group_id = tl.load(pending_start_ptr + slot) + local_group
+    pending_count = tl.load(pending_count_ptr + slot)
     state_offset = slot * max_groups + group_id
     state = tl.load(
         group_state_ptr + state_offset,
         mask=(group_id >= 0) & (group_id < max_groups),
         other=FREE,
     )
+    committed_rewrite = causal & valid & (group_length > 0) & (state == COMMITTED)
+    if committed_rewrite:
+        tl.atomic_add(runtime_counters_ptr + COUNTER_COMMITTED_GROUP_REWRITES, 1)
+        tl.store(request_valid_ptr + slot, 0)
+    # The writer is launched for every forward, including transient denoising
+    # forwards.  Its stores are causally masked below.  A non-causal forward
+    # with a live pending group would therefore indicate an impossible state
+    # that could otherwise make a persistent write reachable: record and
+    # invalidate it before any payload store is enabled.
+    noncausal_pending = (causal == 0) & valid & (pending_count > 0)
+    launch_leader = (kind_and_head == 0) & (local_group == 0) & (pair_block == 0)
+    if noncausal_pending & launch_leader:
+        tl.atomic_add(runtime_counters_ptr + COUNTER_DENOISER_PERSISTENT_WRITES, 1)
+        tl.store(request_valid_ptr + slot, 0)
     pair_mask = channel1 < head_dim
     token_mask = token < group_length
     source_token = group_begin + token[:, None]
     token_in_bounds = (source_token < num_tokens) & token_mask[:, None]
-    matrix_mask = causal & (state == WRITING) & token_in_bounds & pair_mask[None, :]
+    matrix_mask = causal & valid & (state == WRITING) & token_in_bounds & pair_mask[None, :]
     offset0 = (
         source_token * stride_x_t
         + kv_head * stride_x_h
@@ -280,7 +330,7 @@ def _quantize_store_kernel(
         + group_id * stride_s_group
         + kv_head * stride_s_head
     )
-    scale_mask = causal & (state == WRITING) & pair_mask
+    scale_mask = causal & valid & (state == WRITING) & pair_mask
     tl.store(scale_ptr + scale_base + channel0 * stride_s_dim, scale0_f16, mask=scale_mask)
     tl.store(scale_ptr + scale_base + channel1 * stride_s_dim, scale1_f16, mask=scale_mask)
 
@@ -292,7 +342,7 @@ def _quantize_store_kernel(
     physical_slot_valid = (physical_slot >= 0) & (
         physical_slot < num_blocks * block_size
     )
-    invalid_slot = causal & token_mask & ~physical_slot_valid
+    invalid_slot = causal & valid & token_mask & ~physical_slot_valid
     if tl.max(invalid_slot.to(tl.int32), axis=0) > 0:
         tl.store(request_valid_ptr + slot, 0)
     safe_physical_slot = tl.minimum(
@@ -334,7 +384,7 @@ def _quantize_store_kernel(
         tl.store(shadow_ptr + shadow_offset0, x0.to(tl.float16), mask=matrix_mask)
         tl.store(shadow_ptr + shadow_offset1, x1.to(tl.float16), mask=matrix_mask)
 
-    invalid_state = causal & (group_length > 0) & (state != WRITING)
+    invalid_state = causal & valid & (group_length > 0) & (state != WRITING)
     if invalid_state:
         tl.store(request_valid_ptr + slot, 0)
 
@@ -349,6 +399,7 @@ def _record_layer_write_kernel(
     group_state_ptr,
     layer_mask_ptr,
     request_valid_ptr,
+    runtime_counters_ptr,
     layer_index: tl.constexpr,
     num_groups: tl.constexpr,
     max_groups: tl.constexpr,
@@ -356,6 +407,7 @@ def _record_layer_write_kernel(
     local_group = tl.program_id(0)
     slot = tl.load(request_slots_ptr)
     causal = tl.load(causal_ptr).to(tl.int1)
+    valid = tl.load(request_valid_ptr + slot).to(tl.int1)
     valid_tokens = tl.load(pending_valid_tokens_ptr + slot)
     pending_count = tl.load(pending_count_ptr + slot)
     group_id = tl.load(pending_start_ptr + slot) + local_group
@@ -367,6 +419,7 @@ def _record_layer_write_kernel(
     )
     active = (
         causal
+        & valid
         & (local_group < num_groups)
         & (local_group < pending_count)
         & (valid_tokens - local_group * GROUP_SIZE > 0)
@@ -374,6 +427,9 @@ def _record_layer_write_kernel(
     old = tl.atomic_or(layer_mask_ptr + offset, 1 << layer_index, mask=active & (state == WRITING))
     duplicate = active & (state == WRITING) & ((old & (1 << layer_index)) != 0)
     bad_state = active & (state != WRITING)
+    committed_rewrite = active & (state == COMMITTED)
+    if committed_rewrite:
+        tl.atomic_add(runtime_counters_ptr + COUNTER_COMMITTED_GROUP_REWRITES, 1)
     if duplicate | bad_state:
         tl.store(request_valid_ptr + slot, 0)
 
@@ -391,14 +447,23 @@ def _commit_groups_kernel(
     layer_mask_ptr,
     request_valid_ptr,
     max_groups: tl.constexpr,
+    max_model_len: tl.constexpr,
     num_groups: tl.constexpr,
 ):
     slot = tl.load(request_slots_ptr)
     causal = tl.load(causal_ptr).to(tl.int1)
     base = tl.load(pending_start_ptr + slot)
     pending_count = tl.load(pending_count_ptr + slot)
+    valid_tokens = tl.load(pending_valid_tokens_ptr + slot)
+    old_committed = tl.load(committed_tokens_ptr + slot)
     valid = tl.load(request_valid_ptr + slot).to(tl.int1)
-    all_complete = valid
+    within_model_len = (
+        (old_committed >= 0)
+        & (old_committed <= max_model_len)
+        & (valid_tokens >= 0)
+        & (valid_tokens <= max_model_len - old_committed)
+    )
+    all_complete = valid & within_model_len
     for local_group in range(0, num_groups):
         group_id = base + local_group
         offset = slot * max_groups + group_id
@@ -408,13 +473,20 @@ def _commit_groups_kernel(
         active_group = local_group < pending_count
         complete = ~active_group | ((state == WRITING) & (mask == ALL_LAYER_BITS))
         all_complete &= complete
+    # Decide every group first.  Committing while this scan is still in
+    # progress could make an early group persistent before a later group is
+    # found incomplete, which violates the all-or-nothing causal append
+    # contract on a failed request.
+    for local_group in range(0, num_groups):
+        group_id = base + local_group
+        offset = slot * max_groups + group_id
+        in_range = (group_id >= 0) & (group_id < max_groups)
+        active_group = local_group < pending_count
         tl.store(
             group_state_ptr + offset,
             COMMITTED,
-            mask=causal & active_group & complete,
+            mask=causal & all_complete & active_group & in_range,
         )
-    valid_tokens = tl.load(pending_valid_tokens_ptr + slot)
-    old_committed = tl.load(committed_tokens_ptr + slot)
     tl.store(
         committed_tokens_ptr + slot,
         old_committed + valid_tokens,
@@ -422,8 +494,8 @@ def _commit_groups_kernel(
     )
     tl.store(group_count_ptr + slot, base + pending_count, mask=causal & all_complete)
     tl.store(request_valid_ptr + slot, 0, mask=causal & ~all_complete)
-    tl.store(pending_start_ptr + slot, -1, mask=causal & all_complete)
-    tl.store(pending_count_ptr + slot, 0, mask=causal & all_complete)
+    tl.store(pending_start_ptr + slot, -1, mask=causal)
+    tl.store(pending_count_ptr + slot, 0, mask=causal)
 
 
 def quantize_store_groups(
@@ -451,12 +523,14 @@ def quantize_store_groups(
         metadata.causal,
         layer.dgkv_pending_valid_tokens,
         layer.dgkv_pending_group_start,
+        layer.dgkv_pending_group_count,
         layer.dgkv_group_start,
         layer.dgkv_group_state,
         layer.dgkv_scale_bank,
         payload,
         shadow,
         layer.dgkv_request_valid,
+        layer.dgkv_runtime_counters,
         stride_x_t=key.stride(0),
         stride_x_h=key.stride(1),
         stride_x_d=key.stride(2),
@@ -495,6 +569,7 @@ def quantize_store_groups(
         layer.dgkv_group_state,
         layer.dgkv_layer_write_mask,
         layer.dgkv_request_valid,
+        layer.dgkv_runtime_counters,
         layer_index=layer.dgkv_layer_index,
         num_groups=num_groups,
         max_groups=layer.dgkv_group_start.shape[1],
@@ -513,6 +588,7 @@ def quantize_store_groups(
             layer.dgkv_layer_write_mask,
             layer.dgkv_request_valid,
             max_groups=layer.dgkv_group_start.shape[1],
+            max_model_len=layer.dgkv_token_to_group.shape[1],
             num_groups=num_groups,
             num_warps=1,
         )
@@ -634,6 +710,7 @@ def _direct_prefix_attention_kernel(
     payload_ptr,
     cos_sin_ptr,
     request_valid_ptr,
+    runtime_counters_ptr,
     output_ptr,
     lse_ptr,
     stride_q_t: tl.constexpr,
@@ -687,6 +764,10 @@ def _direct_prefix_attention_kernel(
     query_position = tl.load(query_positions_ptr + query_token)
     slot = tl.load(request_slots_ptr)
     prefix_len = tl.load(committed_tokens_ptr + slot)
+    prefix_in_bounds = (prefix_len >= 0) & (prefix_len <= max_model_len)
+    if not prefix_in_bounds:
+        tl.store(request_valid_ptr + slot, 0)
+    prefix_len = tl.minimum(tl.maximum(prefix_len, 0), max_model_len)
     kv_head = query_head // (num_query_heads // num_kv_heads)
     half = head_dim // 2
     paired_channel = tl.where(channel < half, channel + half, channel - half)
@@ -695,7 +776,14 @@ def _direct_prefix_attention_kernel(
     running_sum = 0.0
     accumulator = tl.zeros((block_d,), dtype=tl.float32)
 
-    for start in tl.range(0, max_model_len, block_n):
+    # ``prefix_len`` is a device value.  Triton's dynamic ``while`` avoids the
+    # old statically-unrolled max-model-length scan: a zero prefix takes no
+    # loop iterations or packed-payload loads, while short prefixes visit only
+    # their committed tiles.  Do not replace this with a Python ``range`` or a
+    # max-model-length ``tl.range``; either would make the timed DIRECT path
+    # pay for absent prefix tokens.
+    start = 0
+    while start < prefix_len:
         logical = start + tl.arange(0, block_n)
         token_mask = logical < prefix_len
         group_id = tl.load(
@@ -827,6 +915,7 @@ def _direct_prefix_attention_kernel(
         invalid = active_token & (tl.max((signed_k == -8).to(tl.int32), axis=1) > 0)
         invalid |= active_token & (tl.max((signed_v == -8).to(tl.int32), axis=1) > 0)
         if tl.max(invalid.to(tl.int32), axis=0) > 0:
+            tl.atomic_add(runtime_counters_ptr + COUNTER_INVALID_NIBBLE_CODES, 1)
             tl.store(request_valid_ptr + slot, 0)
         scores = tl.sum(query[None, :] * key_rotated, axis=1) * softmax_scale
         if logits_soft_cap > 0:
@@ -845,6 +934,7 @@ def _direct_prefix_attention_kernel(
         )
         running_max = next_max
         running_sum = next_sum
+        start += block_n
 
     output_value = tl.where(running_sum > 0, accumulator / running_sum, 0.0)
     request_valid = tl.load(request_valid_ptr + slot).to(tl.int1)
@@ -872,10 +962,16 @@ def direct_prefix_attention(
     scale: float,
     sliding_window: int | None,
     logits_soft_cap: float,
+    prefix_len_cpu: int | None = None,
 ) -> None:
     """Run packed-prefix attention without allocating a whole-cache F16 tensor."""
     if query.shape[0] <= 0:
         return
+    max_model_len = int(layer.dgkv_token_to_group.shape[1])
+    if prefix_len_cpu is not None and not 0 <= int(prefix_len_cpu) <= max_model_len:
+        raise ValueError(
+            f"DIRECT scheduler prefix length {prefix_len_cpu} exceeds max_model_len {max_model_len}"
+        )
     block_d = triton.next_power_of_2(query.shape[-1])
     _direct_prefix_attention_kernel[(query.shape[0], query.shape[1])](
         query,
@@ -892,6 +988,7 @@ def direct_prefix_attention(
         payload,
         layer.dgkv_rope_cos_sin_cache,
         layer.dgkv_request_valid,
+        layer.dgkv_runtime_counters,
         output,
         lse,
         stride_q_t=query.stride(0),
@@ -917,7 +1014,7 @@ def direct_prefix_attention(
         stride_lse_h=lse.stride(0),
         stride_lse_t=lse.stride(1),
         max_groups=layer.dgkv_group_start.shape[1],
-        max_model_len=layer.dgkv_token_to_group.shape[1],
+        max_model_len=max_model_len,
         num_blocks=payload.shape[1],
         max_position=layer.dgkv_rope_cos_sin_cache.shape[0],
         block_size=payload.shape[2],
@@ -944,6 +1041,7 @@ def _materialize_prefix_kernel(
     payload_ptr,
     cos_sin_ptr,
     request_valid_ptr,
+    runtime_counters_ptr,
     key_output_ptr,
     value_output_ptr,
     stride_bt_row: tl.constexpr,
@@ -1106,6 +1204,7 @@ def _materialize_prefix_kernel(
     invalid = active_token & (tl.max((signed_k == -8).to(tl.int32), axis=1) > 0)
     invalid |= active_token & (tl.max((signed_v == -8).to(tl.int32), axis=1) > 0)
     if tl.max(invalid.to(tl.int32), axis=0) > 0:
+        tl.atomic_add(runtime_counters_ptr + COUNTER_INVALID_NIBBLE_CODES, 1)
         tl.store(request_valid_ptr + slot, 0)
 
 
@@ -1121,6 +1220,11 @@ def materialize_prefix_f16(
     """Dequantize the complete committed prefix and apply K RoPE."""
     if prefix_len <= 0:
         return
+    max_model_len = layer.dgkv_token_to_group.shape[1]
+    if prefix_len > max_model_len:
+        raise ValueError(
+            f"prefix_len {prefix_len} exceeds max_model_len {max_model_len}"
+        )
     head_dim = key_output.shape[-1]
     block_dim = triton.next_power_of_2(head_dim)
     _materialize_prefix_kernel[(triton.cdiv(prefix_len, 8), key_output.shape[1])](
@@ -1133,6 +1237,7 @@ def materialize_prefix_f16(
         payload,
         layer.dgkv_rope_cos_sin_cache,
         layer.dgkv_request_valid,
+        layer.dgkv_runtime_counters,
         key_output,
         value_output,
         stride_bt_row=metadata.block_table.stride(0),
@@ -1154,7 +1259,7 @@ def materialize_prefix_f16(
         stride_o_d=key_output.stride(2),
         prefix_len=prefix_len,
         max_groups=layer.dgkv_group_start.shape[1],
-        max_model_len=layer.dgkv_token_to_group.shape[1],
+        max_model_len=max_model_len,
         num_blocks=payload.shape[1],
         max_position=layer.dgkv_rope_cos_sin_cache.shape[0],
         block_size=payload.shape[2],

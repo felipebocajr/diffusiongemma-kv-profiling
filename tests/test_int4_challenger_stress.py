@@ -112,21 +112,45 @@ def test_adversarial_materialize_prefix_extreme_length_contract() -> None:
         mock_key_out.shape = (10000, 8, 128)
         mock_val_out = MagicMock()
 
-        # Extreme prefix length exceeding 5120
-        extreme_prefix_len = 10000
-        tk.materialize_prefix_f16(
-            layer=mock_layer,
-            metadata=mock_metadata,
-            payload=mock_payload,
-            key_output=mock_key_out,
-            value_output=mock_val_out,
-            prefix_len=extreme_prefix_len,
-        )
+        # Extreme prefix length exceeding 5120 must fail on the host before
+        # any GPU kernel is launched.
+        with pytest.raises(ValueError, match="exceeds max_model_len"):
+            tk.materialize_prefix_f16(
+                layer=mock_layer,
+                metadata=mock_metadata,
+                payload=mock_payload,
+                key_output=mock_key_out,
+                value_output=mock_val_out,
+                prefix_len=10000,
+            )
 
-        mock_kernel.__getitem__.assert_called_once_with((1250, 8))
-        kwargs = mock_kernel.__getitem__.return_value.call_args.kwargs
-        assert kwargs["prefix_len"] == 10000
-        assert kwargs["max_model_len"] == 5120
+        mock_kernel.__getitem__.assert_not_called()
+
+
+def test_direct_prefix_rejects_invalid_scheduler_prefix_before_launch() -> None:
+    """DIRECT must reject the scheduler bound without reading device metadata."""
+    tk = _get_triton_kernels()
+    with patch.object(tk, "_direct_prefix_attention_kernel") as mock_kernel:
+        layer = MagicMock()
+        layer.dgkv_token_to_group.shape = (1, 5120)
+        query = MagicMock()
+        query.shape = (1, 8, 256)
+
+        with pytest.raises(ValueError, match="exceeds max_model_len"):
+            tk.direct_prefix_attention(
+                layer=layer,
+                metadata=MagicMock(),
+                query=query,
+                payload=MagicMock(),
+                output=MagicMock(),
+                lse=MagicMock(),
+                scale=1.0,
+                sliding_window=None,
+                logits_soft_cap=0.0,
+                prefix_len_cpu=5121,
+            )
+
+        mock_kernel.__getitem__.assert_not_called()
 
 
 # ===========================================================================

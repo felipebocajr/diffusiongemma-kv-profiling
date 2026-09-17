@@ -15,28 +15,61 @@ placement plus the write/read/RunPod flowcharts are in
 
 The complete runner uses independent processes for all memory, warmup,
 throughput, profiling, and quality executions. It does not authorize throughput
-claims until the H100 kernel and numerical gates have produced passing
-artifacts. After publishing the commit-addressed image and explicitly starting
-the authorized Pod, run:
+claims until the H100 kernel, numerical, direct-parity, mechanism, provenance,
+and artifact-integrity gates have produced passing artifacts. Before any H100
+allocation, prepare the pinned FP8 snapshot and GSM8K lock on the mounted volume
+using a separately authorized CPU staging checkout. The H100 experiment image
+cannot run this download command:
 
 ```bash
-export DGKV_PERSISTENT_ROOT=/workspace
-export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'
-export DGKV_SOURCE_COMMIT='<full 40-character commit>'
-./scripts/run_h100_fp8_int4_experiment.sh --all
+DGKV_INPUT_STAGING_AUTHORIZED=1 \
+  ./scripts/stage_h100_fp8_int4_inputs.sh \
+    --config ./configs/h100_fp8_int4.yaml \
+    --persistent-root /workspace/dgkv-data
 ```
 
-If a process fails, continue from the same atomic state with
-`./scripts/run_h100_fp8_int4_experiment.sh --resume <artifact-root>`. Neither
+The H100 run is offline-only. The formal comparison forces
+`enforce_eager=True` in `KV_F16`, `INT4_DEQUANT_F16_VALIDATE`, and
+`INT4_CANVAS256`; CUDA Graph replay belongs to a separate operational study.
+After publishing the commit-addressed image and explicitly starting the
+authorized Pod, create a fresh artifact root with:
+
+```bash
+export DGKV_PERSISTENT_ROOT=/workspace/dgkv-data
+export HF_HOME=/workspace/dgkv-data/hf
+export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'
+export DGKV_SOURCE_COMMIT='<full 40-character commit>'
+/opt/dgkv/scripts/run_h100_fp8_int4_experiment.sh --all
+```
+
+If a process fails, resume only a schema-v2 artifact root created by the same
+image digest, source commit, config hash, and process plan:
+`/opt/dgkv/scripts/run_h100_fp8_int4_experiment.sh --resume <artifact-root>`.
+The historical pre-fix root must not be reused for the final comparison. Neither
 command creates, starts, stops, or terminates a Pod.
 
-One timestamped `/workspace/artifacts/h100-fp8-int4-*` directory contains the
-run manifest and resumable state, every independent process log/result, and
-the final `throughput.csv`, `memory.csv`, `numerical_error.csv`,
-`quality_changed.jsonl`, `summary.json`, and `SHA256SUMS`. The numerical table
+One timestamped `/workspace/dgkv-data/artifacts/h100-fp8-int4-*` directory
+contains the run manifest and resumable state, every independent process
+log/result, `inputs_manifest.json`, the final `throughput.csv`, `memory.csv`,
+`profile.csv`, `numerical_error.csv`, `quality_changed.jsonl`,
+`quality_mechanism_summary.json`, `summary.json`, and `SHA256SUMS`. The
+numerical table
 reports K/V reconstruction error, complete-cache F16 materialization error,
 packed-attention output error, and log-sum-exp error for every required layer
 and token length.
+
+After the final integrity state exists, package the exact H100 artifact on the
+mounted volume and retrieve it with local archive-and-content verification:
+
+```bash
+/opt/dgkv/scripts/package_h100_fp8_int4_artifact.sh <artifact-root>
+./scripts/fetch_h100_fp8_int4_artifact.sh HOST PORT SSH_KEY \
+  /workspace/dgkv-data/artifacts/archives/h100-fp8-int4-<run>.tar.zst
+```
+
+These commands only package and transfer an already completed artifact; they do
+not manage the Pod lifecycle. The packager falls back to .tar.gz if zstd is
+unavailable; pass the filename it prints to the retrieval command.
 
 ## V1-test benchmark
 
@@ -49,7 +82,11 @@ The **v1-test benchmark** is an intermediate H100/FP8 validation, not the comple
 
 `TPS_report_style = TPF / t_fwd_denoise` follows the report's derived-metric convention, while `TPS_observed` remains end-to-end request throughput. The v1-test result must not be presented as a direct reproduction of the report's 1,456 TPS headline, which combines a seven-benchmark TPF aggregate with a PG-19 forward-time microbenchmark. [DiffusionGemma technical report](https://arxiv.org/html/2608.00146v1)
 
-The image build is manual through **Publish H100 FP8 v1-test image**. It starts SSH plus an idle foreground process and never launches inference. After a fresh live H100/price/image check and explicit authorization, run it inside the authorized environment:
+The image build is manual through **Publish H100 FP8 INT4 experiment image**.
+It validates the locked source and a local candidate image before publishing a
+digest. It starts SSH plus an idle foreground process and never launches inference.
+After a fresh live H100/price/image check and explicit authorization, run it inside
+the authorized environment:
 
 ```bash
 export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'
@@ -71,7 +108,7 @@ short-lived CPU Pod attached to the persistent volume, stage the exact model rev
 file hashes with:
 
 ```bash
-PYTHONPATH=/opt/dgkv/src python3 -m dgkv.v1_test_model_stage \
+DGKV_INPUT_STAGING_AUTHORIZED=1 PYTHONPATH=/opt/dgkv/src python3 -m dgkv.v1_test_model_stage \
   --config /opt/dgkv/configs/h100_fp8_v1_test.yaml \
   --persistent-root /workspace
 ```
@@ -144,7 +181,7 @@ The new memory experiment reserves actual `INT4_CANVAS256` cache capacity at 1K,
 
 ```text
 configs/       pinned model, experiment, and future-pod configuration
-patches/       patches applied to the pinned DiffusionGemma llama.cpp fork
+patches/       pinned vLLM overlays for H100 plus the legacy DiffusionGemma llama.cpp fork
 native/         two versioned C++ runners injected into the fork during the image build
 src/dgkv/      validation, analysis, plotting, checksums, and CLI
 notebooks/     original profiling/memory notebooks plus the INT4 comparison notebook
@@ -251,7 +288,7 @@ All output is local to the pod. Do not stop or terminate the pod until the archi
 The Python suite validates the raw-capture contract, surface sampling, no-downsampling plotting arguments, channel statistics, memory accounting, hashes, CLI validation, and notebook structure. Run it locally with a Python 3.11 environment:
 
 ```bash
-uv sync --extra dev --extra notebook
+uv sync --locked --extra dev --extra notebook --extra h100
 uv run ruff check .
 uv run pytest
 ```

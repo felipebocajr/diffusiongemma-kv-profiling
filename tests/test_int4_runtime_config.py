@@ -44,9 +44,19 @@ def test_engine_kwargs_keep_model_fp8_separate_from_kv_cache_format() -> None:
     }
     assert direct["enable_prefix_caching"] is False
     assert direct["enable_chunked_prefill"] is False
+    assert baseline.get("enforce_eager") is True
     assert direct.get("enforce_eager") is True
     assert validation.get("enforce_eager") is True
-    assert "enforce_eager" not in baseline
+
+
+def test_config_rejects_cuda_graph_or_eager_policy_drift(tmp_path: Path) -> None:
+    data = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    data["runtime"]["enforce_eager"] = False
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    with pytest.raises(INT4ConfigError, match="enforce_eager"):
+        load_h100_int4_config(path)
 
 
 def test_config_rejects_group_size_drift(tmp_path: Path) -> None:

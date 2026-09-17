@@ -31,6 +31,17 @@ def test_direct_backend_has_no_sdpa_or_alternate_cache_reader() -> None:
     assert "scaled_dot_product_attention" not in source
 
 
+def test_both_fa4_branches_record_and_fail_closed_on_an_attention_error() -> None:
+    source = BACKEND.read_text(encoding="utf-8")
+    validation_prefix = source.split("def _validation_prefix(", maxsplit=1)[1].split(
+        "def forward(", maxsplit=1
+    )[0]
+
+    assert "try:" in validation_prefix
+    assert "FA4 validation-prefix attention failed; no fallback is allowed" in validation_prefix
+    assert "self._fail_attention(" in validation_prefix
+
+
 
 def test_worker_resolves_the_registered_custom_backend_path() -> None:
     source = WORKER.read_text(encoding="utf-8")
@@ -58,8 +69,45 @@ def test_writer_uses_explicit_group_metadata_and_f16_rounded_divisor() -> None:
 def test_direct_attention_uses_runtime_triton_loop() -> None:
     source = KERNELS.read_text(encoding="utf-8")
 
-    assert "for start in tl.range(0, max_model_len, block_n):" in source
+    assert "while start < prefix_len:" in source
+    assert "prefix_len = tl.load(committed_tokens_ptr + slot)" in source
+    assert "for start in tl.range(0, max_model_len, block_n):" not in source
     assert "for start in range(0, max_model_len, block_n):" not in source
+
+
+def test_h100_gate_rejects_prefix_above_the_configured_model_limit() -> None:
+    source = (ROOT / "src" / "dgkv" / "int4_runtime" / "gpu_validation.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert "capacity=config.max_model_len" in source
+    assert "prefix_len_cpu=config.max_model_len + 1" in source
+
+
+def test_commit_decides_every_group_before_persisting_any_group() -> None:
+    source = KERNELS.read_text(encoding="utf-8")
+    commit_kernel = source.split("def _commit_groups_kernel(", maxsplit=1)[1].split(
+        "def quantize_store_groups(", maxsplit=1
+    )[0]
+
+    assert commit_kernel.count("for local_group in range(0, num_groups):") == 2
+    assert "all-or-nothing causal append" in commit_kernel
+    assert "mask=causal & all_complete & active_group & in_range" in commit_kernel
+
+
+def test_direct_reader_uses_only_gpu_committed_prefix_state() -> None:
+    backend = BACKEND.read_text(encoding="utf-8")
+    patch = (ROOT / "patches" / "vllm" / "0003-dgkv-int4-eos-and-scheduler-metadata.patch").read_text(
+        encoding="utf-8"
+    )
+    added_lines = "\n".join(
+        line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")
+    )
+
+    assert "prefix_len = layer.dgkv_committed_tokens[slot]" in backend
+    assert "_dgkv_committed_tokens_cpu" not in backend
+    assert "_dgkv_committed_tokens_cpu" not in added_lines
+    assert ".cpu().numpy()" not in added_lines
 
 
 def test_triton_kernels_use_constexpr_module_constants() -> None:
@@ -88,6 +136,9 @@ def test_triton_kernels_avoid_missing_tl_any() -> None:
     assert "tl.any" not in source
     assert "tl.max((signed_k == -8).to(tl.int32), axis=1) > 0" in source
     assert "tl.max((signed_v == -8).to(tl.int32), axis=1) > 0" in source
+    assert "COUNTER_INVALID_NIBBLE_CODES" in source
+    assert "COUNTER_COMMITTED_GROUP_REWRITES" in source
+    assert "COUNTER_DENOISER_PERSISTENT_WRITES" in source
 
 
 def test_materialize_kernel_casts_to_f16_before_rope() -> None:
@@ -96,4 +147,3 @@ def test_materialize_kernel_casts_to_f16_before_rope() -> None:
     assert "k = (signed_k.to(tl.float32) * scale_k).to(tl.float16).to(tl.float32)" in source
     assert "v = (signed_v.to(tl.float32) * scale_v).to(tl.float16).to(tl.float32)" in source
     assert "paired = (signed_pair.to(tl.float32) * pair_scale).to(tl.float16).to(tl.float32)" in source
-

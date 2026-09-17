@@ -31,7 +31,10 @@ runtime:
   enable_prefix_caching: false
   enable_chunked_prefill: false
   allow_preemption: false
-  denoise_cuda_graph_replay: true
+  enforce_eager: true
+  # The formal F16/INT4 comparison uses the same eager policy.  CUDA Graph
+  # experiments are separate operational measurements, never mixed here.
+  denoise_cuda_graph_replay: false
 
 attention:
   baseline_backend: FLASH_ATTN
@@ -142,8 +145,8 @@ image:
   automatic_inference: false
 
 storage:
-  persistent_root: /workspace
-  hf_home: /workspace/hf
-  artifact_root: /workspace/artifacts
+  persistent_root: /workspace/dgkv-data
+  hf_home: /workspace/dgkv-data/hf
+  artifact_root: /workspace/dgkv-data/artifacts
   packages_and_runtime_location: image
   model_dataset_and_result_location: network_volume

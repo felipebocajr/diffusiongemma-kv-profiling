@@ -1,28 +1,46 @@
-"""Process-isolated orchestration for the complete H100 experiment."""
+"""Process-isolated orchestration for the complete H100 experiment.
+
+Workers create stage payloads. This module is the sole authority for release
+provenance, result completion, and final artifact checksums.
+"""
 
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
+import json
 import os
 import re
+import stat
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from dgkv.capture_io import atomic_write_json
+from dgkv.capture_io import atomic_write_json, atomic_write_text, sha256_file, write_sha256sums
 from dgkv.int4_runtime.config import load_h100_int4_config
+from dgkv.int4_runtime.input_stage import InputStageError, validate_persistent_root
 from dgkv.int4_runtime.layout import CACHE_MODE_DIRECT, CACHE_MODE_F16, CACHE_MODE_VALIDATE
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "h100_fp8_int4.yaml"
+SCHEMA_VERSION = 2
+EXPERIMENT_NAME = "h100_fp8_int4"
+LOCK_NAME = ".orchestration.lock"
+CHECKSUM_NAME = "SHA256SUMS"
+CONFIG_SNAPSHOT_NAME = "h100_fp8_int4.config.yaml"
 
 IMAGE_PATTERN = re.compile(
     r"^ghcr\.io/felipebocajr/diffusiongemma-kv-profiling@sha256:[0-9a-f]{64}$"
 )
 COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ExperimentOrchestrationError(RuntimeError):
@@ -31,73 +49,146 @@ class ExperimentOrchestrationError(RuntimeError):
 
 @dataclass(frozen=True)
 class ProcessSpec:
+    """One independently invoked worker and its validated predecessors."""
+
     process_id: str
     stage: str
     mode: str | None = None
     capacity: int | None = None
     profile_cuda: bool = False
+    depends_on: tuple[str, ...] = ()
+
+
+def _canonical_json_sha256(value: object) -> str:
+    return sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _plan_payload(plan: tuple[ProcessSpec, ...]) -> list[dict[str, Any]]:
+    return [_process_spec_payload(spec) for spec in plan]
+
+
+def _process_spec_payload(spec: ProcessSpec) -> dict[str, Any]:
+    """Serialize the complete process contract in stable JSON form."""
+    return {
+        "process_id": spec.process_id,
+        "stage": spec.stage,
+        "mode": spec.mode,
+        "capacity": spec.capacity,
+        "profile_cuda": spec.profile_cuda,
+        "depends_on": list(spec.depends_on),
+    }
+
+
+def _plan_sha256(plan: tuple[ProcessSpec, ...]) -> str:
+    return _canonical_json_sha256(_plan_payload(plan))
 
 
 def build_process_plan(config_path: Path) -> tuple[ProcessSpec, ...]:
-    """Return the canonical independent-process sequence."""
+    """Return the canonical independent-process sequence and dependencies."""
     config = load_h100_int4_config(config_path)
-    plan: list[ProcessSpec] = [
-        ProcessSpec("00-data-stage", "data"),
-        ProcessSpec("01-preflight", "preflight", CACHE_MODE_F16),
-        ProcessSpec("02-kernel-validation", "kernels"),
-        ProcessSpec("03-numerical-validation", "numerical", CACHE_MODE_VALIDATE),
-        ProcessSpec("04-direct-parity", "numerical", CACHE_MODE_DIRECT),
-    ]
+    data = ProcessSpec("00-data-stage", "data")
+    preflight = ProcessSpec(
+        "01-preflight", "preflight", CACHE_MODE_F16, depends_on=(data.process_id,)
+    )
+    kernels = ProcessSpec(
+        "02-kernel-validation", "kernels", depends_on=(preflight.process_id,)
+    )
+    numerical = ProcessSpec(
+        "03-numerical-validation",
+        "numerical",
+        CACHE_MODE_VALIDATE,
+        depends_on=(kernels.process_id,),
+    )
+    direct_parity = ProcessSpec(
+        "04-direct-parity",
+        "numerical",
+        CACHE_MODE_DIRECT,
+        depends_on=(numerical.process_id,),
+    )
+    plan: list[ProcessSpec] = [data, preflight, kernels, numerical, direct_parity]
+
     process_number = 5
+    memory: list[ProcessSpec] = []
     for capacity in config.memory_token_capacities:
         for mode in config.formal_comparison_modes:
-            plan.append(
+            memory.append(
                 ProcessSpec(
                     f"{process_number:02d}-memory-{capacity}-{mode.lower()}",
                     "memory",
                     mode,
                     capacity,
+                    depends_on=(direct_parity.process_id,),
                 )
             )
             process_number += 1
+    plan.extend(memory)
+    memory_ids = tuple(spec.process_id for spec in memory)
+
+    warmups: list[ProcessSpec] = []
     for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
-        plan.append(
+        warmups.append(
             ProcessSpec(
                 f"{process_number:02d}-warmup-{mode.lower()}",
                 "warmup",
                 mode,
+                depends_on=memory_ids,
             )
         )
         process_number += 1
+    plan.extend(warmups)
+    warmup_ids = tuple(spec.process_id for spec in warmups)
+
+    throughput: list[ProcessSpec] = []
     for index, mode in enumerate(config.throughput_process_order, start=1):
-        plan.append(
+        dependencies = warmup_ids if not throughput else (throughput[-1].process_id,)
+        throughput.append(
             ProcessSpec(
                 f"{process_number:02d}-throughput-{index}-{mode.lower()}",
                 "throughput",
                 mode,
+                depends_on=dependencies,
             )
         )
         process_number += 1
+    plan.extend(throughput)
+    throughput_ids = tuple(spec.process_id for spec in throughput)
+
+    profiles: list[ProcessSpec] = []
     for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
-        plan.append(
+        profiles.append(
             ProcessSpec(
                 f"{process_number:02d}-profile-{mode.lower()}",
                 "profile",
                 mode,
                 profile_cuda=True,
+                depends_on=throughput_ids,
             )
         )
         process_number += 1
+    plan.extend(profiles)
+    profile_ids = tuple(spec.process_id for spec in profiles)
+
+    quality: list[ProcessSpec] = []
     for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
-        plan.append(
+        quality.append(
             ProcessSpec(
                 f"{process_number:02d}-quality-{mode.lower()}",
                 "quality",
                 mode,
+                depends_on=profile_ids,
             )
         )
         process_number += 1
-    plan.append(ProcessSpec(f"{process_number:02d}-aggregate", "aggregate"))
+    plan.extend(quality)
+    plan.append(
+        ProcessSpec(
+            f"{process_number:02d}-aggregate",
+            "aggregate",
+            depends_on=tuple(spec.process_id for spec in quality),
+        )
+    )
     return tuple(plan)
 
 
@@ -108,7 +199,12 @@ def _artifact_root(value: str) -> Path:
         raise ExperimentOrchestrationError(
             "DGKV_PERSISTENT_ROOT must identify the mounted network volume"
         )
-    persistent = Path(persistent_raw).resolve()
+    try:
+        persistent = validate_persistent_root(Path(persistent_raw))
+    except InputStageError as error:
+        raise ExperimentOrchestrationError(
+            f"DGKV_PERSISTENT_ROOT is not a dedicated persistent mount: {error}"
+        ) from error
     try:
         root.relative_to(persistent / "artifacts")
     except ValueError as error:
@@ -120,11 +216,29 @@ def _artifact_root(value: str) -> Path:
 
 def _new_artifact_root() -> Path:
     persistent = Path(os.environ.get("DGKV_PERSISTENT_ROOT", "")).resolve()
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     return _artifact_root(str(persistent / "artifacts" / f"h100-fp8-int4-{stamp}"))
 
 
-def _validated_release_identity() -> tuple[str, str]:
+def _write_config_snapshot(
+    config_path: Path,
+    artifact_root: Path,
+    *,
+    config_sha256: str,
+) -> Path:
+    """Copy the exact config into a new artifact root before any worker runs."""
+    destination = artifact_root / CONFIG_SNAPSHOT_NAME
+    if destination.exists():
+        raise ExperimentOrchestrationError(
+            f"refusing to overwrite the immutable config snapshot: {destination}"
+        )
+    atomic_write_text(destination, config_path.read_text(encoding="utf-8"))
+    if sha256_file(destination) != config_sha256:
+        raise ExperimentOrchestrationError("config snapshot hash differs from the requested config")
+    return destination
+
+
+def _validated_release_identity() -> dict[str, str]:
     image = os.environ.get("DGKV_IMAGE_REFERENCE", "")
     commit = os.environ.get("DGKV_SOURCE_COMMIT", "")
     if not IMAGE_PATTERN.fullmatch(image):
@@ -132,35 +246,546 @@ def _validated_release_identity() -> tuple[str, str]:
     if not COMMIT_PATTERN.fullmatch(commit):
         raise ExperimentOrchestrationError("DGKV_SOURCE_COMMIT must be a 40-character commit")
     embedded_commit_path = PROJECT_ROOT / "SOURCE_COMMIT"
-    if embedded_commit_path.is_file():
-        embedded_commit = embedded_commit_path.read_text(encoding="utf-8").strip()
-        if commit != embedded_commit:
-            raise ExperimentOrchestrationError(
-                "DGKV_SOURCE_COMMIT does not match the commit embedded in the image"
-            )
-    return image, commit
+    if not embedded_commit_path.is_file() or embedded_commit_path.is_symlink():
+        raise ExperimentOrchestrationError(
+            "the release image must contain a regular SOURCE_COMMIT file"
+        )
+    embedded_commit = embedded_commit_path.read_text(encoding="utf-8").strip()
+    if not COMMIT_PATTERN.fullmatch(embedded_commit):
+        raise ExperimentOrchestrationError("the image SOURCE_COMMIT is not a full commit hash")
+    if commit != embedded_commit:
+        raise ExperimentOrchestrationError(
+            "DGKV_SOURCE_COMMIT does not match the commit embedded in the image"
+        )
+    return {"image_reference": image, "source_commit": commit}
 
 
-def _initial_state(plan: tuple[ProcessSpec, ...]) -> dict[str, Any]:
+def _spec_record(spec: ProcessSpec) -> dict[str, Any]:
     return {
-        "schema_version": 1,
-        "processes": {
-            spec.process_id: {"status": "pending", "stage": spec.stage} for spec in plan
-        },
+        "status": "pending",
+        **_process_spec_payload(spec),
     }
 
 
-def _load_state(path: Path, plan: tuple[ProcessSpec, ...]) -> dict[str, Any]:
-    import json
+def _initial_state(
+    plan: tuple[ProcessSpec, ...],
+    *,
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "experiment": EXPERIMENT_NAME,
+        "release_identity": dict(release_identity),
+        "config_sha256": config_sha256,
+        "process_plan_sha256": process_plan_sha256,
+        "processes": {spec.process_id: _spec_record(spec) for spec in plan},
+        "finalization": {"status": "pending"},
+    }
 
-    if not path.is_file():
-        return _initial_state(plan)
-    state = json.loads(path.read_text(encoding="utf-8"))
-    expected = {spec.process_id for spec in plan}
-    found = set(state.get("processes", {}))
-    if found != expected:
+
+def _read_json_object(path: Path, label: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ExperimentOrchestrationError(f"{label} is not valid JSON: {path}") from error
+    if not isinstance(payload, dict):
+        raise ExperimentOrchestrationError(f"{label} must be a JSON object: {path}")
+    return payload
+
+
+def _require_equal(actual: object, expected: object, label: str) -> None:
+    if actual != expected:
+        raise ExperimentOrchestrationError(
+            f"{label} does not match this immutable experiment: {actual!r} versus {expected!r}"
+        )
+
+
+def _validate_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    plan: tuple[ProcessSpec, ...],
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
+) -> None:
+    _require_equal(manifest.get("schema_version"), SCHEMA_VERSION, "manifest schema_version")
+    _require_equal(manifest.get("experiment"), EXPERIMENT_NAME, "manifest experiment")
+    _require_equal(manifest.get("release_identity"), dict(release_identity), "manifest release_identity")
+    _require_equal(manifest.get("config_sha256"), config_sha256, "manifest config_sha256")
+    _require_equal(
+        manifest.get("config_snapshot"), CONFIG_SNAPSHOT_NAME, "manifest config_snapshot"
+    )
+    _require_equal(
+        manifest.get("config_snapshot_sha256"),
+        config_sha256,
+        "manifest config_snapshot_sha256",
+    )
+    _require_equal(
+        manifest.get("process_plan_sha256"), process_plan_sha256, "manifest process_plan_sha256"
+    )
+    _require_equal(manifest.get("process_plan"), _plan_payload(plan), "manifest process_plan")
+    _require_equal(
+        manifest.get("automatic_runpod_actions"), False, "manifest automatic_runpod_actions"
+    )
+
+
+def _validate_state(
+    state: Mapping[str, Any],
+    *,
+    plan: tuple[ProcessSpec, ...],
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
+) -> None:
+    _require_equal(state.get("schema_version"), SCHEMA_VERSION, "state schema_version")
+    _require_equal(state.get("experiment"), EXPERIMENT_NAME, "state experiment")
+    _require_equal(state.get("release_identity"), dict(release_identity), "state release_identity")
+    _require_equal(state.get("config_sha256"), config_sha256, "state config_sha256")
+    _require_equal(
+        state.get("process_plan_sha256"), process_plan_sha256, "state process_plan_sha256"
+    )
+    processes = state.get("processes")
+    if not isinstance(processes, Mapping):
+        raise ExperimentOrchestrationError("state processes must be an object")
+    expected_ids = {spec.process_id for spec in plan}
+    if set(processes) != expected_ids:
         raise ExperimentOrchestrationError("resume state does not match the canonical process plan")
+    for spec in plan:
+        record = processes[spec.process_id]
+        if not isinstance(record, Mapping):
+            raise ExperimentOrchestrationError(f"state record is invalid: {spec.process_id}")
+        for field, expected in _spec_record(spec).items():
+            if field != "status":
+                _require_equal(record.get(field), expected, f"state {spec.process_id}.{field}")
+        if record.get("status") not in {"pending", "running", "failed", "complete"}:
+            raise ExperimentOrchestrationError(f"state has an invalid status for {spec.process_id}")
+    finalization = state.get("finalization")
+    if not isinstance(finalization, Mapping) or finalization.get("status") not in {
+        "pending",
+        "finalizing",
+        "complete",
+    }:
+        raise ExperimentOrchestrationError("state finalization is invalid")
+
+
+def _load_state(
+    path: Path,
+    plan: tuple[ProcessSpec, ...],
+    *,
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
+) -> dict[str, Any]:
+    if not path.is_file():
+        raise ExperimentOrchestrationError("schema-v2 resume state is missing")
+    state = _read_json_object(path, "state")
+    _validate_state(
+        state,
+        plan=plan,
+        release_identity=release_identity,
+        config_sha256=config_sha256,
+        process_plan_sha256=process_plan_sha256,
+    )
     return state
+
+
+@contextmanager
+def _artifact_lock(root: Path) -> Iterator[None]:
+    """Hold a non-blocking advisory lock for the entire artifact-root run."""
+    lock_path = root / LOCK_NAME
+    if _has_symlink_component(lock_path, root):
+        raise ExperimentOrchestrationError(
+            f"artifact root lock must not be a symlink: {lock_path}"
+        )
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(lock_path, flags, 0o600)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ExperimentOrchestrationError(
+                f"artifact root lock must not be a symlink: {lock_path}"
+            ) from error
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ExperimentOrchestrationError(
+                f"artifact root lock must be a regular file: {lock_path}"
+            )
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ExperimentOrchestrationError(
+                f"artifact root is already being orchestrated: {root}"
+            ) from error
+        yield
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+def _result_path(artifact_root: Path, spec: ProcessSpec) -> Path:
+    return artifact_root / "processes" / spec.process_id / "result.json"
+
+
+def _is_path_within(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _lexical_path(path: Path) -> Path:
+    """Normalize dot components without following a possible symlink."""
+    return Path(os.path.abspath(path))
+
+
+def _has_symlink_component(path: Path, parent: Path) -> bool:
+    """Reject a link in any reference component below a canonical root."""
+    candidate = _lexical_path(path)
+    boundary = _lexical_path(parent)
+    try:
+        relative = candidate.relative_to(boundary)
+    except ValueError:
+        return True
+    if boundary.is_symlink():
+        return True
+    current = boundary
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def _validate_config_snapshot(
+    artifact_root: Path,
+    manifest: Mapping[str, Any],
+    *,
+    config_sha256: str,
+) -> None:
+    """Require the manifest's config snapshot to be an immutable local file."""
+    raw_path = manifest.get("config_snapshot")
+    if raw_path != CONFIG_SNAPSHOT_NAME:
+        raise ExperimentOrchestrationError("run manifest config snapshot is invalid")
+    candidate = artifact_root / raw_path
+    if _has_symlink_component(candidate, artifact_root):
+        raise ExperimentOrchestrationError("run manifest config snapshot is missing or unsafe")
+    path = candidate.resolve()
+    if not _is_path_within(path, artifact_root) or not path.is_file():
+        raise ExperimentOrchestrationError("run manifest config snapshot is missing or unsafe")
+    if sha256_file(path) != config_sha256:
+        raise ExperimentOrchestrationError("run manifest config snapshot hash changed")
+
+
+def _result_file_references(payload: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    """Yield real path-like result fields, not dotted Python import paths."""
+    explicit = {
+        "inputs_manifest",
+        "stage_manifest",
+        "summary",
+        "throughput_csv",
+        "memory_csv",
+        "profile_csv",
+        "numerical_error_csv",
+        "changed_examples",
+        "quality_mechanism_summary",
+    }
+    # These are provenance labels, not filesystem references.  In particular,
+    # the vLLM CUSTOM backend is recorded as a dotted Python class path; trying
+    # to resolve it relative to an artifact root would make every real INT4
+    # preflight fail before its result can be accepted.
+    non_file_path_fields = {"attention_backend_path"}
+
+    def visit(value: object, prefix: str = "") -> Iterator[tuple[str, str]]:
+        if isinstance(value, Mapping):
+            for key, nested in value.items():
+                if not isinstance(key, str):
+                    continue
+                name = f"{prefix}.{key}" if prefix else key
+                if (
+                    isinstance(nested, str)
+                    and (
+                        key == "path"
+                        or key in explicit
+                        or (
+                            key.endswith("_path")
+                            and not key.endswith("_relative_path")
+                            and key not in non_file_path_fields
+                        )
+                    )
+                ):
+                    yield name, nested
+                yield from visit(nested, name)
+        elif isinstance(value, list):
+            for index, nested in enumerate(value):
+                yield from visit(nested, f"{prefix}[{index}]")
+
+    yield from visit(payload)
+
+
+def _validate_result_references(artifact_root: Path, payload: Mapping[str, Any]) -> None:
+    persistent_root = Path(os.environ["DGKV_PERSISTENT_ROOT"]).resolve()
+    references: dict[str, Path] = {}
+    for field, raw_path in _result_file_references(payload):
+        raw_candidate = Path(raw_path)
+        candidate = raw_candidate if raw_candidate.is_absolute() else artifact_root / raw_candidate
+        if _has_symlink_component(candidate, persistent_root):
+            raise ExperimentOrchestrationError(
+                f"result reference {field} must not be a symlink: {raw_path}"
+            )
+        resolved = candidate.resolve()
+        if not _is_path_within(resolved, persistent_root):
+            raise ExperimentOrchestrationError(
+                f"result reference {field} escapes DGKV_PERSISTENT_ROOT: {raw_path}"
+            )
+        if not resolved.is_file() or resolved.is_symlink():
+            raise ExperimentOrchestrationError(
+                f"result reference {field} is missing: {raw_path}"
+            )
+        references[field] = resolved
+    if payload.get("stage") == "aggregate":
+        for field in (
+            "summary",
+            "throughput_csv",
+            "memory_csv",
+            "profile_csv",
+            "numerical_error_csv",
+            "changed_examples",
+            "quality_mechanism_summary",
+        ):
+            path = references.get(field)
+            digest = payload.get(f"{field}_sha256")
+            if path is None or not isinstance(digest, str) or digest != sha256_file(path):
+                raise ExperimentOrchestrationError(
+                    f"aggregate result has an invalid checksum for {field}"
+                )
+
+
+def _validate_worker_payload(payload: Mapping[str, Any], spec: ProcessSpec) -> None:
+    """Check stage-owned fields before binding a result to a release."""
+    _require_equal(payload.get("stage"), spec.stage, f"worker result {spec.process_id}.stage")
+    if spec.mode is not None:
+        _require_equal(payload.get("mode"), spec.mode, f"worker result {spec.process_id}.mode")
+    elif payload.get("mode") is not None:
+        raise ExperimentOrchestrationError(
+            f"worker result {spec.process_id}.mode must be null for this process"
+        )
+    capacity = payload.get("token_capacity", payload.get("capacity"))
+    if spec.capacity is None:
+        _require_equal(capacity, None, f"worker result {spec.process_id}.capacity")
+    else:
+        if isinstance(capacity, bool) or not isinstance(capacity, int):
+            raise ExperimentOrchestrationError(
+                f"worker result {spec.process_id}.capacity must be an integer"
+            )
+        _require_equal(capacity, spec.capacity, f"worker result {spec.process_id}.capacity")
+    profile_cuda = payload.get("profile_cuda", False)
+    if not isinstance(profile_cuda, bool):
+        raise ExperimentOrchestrationError(
+            f"worker result {spec.process_id}.profile_cuda must be a boolean"
+        )
+    _require_equal(
+        profile_cuda, spec.profile_cuda, f"worker result {spec.process_id}.profile_cuda"
+    )
+
+
+def _result_envelope(
+    payload: Mapping[str, Any],
+    *,
+    spec: ProcessSpec,
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
+) -> dict[str, Any]:
+    _validate_worker_payload(payload, spec)
+    result = dict(payload)
+    result.update(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "process_id": spec.process_id,
+            "stage": spec.stage,
+            "mode": spec.mode,
+            "capacity": spec.capacity,
+            "profile_cuda": spec.profile_cuda,
+            "process_spec": _process_spec_payload(spec),
+            "release_identity": dict(release_identity),
+            "config_sha256": config_sha256,
+            "process_plan_sha256": process_plan_sha256,
+        }
+    )
+    return result
+
+
+def _validate_result_envelope(
+    payload: Mapping[str, Any],
+    *,
+    spec: ProcessSpec,
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
+) -> None:
+    for field, expected in {
+        "schema_version": SCHEMA_VERSION,
+        "process_id": spec.process_id,
+        "stage": spec.stage,
+        "mode": spec.mode,
+        "capacity": spec.capacity,
+        "profile_cuda": spec.profile_cuda,
+        "process_spec": _process_spec_payload(spec),
+        "release_identity": dict(release_identity),
+        "config_sha256": config_sha256,
+        "process_plan_sha256": process_plan_sha256,
+    }.items():
+        _require_equal(payload.get(field), expected, f"result {spec.process_id}.{field}")
+    _validate_worker_payload(payload, spec)
+
+
+def _record_complete(
+    spec: ProcessSpec,
+    *,
+    artifact_root: Path,
+    state: dict[str, Any],
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
+    recovered: bool = False,
+) -> None:
+    path = _result_path(artifact_root, spec)
+    if _has_symlink_component(path, artifact_root) or not path.is_file():
+        raise ExperimentOrchestrationError(f"{spec.process_id} produced no result.json")
+    payload = _read_json_object(path, f"result {spec.process_id}")
+    if payload.get("schema_version") == SCHEMA_VERSION and "process_id" in payload:
+        _validate_result_envelope(
+            payload,
+            spec=spec,
+            release_identity=release_identity,
+            config_sha256=config_sha256,
+            process_plan_sha256=process_plan_sha256,
+        )
+    else:
+        payload = _result_envelope(
+            payload,
+            spec=spec,
+            release_identity=release_identity,
+            config_sha256=config_sha256,
+            process_plan_sha256=process_plan_sha256,
+        )
+        atomic_write_json(path, payload)
+    _validate_result_references(artifact_root, payload)
+    record = state["processes"][spec.process_id]
+    record.update(
+        {
+            "status": "complete",
+            "result": str(path.relative_to(artifact_root)),
+            "result_sha256": sha256_file(path),
+        }
+    )
+    if recovered:
+        # The worker result was authenticated against the immutable process
+        # specification above.  A crash after its log closed but before the
+        # parent persisted the successful return code is recoverable; record
+        # the recovered success explicitly so aggregate treats it exactly like
+        # an uninterrupted worker completion.
+        record.update(
+            {
+                "returncode": 0,
+                "recovered_on_resume": True,
+                "recovered_at_utc": datetime.now(UTC).isoformat(),
+            }
+        )
+
+
+def _validate_complete_record(
+    spec: ProcessSpec,
+    *,
+    artifact_root: Path,
+    state: Mapping[str, Any],
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
+) -> None:
+    record = state["processes"][spec.process_id]
+    if record.get("status") != "complete":
+        raise ExperimentOrchestrationError(f"{spec.process_id} is not complete")
+    path = _result_path(artifact_root, spec)
+    _require_equal(
+        record.get("result"), str(path.relative_to(artifact_root)), f"state {spec.process_id}.result"
+    )
+    recorded_hash = record.get("result_sha256")
+    if not isinstance(recorded_hash, str) or not SHA256_PATTERN.fullmatch(recorded_hash):
+        raise ExperimentOrchestrationError(f"state {spec.process_id} has no valid result_sha256")
+    if _has_symlink_component(path, artifact_root) or not path.is_file():
+        raise ExperimentOrchestrationError(
+            f"resume state marks {spec.process_id} complete but its result is missing"
+        )
+    if sha256_file(path) != recorded_hash:
+        raise ExperimentOrchestrationError(f"result hash changed for {spec.process_id}")
+    payload = _read_json_object(path, f"result {spec.process_id}")
+    _validate_result_envelope(
+        payload,
+        spec=spec,
+        release_identity=release_identity,
+        config_sha256=config_sha256,
+        process_plan_sha256=process_plan_sha256,
+    )
+    _validate_result_references(artifact_root, payload)
+
+
+def _ensure_predecessors_complete(
+    spec: ProcessSpec,
+    *,
+    artifact_root: Path,
+    state: Mapping[str, Any],
+    plan_by_id: Mapping[str, ProcessSpec],
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
+    _seen: set[str] | None = None,
+) -> None:
+    seen = set() if _seen is None else _seen
+    if spec.process_id in seen:
+        raise ExperimentOrchestrationError(
+            f"canonical plan contains a dependency cycle at {spec.process_id}"
+        )
+    seen.add(spec.process_id)
+    for process_id in spec.depends_on:
+        predecessor = plan_by_id.get(process_id)
+        if predecessor is None:
+            raise ExperimentOrchestrationError(
+                f"canonical plan has an unknown predecessor for {spec.process_id}: {process_id}"
+            )
+        _validate_complete_record(
+            predecessor,
+            artifact_root=artifact_root,
+            state=state,
+            release_identity=release_identity,
+            config_sha256=config_sha256,
+            process_plan_sha256=process_plan_sha256,
+        )
+        _ensure_predecessors_complete(
+            predecessor,
+            artifact_root=artifact_root,
+            state=state,
+            plan_by_id=plan_by_id,
+            release_identity=release_identity,
+            config_sha256=config_sha256,
+            process_plan_sha256=process_plan_sha256,
+            _seen=seen,
+        )
+    seen.remove(spec.process_id)
+
+
+def _remove_stale_checksums(artifact_root: Path) -> None:
+    checksum_path = artifact_root / CHECKSUM_NAME
+    if checksum_path.exists():
+        if not checksum_path.is_file():
+            raise ExperimentOrchestrationError("SHA256SUMS exists but is not a regular file")
+        checksum_path.unlink()
 
 
 def _run_process(
@@ -169,6 +794,9 @@ def _run_process(
     config_path: Path,
     artifact_root: Path,
     state: dict[str, Any],
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
 ) -> None:
     process_root = artifact_root / "processes" / spec.process_id
     process_root.mkdir(parents=True, exist_ok=True)
@@ -191,6 +819,7 @@ def _run_process(
         command.extend(("--capacity", str(spec.capacity)))
     if spec.profile_cuda:
         command.append("--profile-cuda")
+    _remove_stale_checksums(artifact_root)
     record = state["processes"][spec.process_id]
     record.update(
         {
@@ -199,12 +828,13 @@ def _run_process(
             "command": command,
         }
     )
+    state["finalization"] = {"status": "pending"}
     atomic_write_json(artifact_root / "state.json", state)
     log_path = process_root / "process.log"
     with log_path.open("a", encoding="utf-8") as log:
         completed = subprocess.run(
             command,
-            cwd=Path(__file__).parents[3],
+            cwd=PROJECT_ROOT,
             env=os.environ.copy(),
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -219,11 +849,132 @@ def _run_process(
         raise ExperimentOrchestrationError(
             f"{spec.process_id} failed; inspect {log_path}"
         )
-    if not (process_root / "result.json").is_file():
-        raise ExperimentOrchestrationError(f"{spec.process_id} produced no result.json")
-    record["status"] = "complete"
-    record["result"] = str((process_root / "result.json").relative_to(artifact_root))
+    try:
+        _record_complete(
+            spec,
+            artifact_root=artifact_root,
+            state=state,
+            release_identity=release_identity,
+            config_sha256=config_sha256,
+            process_plan_sha256=process_plan_sha256,
+        )
+    except Exception:
+        record["status"] = "failed"
+        atomic_write_json(artifact_root / "state.json", state)
+        raise
     atomic_write_json(artifact_root / "state.json", state)
+
+
+def _permanent_artifact_paths(root: Path) -> list[Path]:
+    paths: list[Path] = []
+    for path in root.rglob("*"):
+        if _has_symlink_component(path, root):
+            raise ExperimentOrchestrationError(
+                f"permanent artifact is a symlink or escapes its root: {path}"
+            )
+        if not path.is_file() or path in {
+            root / CHECKSUM_NAME,
+            root / LOCK_NAME,
+        }:
+            continue
+        if not _is_path_within(path.resolve(), root):
+            raise ExperimentOrchestrationError(
+                f"permanent artifact escapes its root: {path}"
+            )
+        paths.append(path)
+    return paths
+
+
+def _verify_sha256sums(root: Path) -> None:
+    path = root / CHECKSUM_NAME
+    if _has_symlink_component(path, root):
+        raise ExperimentOrchestrationError("final artifact SHA256SUMS must not be a symlink")
+    if not path.is_file():
+        raise ExperimentOrchestrationError("final artifact is missing SHA256SUMS")
+    entries: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        digest, separator, relative = line.partition("  ")
+        if not separator or not SHA256_PATTERN.fullmatch(digest) or not relative:
+            raise ExperimentOrchestrationError("SHA256SUMS contains an invalid row")
+        if relative in entries:
+            raise ExperimentOrchestrationError("SHA256SUMS contains a duplicate path")
+        candidate = (root / relative).resolve()
+        if not _is_path_within(candidate, root) or not candidate.is_file():
+            raise ExperimentOrchestrationError("SHA256SUMS references a missing or unsafe path")
+        entries[relative] = digest
+    expected = {str(item.relative_to(root)) for item in _permanent_artifact_paths(root)}
+    if set(entries) != expected:
+        raise ExperimentOrchestrationError("SHA256SUMS does not cover exactly the permanent artifacts")
+    for relative, expected_digest in entries.items():
+        if sha256_file(root / relative) != expected_digest:
+            raise ExperimentOrchestrationError(f"SHA256SUMS mismatch: {relative}")
+
+
+def _finalize(
+    *,
+    artifact_root: Path,
+    state: dict[str, Any],
+    plan: tuple[ProcessSpec, ...],
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
+) -> None:
+    """Seal a complete root after every mutable log/state write is done."""
+    manifest = _read_json_object(artifact_root / "run_manifest.json", "run manifest")
+    _validate_manifest(
+        manifest,
+        plan=plan,
+        release_identity=release_identity,
+        config_sha256=config_sha256,
+        process_plan_sha256=process_plan_sha256,
+    )
+    _validate_config_snapshot(artifact_root, manifest, config_sha256=config_sha256)
+    for spec in plan:
+        _validate_complete_record(
+            spec,
+            artifact_root=artifact_root,
+            state=state,
+            release_identity=release_identity,
+            config_sha256=config_sha256,
+            process_plan_sha256=process_plan_sha256,
+        )
+    checksum_path = artifact_root / CHECKSUM_NAME
+    if state["finalization"].get("status") == "complete" and checksum_path.is_file():
+        _verify_sha256sums(artifact_root)
+        return
+    _remove_stale_checksums(artifact_root)
+    state["finalization"] = {
+        "status": "complete",
+        "completed_at_utc": datetime.now(UTC).isoformat(),
+        "sha256sums": CHECKSUM_NAME,
+    }
+    # Deliberately the final mutable artifact before checksumming.
+    atomic_write_json(artifact_root / "state.json", state)
+    write_sha256sums(artifact_root, _permanent_artifact_paths(artifact_root))
+    _verify_sha256sums(artifact_root)
+
+
+def _new_manifest(
+    *,
+    config_path: Path,
+    plan: tuple[ProcessSpec, ...],
+    release_identity: Mapping[str, str],
+    config_sha256: str,
+    process_plan_sha256: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "experiment": EXPERIMENT_NAME,
+        "created_at_utc": datetime.now(UTC).isoformat(),
+        "release_identity": dict(release_identity),
+        "config": str(config_path),
+        "config_sha256": config_sha256,
+        "config_snapshot": CONFIG_SNAPSHOT_NAME,
+        "config_snapshot_sha256": config_sha256,
+        "process_plan_sha256": process_plan_sha256,
+        "process_plan": _plan_payload(plan),
+        "automatic_runpod_actions": False,
+    }
 
 
 def run_experiment(
@@ -233,64 +984,148 @@ def run_experiment(
     resume: bool = False,
     selected_stages: set[str] | None = None,
 ) -> Path:
-    """Run every selected stage, preserving an atomic resume state."""
+    """Run selected stages only after immutable provenance checks pass."""
     config_path = Path(config_path).resolve()
     plan = build_process_plan(config_path)
-    image, commit = _validated_release_identity()
+    plan_by_id = {spec.process_id: spec for spec in plan}
+    known_stages = {spec.stage for spec in plan}
+    if selected_stages is not None and not selected_stages.issubset(known_stages):
+        raise ExperimentOrchestrationError("selected stages are not in the canonical process plan")
+    release_identity = _validated_release_identity()
+    config_sha256 = sha256_file(config_path)
+    process_plan_sha256 = _plan_sha256(plan)
     root = artifact_root.resolve() if artifact_root is not None else _new_artifact_root()
     root = _artifact_root(str(root))
-    if root.exists() and not resume:
-        raise ExperimentOrchestrationError(f"refusing to overwrite existing artifact root: {root}")
-    root.mkdir(parents=True, exist_ok=True)
-    state_path = root / "state.json"
-    state = _load_state(state_path, plan)
     manifest_path = root / "run_manifest.json"
-    if not manifest_path.exists():
-        atomic_write_json(
-            manifest_path,
-            {
-                "schema_version": 1,
-                "experiment": "h100_fp8_int4",
-                "created_at_utc": datetime.now(UTC).isoformat(),
-                "image_reference": image,
-                "source_commit": commit,
-                "config": str(config_path),
-                "process_plan": [asdict(spec) for spec in plan],
-                "automatic_runpod_actions": False,
-            },
-        )
-    for spec in plan:
-        if selected_stages is not None and spec.stage not in selected_stages:
-            continue
-        record = state["processes"][spec.process_id]
-        process_result = root / "processes" / spec.process_id / "result.json"
-        if record["status"] == "complete":
-            result = root / str(record.get("result", ""))
-            if result.is_file():
-                continue
+    state_path = root / "state.json"
+    if resume:
+        if not root.is_dir():
+            raise ExperimentOrchestrationError("cannot resume a missing artifact root")
+    else:
+        try:
+            root.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as error:
             raise ExperimentOrchestrationError(
-                f"resume state marks {spec.process_id} complete but its result is missing"
-            )
-        if resume and process_result.is_file():
-            import json
+                f"refusing to overwrite existing artifact root: {root}"
+            ) from error
 
-            payload = json.loads(process_result.read_text(encoding="utf-8"))
-            if payload.get("stage") != spec.stage or (
-                spec.mode is not None and payload.get("mode") != spec.mode
-            ):
+    with _artifact_lock(root):
+        if resume:
+            if not manifest_path.is_file() or not state_path.is_file():
                 raise ExperimentOrchestrationError(
-                    f"existing result does not match {spec.process_id}"
+                    "resume requires a complete schema-v2 run_manifest.json and state.json"
                 )
-            record.update(
-                {
-                    "status": "complete",
-                    "result": str(process_result.relative_to(root)),
-                    "recovered_on_resume": True,
-                }
+            manifest = _read_json_object(manifest_path, "run manifest")
+            _validate_manifest(
+                manifest,
+                plan=plan,
+                release_identity=release_identity,
+                config_sha256=config_sha256,
+                process_plan_sha256=process_plan_sha256,
+            )
+            _validate_config_snapshot(root, manifest, config_sha256=config_sha256)
+            state = _load_state(
+                state_path,
+                plan,
+                release_identity=release_identity,
+                config_sha256=config_sha256,
+                process_plan_sha256=process_plan_sha256,
+            )
+        else:
+            _write_config_snapshot(
+                config_path,
+                root,
+                config_sha256=config_sha256,
+            )
+            atomic_write_json(
+                manifest_path,
+                _new_manifest(
+                    config_path=config_path,
+                    plan=plan,
+                    release_identity=release_identity,
+                    config_sha256=config_sha256,
+                    process_plan_sha256=process_plan_sha256,
+                ),
+            )
+            state = _initial_state(
+                plan,
+                release_identity=release_identity,
+                config_sha256=config_sha256,
+                process_plan_sha256=process_plan_sha256,
             )
             atomic_write_json(state_path, state)
-            continue
-        _run_process(spec, config_path=config_path, artifact_root=root, state=state)
+
+        # A worker must consume the immutable local copy, never a config file
+        # that could be modified outside the artifact root while the run is in
+        # progress.  The source path is used only for the initial identity
+        # comparison above.
+        worker_config_path = root / CONFIG_SNAPSHOT_NAME
+
+        for spec in plan:
+            if selected_stages is not None and spec.stage not in selected_stages:
+                continue
+            record = state["processes"][spec.process_id]
+            if record["status"] == "complete":
+                _validate_complete_record(
+                    spec,
+                    artifact_root=root,
+                    state=state,
+                    release_identity=release_identity,
+                    config_sha256=config_sha256,
+                    process_plan_sha256=process_plan_sha256,
+                )
+                continue
+            _ensure_predecessors_complete(
+                spec,
+                artifact_root=root,
+                state=state,
+                plan_by_id=plan_by_id,
+                release_identity=release_identity,
+                config_sha256=config_sha256,
+                process_plan_sha256=process_plan_sha256,
+            )
+            process_result = _result_path(root, spec)
+            if resume and process_result.is_file():
+                if state["processes"][spec.process_id].get("status") != "running":
+                    raise ExperimentOrchestrationError(
+                        f"orphan result.json for {spec.process_id} cannot be bound to this release"
+                    )
+                _record_complete(
+                    spec,
+                    artifact_root=root,
+                    state=state,
+                    release_identity=release_identity,
+                    config_sha256=config_sha256,
+                    process_plan_sha256=process_plan_sha256,
+                    recovered=True,
+                )
+                atomic_write_json(state_path, state)
+                continue
+            if record["status"] in {"running", "failed"}:
+                record["status"] = "pending"
+                record["resumed_after_interruption"] = True
+                atomic_write_json(state_path, state)
+            _run_process(
+                spec,
+                config_path=worker_config_path,
+                artifact_root=root,
+                state=state,
+                release_identity=release_identity,
+                config_sha256=config_sha256,
+                process_plan_sha256=process_plan_sha256,
+            )
+
+        if selected_stages is None or "aggregate" in selected_stages:
+            aggregate = next(spec for spec in plan if spec.stage == "aggregate")
+            if state["processes"][aggregate.process_id]["status"] == "complete":
+                _finalize(
+                    artifact_root=root,
+                    state=state,
+                    plan=plan,
+                    release_identity=release_identity,
+                    config_sha256=config_sha256,
+                    process_plan_sha256=process_plan_sha256,
+                )
     return root
 
 

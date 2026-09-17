@@ -18,6 +18,16 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.7"
+          python-version: "3.11"
+      - name: Validate the committed source before image construction
+        run: |
+          set -Eeuo pipefail
+          uv sync --locked --extra dev --extra notebook --extra h100
+          uv run ruff check .
+          uv run pytest
       - name: Release ephemeral runner disk
         run: |
           set -Eeuo pipefail
@@ -31,40 +41,98 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
-        id: build
-        with:
-          context: .
-          file: docker/h100-fp8-int4.Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ env.IMAGE_NAME }}:h100-fp8-int4-${{ github.sha }}
-          build-args: DGKV_SOURCE_COMMIT=${{ github.sha }}
-      - name: Record immutable digest
-        env:
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+      - name: Build a local candidate without publishing it
         run: |
           set -Eeuo pipefail
-          printf '{"image":"%s","commit":"%s","digest":"%s","target_cuda_architecture":"sm_90","experiment":"h100_fp8_int4"}\n' \
-            "${IMAGE_NAME}" "${GITHUB_SHA}" "${IMAGE_DIGEST}" > h100-int4-image-digest.json
-      - name: Validate installed contracts without a GPU
-        env:
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          docker build --platform linux/amd64 \
+            --file docker/h100-fp8-int4.Dockerfile \
+            --tag dgkv-h100-int4-validate:${{ github.sha }} \
+            --build-arg DGKV_SOURCE_COMMIT=${{ github.sha }} .
+      - name: Validate the installed candidate without a GPU
         run: |
           set -Eeuo pipefail
-          docker pull "${IMAGE_NAME}@${IMAGE_DIGEST}"
-          docker run --rm --entrypoint python3 "${IMAGE_NAME}@${IMAGE_DIGEST}" -c '
+          docker run --rm --entrypoint python3 dgkv-h100-int4-validate:${{ github.sha }} -c '
           from importlib.metadata import entry_points, version
-          import torch
-          from vllm.model_executor.models import diffusion_gemma
+          from typing import get_args
+          import datasets, inspect, pyarrow, torch
+          from dgkv.int4_runtime.vllm_plugin import register
+          from vllm.config.cache import CacheDType
+          from vllm.model_executor.models import diffusion_gemma, gemma4
+          from vllm.utils import torch_utils
+          from vllm.v1 import kv_cache_interface
+          from vllm.v1.worker.gpu import model_runner
           assert version("vllm") == "0.24.0"
           assert str(torch.__version__) == "2.11.0+cu130"
           assert str(torch.version.cuda) == "13.0"
           assert open("/opt/dgkv/SOURCE_COMMIT", encoding="utf-8").read().strip() == "${{ github.sha }}"
           assert diffusion_gemma.DGKV_V1_TEST_TELEMETRY_SCHEMA == 1
+          assert "dgkv_int4_canvas256" in get_args(CacheDType)
+          assert hasattr(diffusion_gemma.DiffusionGemmaRequestStates, "initialize_dgkv_int4_metadata")
+          assert "dgkv_runtime_counters" in inspect.getsource(gemma4.Gemma4Attention)
+          assert torch_utils.STR_DTYPE_TO_TORCH_DTYPE["dgkv_int4_canvas256"]
+          assert kv_cache_interface.get_kv_quant_mode("dgkv_int4_canvas256").name == "DGKV_INT4_CANVAS256"
+          assert "begin_dgkv_v1_step" in inspect.getsource(model_runner.GPUModelRunner)
           plugins = {item.name: item.value for item in entry_points(group="vllm.general_plugins")}
           assert plugins["dgkv_int4"] == "dgkv.int4_runtime.vllm_plugin:register"
+          register()
+          assert datasets.__version__ and pyarrow.__version__
           '
+          docker run --rm --entrypoint python3 dgkv-h100-int4-validate:${{ github.sha }} -m pip check
+          docker run --rm --entrypoint python3 dgkv-h100-int4-validate:${{ github.sha }} \
+            -m dgkv.int4_runtime.input_stage --help
+          docker run --rm --entrypoint python3 dgkv-h100-int4-validate:${{ github.sha }} \
+            -m dgkv.int4_runtime.experiment --help
+          docker run --rm --entrypoint python3 dgkv-h100-int4-validate:${{ github.sha }} \
+            -m dgkv.int4_runtime.experiment_worker --help
+          # The default entrypoint may only start SSH and exec this harmless
+          # command; it must not construct an engine or begin inference.
+          docker run --rm dgkv-h100-int4-validate:${{ github.sha }} true
+      - name: Publish the validated release image
+        id: publish
+        run: |
+          set -Eeuo pipefail
+          IMAGE_TAG="${IMAGE_NAME}:h100-fp8-int4-${GITHUB_SHA}"
+          docker tag "dgkv-h100-int4-validate:${GITHUB_SHA}" "${IMAGE_TAG}"
+          docker push "${IMAGE_TAG}"
+          DIGEST="$(docker buildx imagetools inspect "${IMAGE_TAG}" --format '{{.Manifest.Digest}}')"
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "${DIGEST}" >> "${GITHUB_OUTPUT}"
+      - name: Revalidate the published immutable digest
+        env:
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+          IMAGE_REF="${IMAGE_NAME}@${IMAGE_DIGEST}"
+          docker pull "${IMAGE_REF}"
+          docker run --rm --entrypoint python3 "${IMAGE_REF}" -c '
+          from importlib.metadata import version
+          from typing import get_args
+          import datasets, inspect, pyarrow
+          from dgkv.int4_runtime.vllm_plugin import register
+          from vllm.config.cache import CacheDType
+          from vllm.model_executor.models import diffusion_gemma, gemma4
+          from vllm.utils import torch_utils
+          from vllm.v1 import kv_cache_interface
+          from vllm.v1.worker.gpu import model_runner
+          assert version("vllm") == "0.24.0"
+          assert open("/opt/dgkv/SOURCE_COMMIT", encoding="utf-8").read().strip() == "${{ github.sha }}"
+          assert "dgkv_int4_canvas256" in get_args(CacheDType)
+          assert hasattr(diffusion_gemma.DiffusionGemmaRequestStates, "initialize_dgkv_int4_metadata")
+          assert "dgkv_runtime_counters" in inspect.getsource(gemma4.Gemma4Attention)
+          assert torch_utils.STR_DTYPE_TO_TORCH_DTYPE["dgkv_int4_canvas256"]
+          assert kv_cache_interface.get_kv_quant_mode("dgkv_int4_canvas256").name == "DGKV_INT4_CANVAS256"
+          assert "begin_dgkv_v1_step" in inspect.getsource(model_runner.GPUModelRunner)
+          assert datasets.__version__ and pyarrow.__version__
+          register()
+          '
+          docker run --rm --entrypoint python3 "${IMAGE_REF}" -m pip check
+      - name: Record immutable digest
+        env:
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+          printf '{"image":"%s","commit":"%s","digest":"%s","target_cuda_architecture":"sm_90","experiment":"h100_fp8_int4"}\n' \
+            "${IMAGE_NAME}" "${GITHUB_SHA}" "${IMAGE_DIGEST}" > h100-int4-image-digest.json
       - uses: actions/upload-artifact@v4
         with:
           name: h100-int4-image-digest-${{ github.sha }}

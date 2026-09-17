@@ -51,8 +51,12 @@ _SCALE_BANK_LOGICAL_BYTES = 2
 _WHOLE_CACHE_F16_MATERIALIZATIONS = 3
 _WHOLE_CACHE_F16_BYTES = 4
 _F16_SHADOW_ALLOCATED_BYTES = 5
+_ATTENTION_FALLBACKS = 6
+_COMMITTED_GROUP_REWRITES = 8
+_INVALID_NIBBLE_CODES = 9
 _CURRENT_FA4_CALLS = 10
 _CAUSAL_GROUP_WRITES = 11
+_RUNTIME_COUNTER_COUNT = 12
 
 
 class DGKVBackendError(RuntimeError):
@@ -72,8 +76,10 @@ class DGKVInt4Metadata(AttentionMetadata):
     num_actual_tokens: int
     max_query_len: int
     max_seq_len: int
+    # This value is used only by the validation branch to size its explicit
+    # materialization.  It comes from vLLM's scheduler metadata, never from a
+    # host-side mirror of ``dgkv_committed_tokens``.
     prefix_len_cpu: int
-    encoder_seq_lens: torch.Tensor | None = None
 
 
 class DGKVInt4MetadataBuilder(AttentionMetadataBuilder[DGKVInt4Metadata]):
@@ -100,14 +106,11 @@ class DGKVInt4MetadataBuilder(AttentionMetadataBuilder[DGKVInt4Metadata]):
         if not isinstance(metadata.causal, torch.Tensor) or metadata.causal.numel() != 1:
             raise DGKVBackendError("INT4_CANVAS256 requires one GPU causal flag")
         query_len = int(metadata.query_start_loc_cpu[1] - metadata.query_start_loc_cpu[0])
-        if metadata.encoder_seq_lens_cpu is not None:
-            prefix_len = int(metadata.encoder_seq_lens_cpu[0])
-        elif metadata.seq_lens_cpu_upper_bound is not None:
-            seq_len = int(metadata.seq_lens_cpu_upper_bound[0])
-            prefix_len = seq_len - query_len
-        else:
+        if metadata.seq_lens_cpu_upper_bound is None:
             raise DGKVBackendError("INT4_CANVAS256 requires sequence lengths")
-        if query_len <= 0 or prefix_len < 0:
+        seq_len = int(metadata.seq_lens_cpu_upper_bound[0])
+        prefix_len = seq_len - query_len
+        if query_len <= 0 or prefix_len < 0 or prefix_len > metadata.max_seq_len:
             raise DGKVBackendError("scheduler produced invalid query/prefix lengths")
         return DGKVInt4Metadata(
             seq_lens=metadata.seq_lens,
@@ -120,7 +123,6 @@ class DGKVInt4MetadataBuilder(AttentionMetadataBuilder[DGKVInt4Metadata]):
             max_query_len=metadata.max_query_len,
             max_seq_len=metadata.max_seq_len,
             prefix_len_cpu=prefix_len,
-            encoder_seq_lens=metadata.encoder_seq_lens,
         )
 
 
@@ -300,8 +302,17 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             persistent=False,
         )
 
+    @staticmethod
+    def _fail_attention(layer: AttentionLayer, message: str, error: Exception | None = None) -> None:
+        """Record a forbidden alternate-attention condition, then fail closed."""
+        layer.dgkv_runtime_counters[_ATTENTION_FALLBACKS].add_(1)
+        if error is None:
+            raise DGKVBackendError(message)
+        raise DGKVBackendError(message) from error
+
     def _current_attention(
         self,
+        layer: AttentionLayer,
         query: torch.Tensor,
         current_key: torch.Tensor,
         value: torch.Tensor,
@@ -311,23 +322,26 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         window = [-1, -1]
         if self.sliding_window is not None:
             window = [self.sliding_window - 1, self.sliding_window - 1]
-        result, lse = flash_attn_varlen_func(
-            q=query,
-            k=current_key,
-            v=value,
-            out=output,
-            cu_seqlens_q=metadata.query_start_loc,
-            cu_seqlens_k=metadata.query_start_loc,
-            max_seqlen_q=metadata.max_query_len,
-            max_seqlen_k=metadata.max_query_len,
-            softmax_scale=self.scale,
-            causal=False,
-            dynamic_causal=metadata.causal,
-            window_size=window,
-            softcap=self.logits_soft_cap,
-            return_softmax_lse=True,
-            fa_version=self.fa_version,
-        )
+        try:
+            result, lse = flash_attn_varlen_func(
+                q=query,
+                k=current_key,
+                v=value,
+                out=output,
+                cu_seqlens_q=metadata.query_start_loc,
+                cu_seqlens_k=metadata.query_start_loc,
+                max_seqlen_q=metadata.max_query_len,
+                max_seqlen_k=metadata.max_query_len,
+                softmax_scale=self.scale,
+                causal=False,
+                dynamic_causal=metadata.causal,
+                window_size=window,
+                softcap=self.logits_soft_cap,
+                return_softmax_lse=True,
+                fa_version=self.fa_version,
+            )
+        except Exception as error:
+            self._fail_attention(layer, "FA4 current-token attention failed; no fallback is allowed", error)
         if result.data_ptr() != output.data_ptr():
             output.copy_(result)
         return lse
@@ -369,23 +383,30 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         prefix_causal = torch.zeros(
             metadata.query_start_loc.shape[0] - 1, dtype=torch.bool, device=query.device
         )
-        result, lse = flash_attn_varlen_func(
-            q=query,
-            k=key_f16,
-            v=value_f16,
-            out=prefix_output,
-            cu_seqlens_q=metadata.query_start_loc,
-            cu_seqlens_k=prefix_start,
-            max_seqlen_q=metadata.max_query_len,
-            max_seqlen_k=metadata.prefix_len_cpu,
-            softmax_scale=self.scale,
-            causal=False,
-            dynamic_causal=prefix_causal,
-            window_size=window,
-            softcap=self.logits_soft_cap,
-            return_softmax_lse=True,
-            fa_version=self.fa_version,
-        )
+        try:
+            result, lse = flash_attn_varlen_func(
+                q=query,
+                k=key_f16,
+                v=value_f16,
+                out=prefix_output,
+                cu_seqlens_q=metadata.query_start_loc,
+                cu_seqlens_k=prefix_start,
+                max_seqlen_q=metadata.max_query_len,
+                max_seqlen_k=metadata.prefix_len_cpu,
+                softmax_scale=self.scale,
+                causal=False,
+                dynamic_causal=prefix_causal,
+                window_size=window,
+                softcap=self.logits_soft_cap,
+                return_softmax_lse=True,
+                fa_version=self.fa_version,
+            )
+        except Exception as error:
+            self._fail_attention(
+                layer,
+                "FA4 validation-prefix attention failed; no fallback is allowed",
+                error,
+            )
         if result.data_ptr() != prefix_output.data_ptr():
             prefix_output.copy_(result)
         return lse
@@ -403,18 +424,18 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if output_scale is not None or output_block_scale is not None:
-            raise DGKVBackendError("fused output quantization is not supported")
+            self._fail_attention(layer, "fused output quantization is not supported")
         if attn_metadata is None:
-            return output.zero_()
+            self._fail_attention(layer, "INT4 attention metadata is required; no fallback is allowed")
         count = attn_metadata.num_actual_tokens
         query = query[:count]
         key = key[:count]
         value = value[:count]
         output_view = output[:count]
         if query.dtype != torch.float16 or key.dtype != torch.float16 or value.dtype != torch.float16:
-            raise DGKVBackendError("Q, K, and V must all be float16")
+            self._fail_attention(layer, "Q, K, and V must all be float16")
         if kv_cache.dtype != torch.uint8 or kv_cache.ndim != 5:
-            raise DGKVBackendError("paged payload must be a five-dimensional uint8 tensor")
+            self._fail_attention(layer, "paged payload must be a five-dimensional uint8 tensor")
         self._ensure_validation_shadow(layer)
         layer.dgkv_runtime_counters[_CURRENT_FA4_CALLS].add_(1)
         if self.mode == CACHE_MODE_VALIDATE:
@@ -434,6 +455,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         )
         current_output = torch.empty_like(query)
         current_lse = self._current_attention(
+            layer,
             query,
             current_key,
             value,
@@ -458,15 +480,13 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                     prefix_output,
                 )
             else:
-                if attn_metadata.encoder_seq_lens is not None:
-                    prefix_len = attn_metadata.encoder_seq_lens[0]
-                else:
-                    prefix_len = attn_metadata.seq_lens[0] - (
-                        attn_metadata.query_start_loc[1]
-                        - attn_metadata.query_start_loc[0]
-                    )
-                has_prefix = (prefix_len > 0).to(torch.int64)
+                # The packed reader owns its prefix length.  Do not derive it
+                # from a scheduler CPU mirror: the committed-token buffer is
+                # updated by the GPU commit kernel and is the sole direct-read
+                # source of truth.
                 slot = layer.dgkv_request_slots[0]
+                prefix_len = layer.dgkv_committed_tokens[slot]
+                has_prefix = (prefix_len > 0).to(torch.int64)
                 committed_groups = layer.dgkv_group_count[slot].to(torch.int64)
                 layer.dgkv_runtime_counters[_PACKED_ATTENTION_CALLS].add_(
                     has_prefix
@@ -485,17 +505,25 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                     * self.head_size
                     * 2
                 )
-                direct_prefix_attention(
-                    layer,
-                    attn_metadata,
-                    query,
-                    kv_cache,
-                    prefix_output,
-                    prefix_lse,
-                    scale=self.scale,
-                    sliding_window=self.sliding_window,
-                    logits_soft_cap=self.logits_soft_cap,
-                )
+                try:
+                    direct_prefix_attention(
+                        layer,
+                        attn_metadata,
+                        query,
+                        kv_cache,
+                        prefix_output,
+                        prefix_lse,
+                        scale=self.scale,
+                        sliding_window=self.sliding_window,
+                        logits_soft_cap=self.logits_soft_cap,
+                        prefix_len_cpu=attn_metadata.prefix_len_cpu,
+                    )
+                except Exception as error:
+                    self._fail_attention(
+                        layer,
+                        "packed INT4 prefix attention failed; no fallback is allowed",
+                        error,
+                    )
             merge_attn_states(
                 output_view,
                 prefix_output,

@@ -35,12 +35,18 @@ def test_int4_vllm_patch_does_not_claim_missing_attention_implementation() -> No
 
 def test_eos_patch_limits_causal_write_before_attention_metadata_is_built() -> None:
     patch = EOS_PATCH.read_text(encoding="utf-8")
+    added_lines = "\n".join(
+        line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")
+    )
 
     assert "input_batch.num_draft_tokens > 0" in patch
     assert "inside_query" in patch
     assert "(canvas == 1) | (canvas == 106) | (canvas == 50)" in patch
     assert "dgkv_pending_valid_tokens" in patch
     assert "seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound" in patch
-    assert "_dgkv_committed_tokens_cpu" in patch
-    assert "model_specific_attn_metadata=self if self._dgkv_int4_enabled else None" in patch
-    assert "get_extra_common_attn_kwargs" in patch
+    assert "GPU-resident" in added_lines
+    assert "scheduler or sampler CPU mirror" in added_lines
+    assert "_dgkv_committed_tokens_cpu" not in added_lines
+    assert ".cpu().numpy()" not in added_lines
+    assert "committed_group_rewrites" in added_lines
+    assert "invalid_nibble_codes" in added_lines

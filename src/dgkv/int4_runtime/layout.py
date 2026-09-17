@@ -135,8 +135,10 @@ class DGKVRequestMetadataSpec:
             group_i32_fields * 4 + group_u8_fields
         )
         token_bytes = self.request_slots * self.max_model_len * token_i32_fields * 4
-        # group_count, request_valid, and the scheduler-row to request-slot map
-        request_bytes = self.request_slots * (4 + 1 + 4)
+        # group_count, committed_tokens, request_valid, and the scheduler-row
+        # to request-slot map. ``committed_tokens`` is a persistent GPU input
+        # to the packed reader, so it is part of the exact logical contract.
+        request_bytes = self.request_slots * (4 + 4 + 1 + 4)
         return group_bytes + token_bytes + request_bytes
 
     @property

@@ -48,11 +48,19 @@ def test_payload_and_scale_shapes_match_the_gpu_contract() -> None:
 def test_request_metadata_includes_read_fields_and_layer_commit_mask() -> None:
     spec = DGKVRequestMetadataSpec(request_slots=1, max_groups=20, max_model_len=5120)
 
-    persistent = 20 * (4 + 4 + 1) + 5120 * (4 + 4) + 4 + 1 + 4
+    persistent = 20 * (4 + 4 + 1) + 5120 * (4 + 4) + 4 + 4 + 1 + 4
     writer = 20 * 4 + 3 * 4
     assert spec.persistent_nbytes == persistent
     assert spec.writer_control_nbytes == writer
     assert spec.total_nbytes == persistent + writer
+
+
+def test_metadata_contract_counts_gpu_committed_prefix_and_request_slot() -> None:
+    spec = DGKVRequestMetadataSpec(request_slots=1, max_groups=4, max_model_len=1024)
+
+    # The final 4-byte fields are dgkv_committed_tokens and the GPU
+    # scheduler-row-to-request-slot map; neither may be silently omitted.
+    assert spec.persistent_nbytes == 4 * (4 + 4 + 1) + 1024 * (4 + 4) + (4 + 4 + 1 + 4)
 
 
 def test_noncontiguous_block_table_resolves_physical_page_and_offset() -> None:

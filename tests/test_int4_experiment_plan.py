@@ -69,6 +69,16 @@ def test_numerical_error_artifact_contains_reconstruction_and_attention_metrics(
     assert '"results" / "numerical_error.csv"' in worker_source
 
 
+def test_h100_kernel_gate_covers_full_capacity_noncontiguous_eos_and_slot_reuse() -> None:
+    validation_source = GPU_VALIDATION.read_text(encoding="utf-8")
+
+    assert "5120" in validation_source
+    assert "noncontiguous_physical_blocks_checked" in validation_source
+    assert "eos_intra_canvas" in validation_source
+    assert "sequential_slot_reuse" in validation_source
+    assert "mechanism_cases" in validation_source
+
+
 def test_generation_resume_preserves_numbered_telemetry_attempts() -> None:
     source = WORKER.read_text(encoding="utf-8")
 

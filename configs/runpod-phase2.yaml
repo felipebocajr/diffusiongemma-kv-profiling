@@ -1,4 +1,5 @@
 phase: prepared_not_provisioned
+experiment_scope: legacy_a100_q8_preliminary_not_for_h100_fp8_int4
 requires_explicit_authorization: true
 
 compute:

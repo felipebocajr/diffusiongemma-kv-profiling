@@ -132,10 +132,10 @@ class H100INT4Config:
                 },
             },
         }
-        if mode in (CACHE_MODE_DIRECT, CACHE_MODE_VALIDATE):
-            # Custom INT4 runtime uses dynamic canvas-group tracking and Triton
-            # kernels that execute eagerly without CUDA graph capture overhead.
-            kwargs["enforce_eager"] = True
+        # The formal F16/INT4 comparison must use one graph policy.  The
+        # packed runtime cannot be CUDA-graph captured, so force all three
+        # modes eagerly instead of attributing graph replay to the cache type.
+        kwargs["enforce_eager"] = True
         return kwargs
 
 
@@ -163,6 +163,7 @@ def load_h100_int4_config(path: Path) -> H100INT4Config:
     quality = _mapping(raw.get("quality"), "quality")
     validation = _mapping(raw.get("validation"), "validation")
     measurement = _mapping(raw.get("measurement"), "measurement")
+    storage = _mapping(raw.get("storage"), "storage")
     checks = (
         (model.get("source_repository"), FP8_SOURCE_REPOSITORY, "model.source_repository"),
         (
@@ -188,7 +189,8 @@ def load_h100_int4_config(path: Path) -> H100INT4Config:
         (runtime.get("enable_prefix_caching"), False, "runtime.enable_prefix_caching"),
         (runtime.get("enable_chunked_prefill"), False, "runtime.enable_chunked_prefill"),
         (runtime.get("allow_preemption"), False, "runtime.allow_preemption"),
-        (runtime.get("denoise_cuda_graph_replay"), True, "runtime.denoise_cuda_graph_replay"),
+        (runtime.get("enforce_eager"), True, "runtime.enforce_eager"),
+        (runtime.get("denoise_cuda_graph_replay"), False, "runtime.denoise_cuda_graph_replay"),
         (attention.get("baseline_backend"), "FLASH_ATTN", "attention.baseline_backend"),
         (attention.get("flash_attn_version"), 4, "attention.flash_attn_version"),
         (attention.get("int4_backend"), "CUSTOM", "attention.int4_backend"),
@@ -232,6 +234,14 @@ def load_h100_int4_config(path: Path) -> H100INT4Config:
         (validation.get("reject_nan_or_inf"), True, "validation.reject_nan_or_inf"),
         (validation.get("required_layer_indices"), [14, 29], "validation.required_layer_indices"),
         (validation.get("required_kv_head"), 0, "validation.required_kv_head"),
+        (storage.get("persistent_root"), "/workspace/dgkv-data", "storage.persistent_root"),
+        (storage.get("hf_home"), "/workspace/dgkv-data/hf", "storage.hf_home"),
+        (storage.get("artifact_root"), "/workspace/dgkv-data/artifacts", "storage.artifact_root"),
+        (
+            storage.get("model_dataset_and_result_location"),
+            "network_volume",
+            "storage.model_dataset_and_result_location",
+        ),
     )
     for actual, expected, field in checks:
         _exact(actual, expected, field)

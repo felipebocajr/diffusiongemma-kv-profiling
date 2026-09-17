@@ -36,6 +36,7 @@ index 91dd5e6..a039d62 100644
 +        self.profile_cuda = profile_cuda
 +        self._active: dict[str, dict[str, Any]] = {}
 +        self._events: dict[str, list[dict[str, Any]]] = {}
++        self._request_wall_started: dict[str, float] = {}
 +
 +    @classmethod
 +    def from_environment(cls) -> _DgkvV1Telemetry | None:
@@ -46,6 +47,21 @@ index 91dd5e6..a039d62 100644
 +            Path(raw_path),
 +            os.environ.get("DGKV_V1_TELEMETRY_PROFILE", "0") == "1",
 +        )
++
++    def begin_request(self, req_id: str) -> None:
++        if req_id in self._request_wall_started:
++            raise RuntimeError(f"dgkv telemetry already has an active request for {req_id}")
++        self._request_wall_started[req_id] = time.perf_counter()
++
++    def mark_request_terminal(self, req_id: str) -> float:
++        """End the measured request before diagnostics/readbacks and artifact I/O."""
++        started = self._request_wall_started.pop(req_id, None)
++        if started is None:
++            raise RuntimeError(f"dgkv telemetry has no active request for {req_id}")
++        elapsed = time.perf_counter() - started
++        if elapsed <= 0:
++            raise RuntimeError(f"dgkv telemetry request timing is not positive for {req_id}")
++        return elapsed
 +
 +    def begin_step(self, req_id: str) -> None:
 +        if req_id in self._active:
@@ -73,7 +89,10 @@ index 91dd5e6..a039d62 100644
 +        req_id: str,
 +        phase_codes: list[int],
 +        counters: dict[str, int],
++        request_wall_seconds: float,
 +    ) -> None:
++        if request_wall_seconds <= 0:
++            raise RuntimeError("dgkv telemetry request wall time must be positive")
 +        if req_id in self._active:
 +            raise RuntimeError(f"dgkv telemetry request {req_id} ended with an active step")
 +        events = self._events.pop(req_id, [])
@@ -108,6 +127,9 @@ index 91dd5e6..a039d62 100644
 +            "prefill_wall_seconds": wall_seconds["prefill"],
 +            "denoise_wall_seconds": wall_seconds["denoise"],
 +            "causal_append_wall_seconds": wall_seconds["causal_append"],
++            # The terminal timestamp is captured before GPU counter readbacks,
++            # CUDA synchronization for profiles, and JSONL/fsync telemetry I/O.
++            "request_wall_seconds": request_wall_seconds,
 +            "profile_cuda": self.profile_cuda,
 +        }
 +        if self.profile_cuda:
@@ -175,9 +197,10 @@ index 91dd5e6..a039d62 100644
          # so FULL CUDA graph replay sees the latest values.
 @@ -860,6 +1000,12 @@ class DiffusionGemmaModelState(ModelState):
      def add_request(self, req_index: int, new_req_data: Any) -> None:
-         self._req_id_to_index[new_req_data.req_id] = req_index
-         self.diffusion_states.add_request(req_index)
+        self._req_id_to_index[new_req_data.req_id] = req_index
+        self.diffusion_states.add_request(req_index)
 +        if self._dgkv_v1_telemetry is not None:
++            self._dgkv_v1_telemetry.begin_request(new_req_data.req_id)
 +            self._dgkv_v1_event_counts[req_index] = 0
 +            self._dgkv_v1_phase_codes[req_index].fill_(-1)
 +            self._dgkv_v1_denoising_forwards[req_index] = 0
@@ -188,9 +211,10 @@ index 91dd5e6..a039d62 100644
              self.diffusion_states.prompt_len[req_index] = prompt_len
 @@ -867,8 +1013,73 @@ class DiffusionGemmaModelState(ModelState):
      def remove_request(self, req_id: str) -> None:
-         idx = self._req_id_to_index.pop(req_id, None)
-         if idx is not None:
+        idx = self._req_id_to_index.pop(req_id, None)
+        if idx is not None:
 +            if self._dgkv_v1_telemetry is not None:
++                request_wall_seconds = self._dgkv_v1_telemetry.mark_request_terminal(req_id)
 +                event_count = int(self._dgkv_v1_event_counts[idx].item())
 +                phase_codes = [
 +                    int(value)
@@ -208,6 +232,7 @@ index 91dd5e6..a039d62 100644
 +                        ),
 +                        "finalized_tokens": int(self._dgkv_v1_finalized_tokens[idx].item()),
 +                    },
++                    request_wall_seconds,
 +                )
              self.diffusion_states.remove_request(idx)
  
