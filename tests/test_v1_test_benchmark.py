@@ -30,7 +30,7 @@ from dgkv.v1_test_benchmark import (
 
 ROOT = Path(__file__).parents[1]
 CONFIG = ROOT / "configs" / "h100_fp8_v1_test.yaml"
-PROMPT_LOCK = ROOT / "prompts" / "pg19_test_4096_redhat_fp8.json"
+PROMPT_LOCK = ROOT / "prompts" / "pg19_instruct_4096_redhat_fp8.json"
 
 
 def test_v1_test_config_pins_the_report_aligned_h100_contract() -> None:
@@ -407,25 +407,20 @@ def test_smoke_rejects_a_completion_without_a_finish_reason(
         run_v1_test_smoke(CONFIG, tmp_path / "smoke")
 
 
-def test_v1_test_image_script_and_patch_are_safe_and_versioned() -> None:
-    script = (ROOT / "scripts" / "run_h100_fp8_v1_test.sh").read_text(encoding="utf-8")
-    dockerfile = (ROOT / "docker" / "h100-fp8-v1-test.Dockerfile").read_text(encoding="utf-8")
-    entrypoint = (ROOT / "docker" / "start-h100-fp8-v1-test.sh").read_text(encoding="utf-8")
+def test_v1_test_standalone_pipeline_files_are_retired() -> None:
+    retired_paths = (
+        ROOT / "scripts" / "run_h100_fp8_v1_test.sh",
+        ROOT / "scripts" / "check_h100_fp8_v1_release.sh",
+        ROOT / "docker" / "h100-fp8-v1-test.Dockerfile",
+        ROOT / "docker" / "start-h100-fp8-v1-test.sh",
+        ROOT / "prompts" / "pg19_test_4096_redhat_fp8.json",
+        ROOT / ".github" / "workflows" / "publish-h100-v1-test-image.yml",
+    )
+    assert not any(path.exists() for path in retired_paths)
+
     patch = (ROOT / "patches" / "vllm" / "0001-dgkv-v1-test-telemetry.patch").read_text(
         encoding="utf-8"
     )
-
-    assert "python3 -m dgkv.v1_test_benchmark" in script
-    assert "DGKV_PERSISTENT_ROOT" in script
-    assert "HF_HUB_OFFLINE=1" in script
-    assert "runpodctl" not in script
-    assert "create-pod" not in script
-    assert "vllm/vllm-openai:v0.24.0@sha256:" in dockerfile
-    assert "git -C /tmp/vllm apply --check" in dockerfile
-    assert "DGKV_V1_TEST_TELEMETRY_SCHEMA" in dockerfile
-    assert 'CMD ["sleep", "infinity"]' in dockerfile
-    assert "ssh-keygen -A" in entrypoint
-    assert 'exec "$@"' in entrypoint
     assert "DGKV_V1_TEST_TELEMETRY_SCHEMA = 1" in patch
     assert "logits.cpu(" not in patch
     assert "torch.cuda.synchronize()" in patch
@@ -433,18 +428,6 @@ def test_v1_test_image_script_and_patch_are_safe_and_versioned() -> None:
     stage = (ROOT / "src" / "dgkv" / "v1_test_model_stage.py").read_text(encoding="utf-8")
     assert "snapshot_download" in stage
     assert "create-pod" not in stage
-
-    release_check = (ROOT / "scripts" / "check_h100_fp8_v1_release.sh").read_text(
-        encoding="utf-8"
-    )
-    workflow = (ROOT / ".github" / "workflows" / "publish-h100-v1-test-image.yml").read_text(
-        encoding="utf-8"
-    )
-    assert "git status --porcelain" in release_check
-    assert "uv sync --locked --extra dev --extra notebook" in release_check
-    assert "Validate published image imports" in workflow
-    assert 'os.environ["DGKV_FA4_DECLARED"] == "1"' in workflow
-    assert "grep -F \"is_fa_version_supported(4)\"" in dockerfile
 
 
 def test_legacy_h100_phase_zero_files_are_absent() -> None:

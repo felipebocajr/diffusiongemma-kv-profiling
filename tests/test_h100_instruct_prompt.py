@@ -64,9 +64,5 @@ def test_instruct_prompt_loads_via_int4_experiment_worker() -> None:
     assert hashlib.sha256(serialized).hexdigest() == EXPECTED_SHA256
 
 
-def test_baseline_raw_pg19_prompt_is_preserved_intact() -> None:
-    assert RAW_PG19_PROMPT.is_file()
-    payload = json.loads(RAW_PG19_PROMPT.read_text(encoding="utf-8"))
-    assert payload["token_ids_sha256"] == (
-        "792c5483ffd3ff1518cc582ae75cfe6f2e9aba1acac223fbfa0fe9d0afe9d8b1"
-    )
+def test_raw_pg19_prompt_is_retired() -> None:
+    assert not RAW_PG19_PROMPT.exists(), f"Expected {RAW_PG19_PROMPT} to be retired"

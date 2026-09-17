@@ -91,55 +91,21 @@ the authorized environment:
 ```bash
 export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'
 export DGKV_SOURCE_COMMIT='<full 40-character commit>'
-./scripts/run_h100_fp8_v1_test.sh
+export DGKV_PERSISTENT_ROOT=/workspace/dgkv-data
+
+/opt/dgkv/scripts/run_h100_fp8_int4_experiment.sh --all
 ```
 
-Each run writes `artifacts/h100-fp8-v1-test-<UTC timestamp>/`. A separate `--profile-cuda` invocation may collect CUDA-event attribution; it is not the timed benchmark artifact.
+The canonical runner executes preflight, kernel/numerical parity gates, 8 capacity memory processes,
+warmups, 6 timed throughput processes with the 4,096-token instruct prompt, CUDA-event profiling,
+and GSM8K + HumanEval quality benchmarks.
 
-### H100 v1-test pre-flight
+### Retired v1-test pipeline
 
-This is the only operational path for the H100 v1-test. Before publishing an image, run
-`bash scripts/check_h100_fp8_v1_release.sh` from a clean committed tree; it runs the locked
-Python environment, Ruff and pytest. The manual image workflow then builds the exact commit,
-validates the vLLM patch and imports inside the published digest.
-
-The FP8 weights are never downloaded by the H100 benchmark. On a separately authorized,
-short-lived CPU Pod attached to the persistent volume, stage the exact model revision and its
-file hashes with:
-
-```bash
-DGKV_INPUT_STAGING_AUTHORIZED=1 PYTHONPATH=/opt/dgkv/src python3 -m dgkv.v1_test_model_stage \
-  --config /opt/dgkv/configs/h100_fp8_v1_test.yaml \
-  --persistent-root /workspace
-```
-
-The stage command does not create a Pod; it needs explicit authorization for that CPU Pod and
-requires at least 25 GiB free after the download. The H100 Pod must attach this same regional
-volume, have one H100 with at least 80 GB, use the immutable image digest, and have its current
-price approved before creation. It must not fall back to another GPU or an interruptible offer.
-
-On the authorized H100, use separate artifact directories for the two gates and for the timed
-benchmark. The runner forces the Hugging Face and Transformers clients offline and rejects an
-output outside `/workspace/artifacts`:
-
-```bash
-export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'
-export DGKV_SOURCE_COMMIT='<full 40-character commit>'
-export DGKV_PERSISTENT_ROOT=/workspace
-
-DGKV_OUTPUT_ROOT=/workspace/artifacts/h100-fp8-v1-test-preflight \
-  ./scripts/run_h100_fp8_v1_test.sh --preflight
-DGKV_OUTPUT_ROOT=/workspace/artifacts/h100-fp8-v1-test-smoke \
-  ./scripts/run_h100_fp8_v1_test.sh --smoke
-DGKV_OUTPUT_ROOT=/workspace/artifacts/h100-fp8-v1-test-<UTC timestamp> \
-  ./scripts/run_h100_fp8_v1_test.sh
-```
-
-`--preflight` initializes the model but does not generate text. `--smoke` runs one explicitly
-non-timed generation and validates telemetry, EOS, the sampler, F16 KV cache and the resolved
-FA4 backend. Only after both gates pass may the final command run its excluded warm-up plus three
-measurements. Retrieve the artifact and verify `SHA256SUMS` locally before stopping or
-terminating the H100.
+The standalone v1-test benchmark runner (`scripts/run_h100_fp8_v1_test.sh`, `docker/h100-fp8-v1-test.Dockerfile`)
+and the unprompted raw PG-19 prompt (`prompts/pg19_test_4096_redhat_fp8.json`) have been retired.
+Its validated historical baseline results remain preserved in `artifacts/h100-fp8-v1-test-benchmark/`,
+and all active evaluation now runs exclusively through the Phase 2 H100 INT4 experiment orchestrator.
 
 ## Preliminary A100/Q8_0 implementation
 

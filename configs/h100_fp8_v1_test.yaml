@@ -50,4 +50,4 @@ prompt:
   split: test
   document_index: 0
   token_offset: 0
-  lock_file: prompts/pg19_test_4096_redhat_fp8.json
+  lock_file: prompts/pg19_instruct_4096_redhat_fp8.json

@@ -88,17 +88,30 @@ def find_calibrated_tokens(tok: Any, full_book_text: str) -> tuple[list[int], st
 
 
 def main() -> None:
-    print(f"Loading raw prompt text from {INPUT_RAW_LOCK}...")
-    raw_payload = json.loads(INPUT_RAW_LOCK.read_text(encoding="utf-8"))
-
     print(f"Loading tokenizer for {MODEL_REPOSITORY} @ {MODEL_REVISION}...")
     tokenizer = AutoTokenizer.from_pretrained(
         MODEL_REPOSITORY,
         revision=MODEL_REVISION,
     )
 
-    full_book_text = tokenizer.decode(raw_payload["token_ids"])
-    print(f"Decoded {len(full_book_text)} characters of source book text.")
+    if INPUT_RAW_LOCK.exists():
+        print(f"Loading raw prompt text from {INPUT_RAW_LOCK}...")
+        raw_payload = json.loads(INPUT_RAW_LOCK.read_text(encoding="utf-8"))
+        full_book_text = tokenizer.decode(raw_payload["token_ids"])
+        source_metadata = raw_payload["source"]
+        tokenizer_metadata = raw_payload["tokenizer"]
+    elif OUTPUT_LOCK.exists():
+        print(f"Loading source metadata from {OUTPUT_LOCK}...")
+        existing_payload = json.loads(OUTPUT_LOCK.read_text(encoding="utf-8"))
+        full_prompt = tokenizer.decode(existing_payload["token_ids"])
+        # Extract book excerpt between """ delimiters
+        full_book_text = full_prompt.split('"""\n')[1].split('\n"""')[0]
+        source_metadata = existing_payload["source"]
+        tokenizer_metadata = existing_payload["tokenizer"]
+    else:
+        raise FileNotFoundError(f"Neither {INPUT_RAW_LOCK} nor {OUTPUT_LOCK} exists")
+
+    print(f"Extracted {len(full_book_text)} characters of source book text.")
 
     tokens, formatted_prompt = find_calibrated_tokens(tokenizer, full_book_text)
     print(f"Calibrated prompt token count: {len(tokens)}")
@@ -121,10 +134,10 @@ def main() -> None:
         },
         "input_tokens": TARGET_TOKENS,
         "schema_version": 1,
-        "source": raw_payload["source"],
+        "source": source_metadata,
         "token_ids": tokens,
         "token_ids_sha256": computed_sha256,
-        "tokenizer": raw_payload["tokenizer"],
+        "tokenizer": tokenizer_metadata,
     }
 
     OUTPUT_LOCK.parent.mkdir(parents=True, exist_ok=True)
