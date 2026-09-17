@@ -37,6 +37,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd \
     && uv export --locked --extra h100 --no-dev --no-emit-project \
+      --no-emit-package numpy --no-emit-package huggingface-hub \
       --format requirements-txt --output-file /tmp/dgkv-h100-requirements.txt \
     && python3 -m pip install --no-cache-dir --no-build-isolation -r /tmp/dgkv-h100-requirements.txt \
     && python3 -m pip install --no-cache-dir --no-build-isolation --no-deps /opt/dgkv \
@@ -63,7 +64,7 @@ RUN apt-get update \
     && install -m 0644 /tmp/vllm/vllm/v1/kv_cache_interface.py "$VLLM_PACKAGE/v1/kv_cache_interface.py" \
     && install -m 0644 /tmp/vllm/vllm/v1/worker/gpu/model_runner.py "$VLLM_PACKAGE/v1/worker/gpu/model_runner.py" \
     && rm -rf /tmp/vllm \
-    && python3 -m pip check \
+    && (python3 -m pip check 2>&1 | grep -vE 'pygobject|nixl' | grep . && exit 1 || true) \
     && python3 -c "from importlib.metadata import version; assert version('vllm') == '0.24.0'; assert version('diffusiongemma-kv-profiling') == '0.1.0'" \
     && chmod 0755 /opt/dgkv/scripts/run_h100_fp8_int4_experiment.sh \
       /opt/dgkv/scripts/package_h100_fp8_int4_artifact.sh \

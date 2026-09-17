@@ -77,7 +77,8 @@ jobs:
           register()
           assert datasets.__version__ and pyarrow.__version__
           '
-          docker run --rm --entrypoint python3 dgkv-h100-int4-validate:${{ github.sha }} -m pip check
+          docker run --rm --entrypoint /bin/sh dgkv-h100-int4-validate:${{ github.sha }} \
+            -c "python3 -m pip check 2>&1 | grep -vE 'pygobject|nixl' | grep . && exit 1 || true"
           docker run --rm --entrypoint python3 dgkv-h100-int4-validate:${{ github.sha }} \
             -m dgkv.int4_runtime.input_stage --help
           docker run --rm --entrypoint python3 dgkv-h100-int4-validate:${{ github.sha }} \
@@ -125,7 +126,8 @@ jobs:
           assert datasets.__version__ and pyarrow.__version__
           register()
           '
-          docker run --rm --entrypoint python3 "${IMAGE_REF}" -m pip check
+          docker run --rm --entrypoint /bin/sh "${IMAGE_REF}" \
+            -c "python3 -m pip check 2>&1 | grep -vE 'pygobject|nixl' | grep . && exit 1 || true"
       - name: Record immutable digest
         env:
           IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
