@@ -30,6 +30,8 @@ INT4_CACHE_DTYPE = "dgkv_int4_canvas256"
 INT4_BACKEND_CLASS = "dgkv.int4_runtime.vllm_backend.DGKVInt4Backend"
 GSM8K_REPOSITORY = "openai/gsm8k"
 GSM8K_REVISION = "a8402b897b382048aed4a75738da3c83e908a7f9"
+HUMANEVAL_REPOSITORY = "openai/openai_humaneval"
+HUMANEVAL_REVISION = "7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544"
 THROUGHPUT_PROCESS_ORDER = (
     CACHE_MODE_F16,
     CACHE_MODE_DIRECT,
@@ -82,6 +84,10 @@ class H100INT4Config:
     gsm8k_repository: str
     gsm8k_revision: str
     gsm8k_expected_examples: int
+    humaneval_repository: str
+    humaneval_revision: str
+    humaneval_expected_examples: int
+    humaneval_execution_timeout: float
     memory_token_capacities: tuple[int, ...]
     dequant_rtol: float
     dequant_atol: float
@@ -161,6 +167,7 @@ def load_h100_int4_config(path: Path) -> H100INT4Config:
     generation = _mapping(raw.get("generation"), "generation")
     prompt = _mapping(raw.get("prompt"), "prompt")
     quality = _mapping(raw.get("quality"), "quality")
+    humaneval = _mapping(raw.get("humaneval"), "humaneval")
     validation = _mapping(raw.get("validation"), "validation")
     measurement = _mapping(raw.get("measurement"), "measurement")
     storage = _mapping(raw.get("storage"), "storage")
@@ -226,6 +233,12 @@ def load_h100_int4_config(path: Path) -> H100INT4Config:
         (quality.get("split"), "test", "quality.split"),
         (quality.get("expected_examples"), 1319, "quality.expected_examples"),
         (quality.get("per_example_output"), True, "quality.per_example_output"),
+        (humaneval.get("dataset_repository"), HUMANEVAL_REPOSITORY, "humaneval.dataset_repository"),
+        (humaneval.get("dataset_revision"), HUMANEVAL_REVISION, "humaneval.dataset_revision"),
+        (humaneval.get("split"), "test", "humaneval.split"),
+        (humaneval.get("expected_examples"), 164, "humaneval.expected_examples"),
+        (humaneval.get("per_example_output"), True, "humaneval.per_example_output"),
+        (float(humaneval.get("execution_timeout_seconds", 0)), 5.0, "humaneval.execution_timeout_seconds"),
         (
             validation.get("payload_and_scales_match_python_reference"),
             "bit_identical",
@@ -298,6 +311,10 @@ def load_h100_int4_config(path: Path) -> H100INT4Config:
         gsm8k_repository=str(quality["dataset_repository"]),
         gsm8k_revision=str(quality["dataset_revision"]),
         gsm8k_expected_examples=int(quality["expected_examples"]),
+        humaneval_repository=str(humaneval["dataset_repository"]),
+        humaneval_revision=str(humaneval["dataset_revision"]),
+        humaneval_expected_examples=int(humaneval["expected_examples"]),
+        humaneval_execution_timeout=float(humaneval["execution_timeout_seconds"]),
         memory_token_capacities=tuple(
             int(value) for value in measurement["memory_token_capacities"]
         ),

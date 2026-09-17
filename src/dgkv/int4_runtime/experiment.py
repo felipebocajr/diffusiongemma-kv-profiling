@@ -56,6 +56,7 @@ class ProcessSpec:
     mode: str | None = None
     capacity: int | None = None
     profile_cuda: bool = False
+    benchmark: str | None = None
     depends_on: tuple[str, ...] = ()
 
 
@@ -71,7 +72,7 @@ def _plan_payload(plan: tuple[ProcessSpec, ...]) -> list[dict[str, Any]]:
 
 def _process_spec_payload(spec: ProcessSpec) -> dict[str, Any]:
     """Serialize the complete process contract in stable JSON form."""
-    return {
+    payload: dict[str, Any] = {
         "process_id": spec.process_id,
         "stage": spec.stage,
         "mode": spec.mode,
@@ -79,6 +80,9 @@ def _process_spec_payload(spec: ProcessSpec) -> dict[str, Any]:
         "profile_cuda": spec.profile_cuda,
         "depends_on": list(spec.depends_on),
     }
+    if spec.benchmark is not None:
+        payload["benchmark"] = spec.benchmark
+    return payload
 
 
 def _plan_sha256(plan: tuple[ProcessSpec, ...]) -> str:
@@ -170,23 +174,41 @@ def build_process_plan(config_path: Path) -> tuple[ProcessSpec, ...]:
     plan.extend(profiles)
     profile_ids = tuple(spec.process_id for spec in profiles)
 
-    quality: list[ProcessSpec] = []
+    quality_gsm8k: list[ProcessSpec] = []
     for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
-        quality.append(
+        quality_gsm8k.append(
             ProcessSpec(
-                f"{process_number:02d}-quality-{mode.lower()}",
+                f"{process_number:02d}-quality-gsm8k-{mode.lower()}",
                 "quality",
                 mode,
+                benchmark="gsm8k",
                 depends_on=profile_ids,
             )
         )
         process_number += 1
-    plan.extend(quality)
+    plan.extend(quality_gsm8k)
+    quality_gsm8k_ids = tuple(spec.process_id for spec in quality_gsm8k)
+
+    quality_humaneval: list[ProcessSpec] = []
+    for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
+        quality_humaneval.append(
+            ProcessSpec(
+                f"{process_number:02d}-quality-humaneval-{mode.lower()}",
+                "quality",
+                mode,
+                benchmark="humaneval",
+                depends_on=quality_gsm8k_ids,
+            )
+        )
+        process_number += 1
+    plan.extend(quality_humaneval)
+    all_quality_ids = quality_gsm8k_ids + tuple(spec.process_id for spec in quality_humaneval)
+
     plan.append(
         ProcessSpec(
             f"{process_number:02d}-aggregate",
             "aggregate",
-            depends_on=tuple(spec.process_id for spec in quality),
+            depends_on=all_quality_ids,
         )
     )
     return tuple(plan)
@@ -817,6 +839,8 @@ def _run_process(
         command.extend(("--mode", spec.mode))
     if spec.capacity is not None:
         command.extend(("--capacity", str(spec.capacity)))
+    if spec.benchmark is not None:
+        command.extend(("--benchmark", spec.benchmark))
     if spec.profile_cuda:
         command.append("--profile-cuda")
     _remove_stale_checksums(artifact_root)

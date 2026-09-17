@@ -37,6 +37,15 @@ def test_complete_plan_has_isolated_memory_throughput_profile_and_quality_proces
     assert {item.mode for item in profiles} == {CACHE_MODE_F16, CACHE_MODE_DIRECT}
     assert all(item.profile_cuda for item in profiles)
     assert {item.mode for item in quality} == {CACHE_MODE_F16, CACHE_MODE_DIRECT}
+    assert len(quality) == 4
+    assert {item.benchmark for item in quality} == {"gsm8k", "humaneval"}
+    assert [item.process_id for item in quality] == [
+        "23-quality-gsm8k-kv_f16",
+        "24-quality-gsm8k-int4_canvas256",
+        "25-quality-humaneval-kv_f16",
+        "26-quality-humaneval-int4_canvas256",
+    ]
+    assert len(plan) == 28
 
 
 def test_plan_never_contains_a_runpod_lifecycle_stage() -> None:

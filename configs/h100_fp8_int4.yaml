@@ -95,7 +95,7 @@ prompt:
   split: test
   document_index: 0
   token_offset: 0
-  lock_file: prompts/pg19_test_4096_redhat_fp8.json
+  lock_file: prompts/pg19_instruct_4096_redhat_fp8.json
 
 quality:
   dataset_repository: openai/gsm8k
@@ -104,6 +104,14 @@ quality:
   split: test
   expected_examples: 1319
   per_example_output: true
+
+humaneval:
+  dataset_repository: openai/openai_humaneval
+  dataset_revision: 7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544
+  split: test
+  expected_examples: 164
+  per_example_output: true
+  execution_timeout_seconds: 5.0
 
 validation:
   payload_and_scales_match_python_reference: bit_identical

@@ -35,6 +35,10 @@ GSM8K_CONFIG = "main"
 GSM8K_SPLIT = "test"
 GSM8K_LOCK_NAME = "test.jsonl"
 GSM8K_MANIFEST_NAME = "manifest.json"
+HUMANEVAL_CONFIG = "openai_humaneval"
+HUMANEVAL_SPLIT = "test"
+HUMANEVAL_LOCK_NAME = "test.jsonl"
+HUMANEVAL_MANIFEST_NAME = "manifest.json"
 _EPHEMERAL_FILESYSTEMS = frozenset({"overlay", "tmpfs", "ramfs", "devtmpfs"})
 
 
@@ -280,10 +284,164 @@ def _stage_gsm8k_lock(root: Path, config: H100INT4Config) -> dict[str, Any]:
     return validate_gsm8k_lock(root, config)
 
 
+def _humaneval_directory(root: Path, config: H100INT4Config) -> Path:
+    return root / "datasets" / "humaneval" / config.humaneval_revision
+
+
+def _humaneval_paths(root: Path, config: H100INT4Config) -> tuple[Path, Path]:
+    directory = _humaneval_directory(root, config)
+    return directory / HUMANEVAL_LOCK_NAME, directory / HUMANEVAL_MANIFEST_NAME
+
+
+def _validate_humaneval_rows(lock_path: Path, config: H100INT4Config) -> list[dict[str, Any]]:
+    if not lock_path.is_file():
+        raise InputStageError(f"HumanEval lock is missing: {lock_path}")
+    rows: list[dict[str, Any]] = []
+    for expected_index, line in enumerate(lock_path.read_text(encoding="utf-8").splitlines()):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise InputStageError(f"HumanEval lock contains invalid JSON at index {expected_index}") from error
+        if not isinstance(row, dict):
+            raise InputStageError(f"HumanEval lock row {expected_index} must be an object")
+        if row.get("index") != expected_index:
+            raise InputStageError("HumanEval lock indices must be contiguous and canonical")
+        task_id = row.get("task_id")
+        prompt = row.get("prompt")
+        canonical_solution = row.get("canonical_solution")
+        test = row.get("test")
+        entry_point = row.get("entry_point")
+        if not isinstance(task_id, str) or not task_id:
+            raise InputStageError(f"HumanEval lock row {expected_index} has no task_id")
+        if not isinstance(prompt, str) or not prompt:
+            raise InputStageError(f"HumanEval lock row {expected_index} has no prompt")
+        if not isinstance(canonical_solution, str):
+            raise InputStageError(f"HumanEval lock row {expected_index} has no canonical_solution")
+        if not isinstance(test, str) or not test:
+            raise InputStageError(f"HumanEval lock row {expected_index} has no test")
+        if not isinstance(entry_point, str) or not entry_point:
+            raise InputStageError(f"HumanEval lock row {expected_index} has no entry_point")
+        rows.append(
+            {
+                "index": expected_index,
+                "task_id": task_id,
+                "prompt": prompt,
+                "canonical_solution": canonical_solution,
+                "test": test,
+                "entry_point": entry_point,
+            }
+        )
+    if len(rows) != config.humaneval_expected_examples:
+        raise InputStageError(
+            "HumanEval lock does not contain the configured example count: "
+            f"{len(rows)} versus {config.humaneval_expected_examples}"
+        )
+    return rows
+
+
+def validate_humaneval_lock(root: Path, config: H100INT4Config) -> dict[str, Any]:
+    """Verify the pinned HumanEval JSONL and its companion manifest without network access."""
+    root = Path(root).resolve()
+    lock_path, manifest_path = _humaneval_paths(root, config)
+    manifest = _load_json_mapping(manifest_path, "HumanEval manifest")
+    _exact(manifest.get("schema_version"), 1, "HumanEval manifest.schema_version")
+    _exact(manifest.get("repository"), config.humaneval_repository, "HumanEval manifest.repository")
+    _exact(manifest.get("revision"), config.humaneval_revision, "HumanEval manifest.revision")
+    _exact(manifest.get("config"), HUMANEVAL_CONFIG, "HumanEval manifest.config")
+    _exact(manifest.get("split"), HUMANEVAL_SPLIT, "HumanEval manifest.split")
+    _exact(manifest.get("examples"), config.humaneval_expected_examples, "HumanEval manifest.examples")
+    expected_relative = str(lock_path.relative_to(root))
+    _exact(manifest.get("lock_relative_path"), expected_relative, "HumanEval manifest.lock_relative_path")
+    lock_sha256 = sha256_file(lock_path)
+    _exact(manifest.get("sha256"), lock_sha256, "HumanEval manifest.sha256")
+    rows = _validate_humaneval_rows(lock_path, config)
+    return {
+        "repository": config.humaneval_repository,
+        "revision": config.humaneval_revision,
+        "config": HUMANEVAL_CONFIG,
+        "split": HUMANEVAL_SPLIT,
+        "examples": len(rows),
+        "lock_path": str(lock_path),
+        "lock_relative_path": expected_relative,
+        "sha256": lock_sha256,
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": sha256_file(manifest_path),
+        "rows": rows,
+    }
+
+
+def _stage_humaneval_lock(root: Path, config: H100INT4Config) -> dict[str, Any]:
+    lock_path, manifest_path = _humaneval_paths(root, config)
+    if lock_path.exists() or manifest_path.exists():
+        if lock_path.is_file() and manifest_path.is_file():
+            return validate_humaneval_lock(root, config)
+        raise InputStageError("refusing to overwrite an incomplete HumanEval staging directory")
+    try:
+        from datasets import load_dataset
+    except ImportError as error:
+        raise InputStageError("input staging requires the pinned datasets extra") from error
+    os.environ.pop("HF_HUB_OFFLINE", None)
+    os.environ.pop("TRANSFORMERS_OFFLINE", None)
+    dataset = load_dataset(
+        config.humaneval_repository,
+        HUMANEVAL_CONFIG,
+        revision=config.humaneval_revision,
+        split=HUMANEVAL_SPLIT,
+        cache_dir=str(root / "hf" / "datasets"),
+    )
+    if len(dataset) != config.humaneval_expected_examples:
+        raise InputStageError(
+            "downloaded HumanEval split does not contain the configured example count"
+        )
+    rows: list[str] = []
+    for index, row in enumerate(dataset):
+        task_id = row.get("task_id")
+        prompt = row.get("prompt")
+        canonical_solution = row.get("canonical_solution", "")
+        test = row.get("test")
+        entry_point = row.get("entry_point")
+        if not isinstance(task_id, str) or not task_id:
+            raise InputStageError(f"downloaded HumanEval row {index} has no task_id")
+        if not isinstance(prompt, str) or not prompt:
+            raise InputStageError(f"downloaded HumanEval row {index} has no prompt")
+        if not isinstance(test, str) or not test:
+            raise InputStageError(f"downloaded HumanEval row {index} has no test")
+        if not isinstance(entry_point, str) or not entry_point:
+            raise InputStageError(f"downloaded HumanEval row {index} has no entry_point")
+        rows.append(
+            json.dumps(
+                {
+                    "index": index,
+                    "task_id": task_id,
+                    "prompt": prompt,
+                    "canonical_solution": canonical_solution,
+                    "test": test,
+                    "entry_point": entry_point,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+    atomic_write_text(lock_path, "\n".join(rows) + "\n")
+    manifest = {
+        "schema_version": 1,
+        "repository": config.humaneval_repository,
+        "revision": config.humaneval_revision,
+        "config": HUMANEVAL_CONFIG,
+        "split": HUMANEVAL_SPLIT,
+        "examples": len(rows),
+        "lock_relative_path": str(lock_path.relative_to(root)),
+        "sha256": sha256_file(lock_path),
+    }
+    atomic_write_json(manifest_path, manifest)
+    return validate_humaneval_lock(root, config)
+
+
 def _inputs_manifest_payload(
     root: Path,
     config: H100INT4Config,
     gsm8k: Mapping[str, Any],
+    humaneval: Mapping[str, Any],
 ) -> dict[str, Any]:
     v1_config = _validate_model_alignment(config)
     model_manifest = root / "hf" / MODEL_STAGE_MANIFEST
@@ -324,13 +482,24 @@ def _inputs_manifest_payload(
             "manifest_relative_path": str(Path(gsm8k["manifest_path"]).relative_to(root)),
             "manifest_sha256": gsm8k["manifest_sha256"],
         },
+        "humaneval": {
+            "repository": config.humaneval_repository,
+            "revision": config.humaneval_revision,
+            "config": HUMANEVAL_CONFIG,
+            "split": HUMANEVAL_SPLIT,
+            "examples": config.humaneval_expected_examples,
+            "lock_relative_path": humaneval["lock_relative_path"],
+            "lock_sha256": humaneval["sha256"],
+            "manifest_relative_path": str(Path(humaneval["manifest_path"]).relative_to(root)),
+            "manifest_sha256": humaneval["manifest_sha256"],
+        },
         "model_stage_config_repository": v1_config.model_repository,
         "model_stage_config_revision": v1_config.model_revision,
     }
 
 
 def stage_h100_inputs(config_path: Path, persistent_root: Path) -> Path:
-    """Stage the pinned model and GSM8K inputs on an explicitly chosen volume.
+    """Stage the pinned model, GSM8K, and HumanEval inputs on an explicitly chosen volume.
 
     This function intentionally never calls the RunPod control plane. It is
     safe to invoke only where downloading the inputs is explicitly authorized.
@@ -352,8 +521,9 @@ def stage_h100_inputs(config_path: Path, persistent_root: Path) -> Path:
     _validate_model_alignment(config)
     stage_model_snapshot(V1_CONFIG_PATH, root)
     gsm8k = _stage_gsm8k_lock(root, config)
+    humaneval = _stage_humaneval_lock(root, config)
     destination = root / INPUTS_MANIFEST
-    atomic_write_json(destination, _inputs_manifest_payload(root, config, gsm8k))
+    atomic_write_json(destination, _inputs_manifest_payload(root, config, gsm8k, humaneval))
     return destination
 
 
@@ -385,7 +555,12 @@ def _runtime_hf_home(root: Path) -> Path:
     return hf_home
 
 
-def _validate_inputs_manifest(root: Path, config: H100INT4Config, gsm8k: Mapping[str, Any]) -> dict[str, Any]:
+def _validate_inputs_manifest(
+    root: Path,
+    config: H100INT4Config,
+    gsm8k: Mapping[str, Any],
+    humaneval: Mapping[str, Any],
+) -> dict[str, Any]:
     path = root / INPUTS_MANIFEST
     manifest = _load_json_mapping(path, "inputs manifest")
     _exact(manifest.get("schema_version"), 1, "inputs manifest.schema_version")
@@ -431,6 +606,21 @@ def _validate_inputs_manifest(root: Path, config: H100INT4Config, gsm8k: Mapping
         ("manifest_sha256", gsm8k["manifest_sha256"]),
     ):
         _exact(gsm_manifest.get(field), expected, f"inputs manifest.gsm8k.{field}")
+    he_manifest = manifest.get("humaneval")
+    if not isinstance(he_manifest, Mapping):
+        raise InputStageError("inputs manifest.humaneval must be an object")
+    for field, expected in (
+        ("repository", config.humaneval_repository),
+        ("revision", config.humaneval_revision),
+        ("config", HUMANEVAL_CONFIG),
+        ("split", HUMANEVAL_SPLIT),
+        ("examples", config.humaneval_expected_examples),
+        ("lock_relative_path", humaneval["lock_relative_path"]),
+        ("lock_sha256", humaneval["sha256"]),
+        ("manifest_relative_path", str(Path(humaneval["manifest_path"]).relative_to(root))),
+        ("manifest_sha256", humaneval["manifest_sha256"]),
+    ):
+        _exact(he_manifest.get(field), expected, f"inputs manifest.humaneval.{field}")
     return {"path": str(path), "sha256": sha256_file(path), "payload": manifest}
 
 
@@ -449,7 +639,8 @@ def validate_offline_h100_inputs(
     except V1TestBenchmarkError as error:
         raise InputStageError(str(error)) from error
     gsm8k = validate_gsm8k_lock(root, config)
-    inputs = _validate_inputs_manifest(root, config, gsm8k)
+    humaneval = validate_humaneval_lock(root, config)
+    inputs = _validate_inputs_manifest(root, config, gsm8k, humaneval)
     return {
         "persistent_root": str(root),
         "inputs_manifest": inputs["path"],
@@ -460,6 +651,11 @@ def validate_offline_h100_inputs(
             for key, value in gsm8k.items()
             if key not in {"rows", "lock_path", "manifest_path"}
         },
+        "humaneval": {
+            key: value
+            for key, value in humaneval.items()
+            if key not in {"rows", "lock_path", "manifest_path"}
+        },
     }
 
 
@@ -468,6 +664,13 @@ def load_offline_gsm8k_rows(config: H100INT4Config) -> tuple[list[dict[str, str 
     root = _runtime_root()
     gsm8k = validate_gsm8k_lock(root, config)
     return list(gsm8k["rows"]), gsm8k
+
+
+def load_offline_humaneval_rows(config: H100INT4Config) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Load a checksum-verified HumanEval lock for the resumable quality stage."""
+    root = _runtime_root()
+    humaneval = validate_humaneval_lock(root, config)
+    return list(humaneval["rows"]), humaneval
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -11,6 +11,8 @@ import math
 import os
 import re
 import statistics
+import subprocess
+import sys
 import time
 from collections import Counter
 from collections.abc import Mapping
@@ -24,6 +26,7 @@ from dgkv.int4_runtime.input_stage import (
     InputStageError,
     config_contract_sha256,
     load_offline_gsm8k_rows,
+    load_offline_humaneval_rows,
     validate_offline_h100_inputs,
 )
 from dgkv.int4_runtime.layout import (
@@ -1136,6 +1139,440 @@ def _run_quality(
     }
 
 
+def _humaneval_rows(config: H100INT4Config) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Load the staging-verified HumanEval lock; quality never downloads data on H100."""
+    try:
+        return load_offline_humaneval_rows(config)
+    except InputStageError as error:
+        raise ExperimentWorkerError(f"offline HumanEval validation failed: {error}") from error
+
+
+def _extract_code_completion(prompt: str, generated_text: str) -> str:
+    """Clean and extract Python function implementation from model generation."""
+    text = generated_text
+    if "```python" in text:
+        blocks = text.split("```python")
+        if len(blocks) > 1:
+            code_part = blocks[1].split("```")[0]
+            text = code_part
+    elif "```" in text:
+        blocks = text.split("```")
+        if len(blocks) > 1:
+            text = blocks[1]
+    if prompt.strip() in text:
+        text = text.replace(prompt.strip(), "", 1)
+    lines: list[str] = []
+    for line in text.splitlines():
+        if (
+            lines
+            and line
+            and not line[0].isspace()
+            and (line.startswith("def ") or line.startswith("class ") or line.startswith("if __name__"))
+        ):
+            break
+        lines.append(line)
+    return "\n".join(lines).rstrip()
+
+
+def _execute_code_sandbox(
+    full_code: str,
+    timeout_seconds: float = 5.0,
+) -> tuple[bool, str]:
+    """Execute code in a dedicated subprocess with a strict timeout."""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", full_code],
+            timeout=timeout_seconds,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        passed = proc.returncode == 0
+        error_msg = "" if passed else (proc.stderr.strip() or f"Process exited with {proc.returncode}")
+        return passed, error_msg
+    except subprocess.TimeoutExpired:
+        return False, f"Timed out after {timeout_seconds}s"
+    except Exception as exc:
+        return False, f"Sandbox execution error: {exc}"
+
+
+def _quality_humaneval_identity(
+    config: H100INT4Config,
+    mode: str,
+    initialized: Mapping[str, Any],
+    humaneval: Mapping[str, Any],
+) -> dict[str, Any]:
+    runtime = initialized.get("runtime")
+    if not isinstance(runtime, Mapping):
+        raise ExperimentWorkerError("quality engine has no runtime provenance")
+    return {
+        "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
+        "stage": "quality",
+        "benchmark": "humaneval",
+        "mode": mode,
+        "release_identity": {
+            "image_reference": runtime.get("image_reference"),
+            "source_commit": runtime.get("source_commit"),
+        },
+        "config_contract_sha256": config_contract_sha256(config),
+        "model": {
+            "repository": config.execution_repository,
+            "revision": config.execution_revision,
+        },
+        "dataset": {
+            "repository": config.humaneval_repository,
+            "revision": config.humaneval_revision,
+            "examples": config.humaneval_expected_examples,
+            "lock_sha256": humaneval.get("sha256"),
+            "manifest_sha256": humaneval.get("manifest_sha256"),
+        },
+        "sampling": {
+            "seed": config.seed,
+            "max_tokens": config.max_output_tokens,
+            "ignore_eos": False,
+        },
+    }
+
+
+def _validate_humaneval_record(
+    record: Mapping[str, Any],
+    row: Mapping[str, Any],
+    *,
+    mode: str,
+    config: H100INT4Config,
+    identity_sha256: str,
+    artifact_root: Path,
+) -> dict[str, Any]:
+    index = row.get("index")
+    if not isinstance(index, int):
+        raise ExperimentWorkerError("HumanEval row has an invalid index")
+    if record.get("schema_version") != QUALITY_CHECKPOINT_SCHEMA_VERSION:
+        raise ExperimentWorkerError(f"quality humaneval checkpoint {index} has an unsupported schema")
+    prompt = row.get("prompt")
+    if not isinstance(prompt, str):
+        raise ExperimentWorkerError("HumanEval row has no prompt")
+    expected = {
+        "index": index,
+        "task_id": row.get("task_id"),
+        "mode": mode,
+        "benchmark": "humaneval",
+        "checkpoint_identity_sha256": identity_sha256,
+        "prompt_sha256": sha256(prompt.encode("utf-8")).hexdigest(),
+    }
+    mismatch = {
+        key: {"expected": value, "actual": record.get(key)}
+        for key, value in expected.items()
+        if record.get(key) != value
+    }
+    if mismatch:
+        raise ExperimentWorkerError(f"quality humaneval checkpoint {index} identity mismatch: {mismatch}")
+    token_ids = record.get("generated_token_ids")
+    if not isinstance(token_ids, list) or not all(isinstance(value, int) for value in token_ids):
+        raise ExperimentWorkerError(f"quality humaneval checkpoint {index} has invalid generated token IDs")
+    if record.get("generated_token_ids_sha256") != token_ids_sha256(token_ids):
+        raise ExperimentWorkerError(f"quality humaneval checkpoint {index} has an invalid token hash")
+    if record.get("finalized_output_tokens") != len(token_ids):
+        raise ExperimentWorkerError(f"quality humaneval checkpoint {index} has inconsistent token accounting")
+    if record.get("termination_kind") not in _TERMINATION_KINDS:
+        raise ExperimentWorkerError(f"quality humaneval checkpoint {index} has an invalid termination kind")
+    if not isinstance(record.get("finish_reason"), str) or not isinstance(record.get("stop_reason"), str):
+        raise ExperimentWorkerError(f"quality humaneval checkpoint {index} has invalid termination provenance")
+    expected_termination = _termination_kind(
+        token_ids,
+        finish_reason=str(record["finish_reason"]),
+        stop_reason=str(record["stop_reason"]),
+        config=config,
+    )
+    if record.get("termination_kind") != expected_termination:
+        raise ExperimentWorkerError(
+            f"quality humaneval checkpoint {index} termination kind does not match its completion"
+        )
+    passed = record.get("passed")
+    if not isinstance(passed, bool):
+        raise ExperimentWorkerError(f"quality humaneval checkpoint {index} passed field must be a boolean")
+    if record.get("exact_match") is not passed:
+        raise ExperimentWorkerError(f"quality humaneval checkpoint {index} exact_match is inconsistent with passed")
+    request_id = record.get("telemetry_request_id")
+    if not isinstance(request_id, str) or not request_id:
+        raise ExperimentWorkerError(f"quality humaneval checkpoint {index} has no telemetry request ID")
+    telemetry_path = _artifact_file(
+        artifact_root,
+        record.get("telemetry_path"),
+        f"quality humaneval checkpoint {index} telemetry",
+    )
+    if not _QUALITY_TELEMETRY_NAME.fullmatch(telemetry_path.name):
+        raise ExperimentWorkerError(f"quality humaneval checkpoint {index} uses an invalid telemetry attempt path")
+    telemetry = _quality_telemetry(mode, telemetry_path, request_id)
+    runtime = telemetry.get("int4_runtime")
+    if mode == CACHE_MODE_DIRECT:
+        if not isinstance(runtime, dict):
+            raise ExperimentWorkerError(
+                f"quality humaneval checkpoint {index} INT4 record has no mechanism telemetry"
+            )
+        if runtime.get("request_valid") is not True:
+            raise ExperimentWorkerError(
+                f"quality humaneval checkpoint {index} INT4 record invalidated its packed request"
+            )
+    return {
+        "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
+        "index": index,
+        "task_id": row["task_id"],
+        "mode": mode,
+        "benchmark": "humaneval",
+        "checkpoint_identity_sha256": identity_sha256,
+        "prompt_sha256": expected["prompt_sha256"],
+        "passed": passed,
+        "exact_match": passed,
+        "error_message": str(record.get("error_message", "")),
+        "generated_text": str(record.get("generated_text", "")),
+        "extracted_code": str(record.get("extracted_code", "")),
+        "generated_token_ids": token_ids,
+        "generated_token_ids_sha256": token_ids_sha256(token_ids),
+        "finalized_output_tokens": len(token_ids),
+        "finish_reason": str(record["finish_reason"]),
+        "stop_reason": str(record["stop_reason"]),
+        "termination_kind": expected_termination,
+        "telemetry_path": str(record["telemetry_path"]),
+        "telemetry_request_id": request_id,
+        "int4_runtime": runtime,
+    }
+
+
+def _run_quality_humaneval(
+    config: H100INT4Config,
+    mode: str,
+    process_root: Path,
+    artifact_root: Path,
+) -> dict[str, Any]:
+    telemetry_path = _next_quality_telemetry_path(process_root)
+    os.environ["DGKV_V1_TELEMETRY_PATH"] = str(telemetry_path)
+    os.environ["DGKV_V1_TELEMETRY_PROFILE"] = "0"
+    initialized = _initialize_engine(config, mode, process_root)
+    rows, humaneval = _humaneval_rows(config)
+    checkpoint_manifest_path, identity_sha256 = _quality_checkpoint_manifest(
+        process_root,
+        _quality_humaneval_identity(config, mode, initialized, humaneval),
+        expected_examples=config.humaneval_expected_examples,
+    )
+    records_root = process_root / "per_example"
+    records_root.mkdir(parents=True, exist_ok=True)
+    completed: dict[int, dict[str, Any]] = {}
+    expected_paths = {
+        _quality_record_path(records_root, int(row["index"])).name for row in rows
+    }
+    actual_paths = {path.name for path in records_root.glob("*.json")}
+    unexpected = actual_paths - expected_paths
+    if unexpected:
+        raise ExperimentWorkerError(f"quality checkpoint contains unexpected records: {sorted(unexpected)}")
+    for row in rows:
+        index = int(row["index"])
+        record_path = _quality_record_path(records_root, index)
+        if record_path.exists():
+            completed[index] = _validate_humaneval_record(
+                _read_json_object(record_path, f"quality humaneval checkpoint {index}"),
+                row,
+                mode=mode,
+                config=config,
+                identity_sha256=identity_sha256,
+                artifact_root=artifact_root,
+            )
+    for row in rows:
+        index = int(row["index"])
+        if index in completed:
+            continue
+        prompt = row.get("prompt")
+        test = row.get("test")
+        entry_point = row.get("entry_point")
+        if not isinstance(prompt, str) or not isinstance(test, str) or not isinstance(entry_point, str):
+            raise ExperimentWorkerError(f"HumanEval row {index} is missing required fields")
+        outputs = initialized["llm"].generate(
+            [prompt], initialized["sampling"], use_tqdm=False
+        )
+        if len(outputs) != 1 or len(outputs[0].outputs) != 1:
+            raise ExperimentWorkerError(f"HumanEval row {index} returned an unexpected output count")
+        request = outputs[0]
+        completion = outputs[0].outputs[0]
+        token_ids = [int(value) for value in completion.token_ids]
+        finish_reason = str(getattr(completion, "finish_reason", ""))
+        stop_reason = str(getattr(completion, "stop_reason", ""))
+        telemetry = _quality_telemetry(mode, telemetry_path, str(request.request_id))
+        extracted_code = _extract_code_completion(prompt, str(completion.text))
+        full_code = f"{prompt}\n{extracted_code}\n\n{test}\ncheck({entry_point})\n"
+        passed, error_msg = _execute_code_sandbox(
+            full_code,
+            timeout_seconds=config.humaneval_execution_timeout,
+        )
+        record = {
+            "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
+            "index": index,
+            "task_id": row["task_id"],
+            "mode": mode,
+            "benchmark": "humaneval",
+            "checkpoint_identity_sha256": identity_sha256,
+            "prompt_sha256": sha256(prompt.encode("utf-8")).hexdigest(),
+            "passed": passed,
+            "exact_match": passed,
+            "error_message": error_msg,
+            "generated_text": str(completion.text),
+            "extracted_code": extracted_code,
+            "generated_token_ids": token_ids,
+            "generated_token_ids_sha256": token_ids_sha256(token_ids),
+            "finalized_output_tokens": len(token_ids),
+            "finish_reason": finish_reason,
+            "stop_reason": stop_reason,
+            "termination_kind": _termination_kind(
+                token_ids,
+                finish_reason=finish_reason,
+                stop_reason=stop_reason,
+                config=config,
+            ),
+            "telemetry_request_id": str(request.request_id),
+            "telemetry_path": str(telemetry_path),
+            "int4_runtime": telemetry.get("int4_runtime"),
+        }
+        record_path = _quality_record_path(records_root, index)
+        atomic_write_json(record_path, record)
+        completed[index] = _validate_humaneval_record(
+            record,
+            row,
+            mode=mode,
+            config=config,
+            identity_sha256=identity_sha256,
+            artifact_root=artifact_root,
+        )
+    ordered = [completed[index] for index in range(config.humaneval_expected_examples)]
+    passed_count = sum(bool(row["passed"]) for row in ordered)
+    checkpoint = process_root / "per_example.jsonl"
+    atomic_write_text(
+        checkpoint,
+        "".join(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n" for record in ordered),
+    )
+    mechanism_summary = _quality_mechanism_summary(
+        mode=mode,
+        records=ordered,
+        artifact_root=artifact_root,
+        checkpoint_manifest_path=checkpoint_manifest_path,
+    )
+    mechanism_summary_path = process_root / "quality_mechanism_summary.json"
+    atomic_write_json(mechanism_summary_path, mechanism_summary)
+    return {
+        "schema_version": 1,
+        "stage": "quality",
+        "benchmark": "humaneval",
+        "mode": mode,
+        "dataset_repository": config.humaneval_repository,
+        "dataset_revision": config.humaneval_revision,
+        "examples": len(ordered),
+        "correct": passed_count,
+        "exact_match": passed_count / len(ordered),
+        "pass_at_1": passed_count / len(ordered),
+        "per_example_path": str(checkpoint),
+        "per_example_sha256": sha256_file(checkpoint),
+        "quality_checkpoint_manifest_path": str(checkpoint_manifest_path),
+        "quality_checkpoint_manifest_sha256": sha256_file(checkpoint_manifest_path),
+        "quality_mechanism_summary_path": str(mechanism_summary_path),
+        "quality_mechanism_summary_sha256": sha256_file(mechanism_summary_path),
+        "telemetry_files": mechanism_summary["telemetry_files"],
+        "termination_kinds": mechanism_summary["termination_kinds"],
+        "runtime": initialized["runtime"],
+    }
+
+
+def _validate_humaneval_result(
+    artifact_root: Path,
+    config: H100INT4Config,
+    result: Mapping[str, Any],
+    *,
+    expected_examples: int,
+) -> dict[int, dict[str, Any]]:
+    mode = str(result.get("mode"))
+    _validate_eager_runtime(result, label=f"quality humaneval {mode}")
+    if int(result.get("examples", -1)) != expected_examples:
+        raise ExperimentWorkerError(f"quality humaneval {mode} has an incomplete HumanEval result")
+    per_example_path = _artifact_file(
+        artifact_root,
+        result.get("per_example_path"),
+        f"quality humaneval {mode} per-example JSONL",
+    )
+    if result.get("per_example_sha256") != sha256_file(per_example_path):
+        raise ExperimentWorkerError(f"quality humaneval {mode} per-example JSONL checksum is invalid")
+    checkpoint_path = _artifact_file(
+        artifact_root,
+        result.get("quality_checkpoint_manifest_path"),
+        f"quality humaneval {mode} checkpoint manifest",
+    )
+    if result.get("quality_checkpoint_manifest_sha256") != sha256_file(checkpoint_path):
+        raise ExperimentWorkerError(f"quality humaneval {mode} checkpoint manifest checksum is invalid")
+    checkpoint = _read_json_object(checkpoint_path, f"quality humaneval {mode} checkpoint manifest")
+    rows, humaneval = _humaneval_rows(config)
+    expected_identity = _quality_humaneval_identity(config, mode, result, humaneval)
+    expected_checkpoint = {
+        "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
+        "identity": expected_identity,
+        "identity_sha256": _canonical_sha256(expected_identity),
+        "expected_examples": expected_examples,
+    }
+    if checkpoint != expected_checkpoint:
+        raise ExperimentWorkerError(
+            f"quality humaneval {mode} checkpoint manifest does not match the immutable quality contract"
+        )
+    mechanism_path = _artifact_file(
+        artifact_root,
+        result.get("quality_mechanism_summary_path"),
+        f"quality humaneval {mode} mechanism summary",
+    )
+    if result.get("quality_mechanism_summary_sha256") != sha256_file(mechanism_path):
+        raise ExperimentWorkerError(f"quality humaneval {mode} mechanism summary checksum is invalid")
+    mechanism = _read_json_object(mechanism_path, f"quality humaneval {mode} mechanism summary")
+    if (
+        mechanism.get("schema_version") != QUALITY_CHECKPOINT_SCHEMA_VERSION
+        or mechanism.get("stage") != "quality"
+        or mechanism.get("mode") != mode
+        or mechanism.get("requests") != expected_examples
+        or mechanism.get("all_request_contracts_valid") is not True
+    ):
+        raise ExperimentWorkerError(f"quality humaneval {mode} mechanism summary is incomplete")
+    if (
+        mechanism.get("checkpoint_manifest_path") != str(checkpoint_path)
+        or mechanism.get("checkpoint_manifest_sha256") != sha256_file(checkpoint_path)
+    ):
+        raise ExperimentWorkerError(
+            f"quality humaneval {mode} mechanism summary does not bind its checkpoint manifest"
+        )
+    records = _quality_records(per_example_path, mode=mode, expected_examples=expected_examples)
+    if len(rows) != expected_examples:
+        raise ExperimentWorkerError(f"quality humaneval {mode} HumanEval lock has an unexpected row count")
+    identity_sha256 = expected_checkpoint["identity_sha256"]
+    validated_records: dict[int, dict[str, Any]] = {}
+    request_ids: set[str] = set()
+    process_id = result.get("process_id", "")
+    for row in rows:
+        index = int(row["index"])
+        validated_records[index] = _validate_humaneval_record(
+            records[index],
+            row,
+            mode=mode,
+            config=config,
+            identity_sha256=identity_sha256,
+            artifact_root=artifact_root,
+        )
+        if process_id:
+            per_index_path = _artifact_file(
+                artifact_root,
+                f"processes/{process_id}/per_example/{index:04d}.json",
+                f"quality humaneval {mode} per-index checkpoint {index}",
+            )
+            if _read_json_object(per_index_path, f"quality humaneval {mode} per-index checkpoint {index}") != validated_records[index]:
+                raise ExperimentWorkerError(
+                    f"quality humaneval {mode} ordered JSONL differs from atomic checkpoint {index}"
+                )
+        request_id = str(validated_records[index]["telemetry_request_id"])
+        if request_id in request_ids:
+            raise ExperimentWorkerError(f"quality humaneval {mode} reuses telemetry request ID {request_id}")
+        request_ids.add(request_id)
+    return validated_records
+
+
 def _write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None:
     buffer = io.StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=fields)
@@ -1807,22 +2244,49 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
     profile_csv = artifact_root / "results" / "profile.csv"
     _write_csv(profile_csv, profile_rows, list(profile_rows[0]))
 
-    quality = {str(entry[1].get("mode")): entry[1] for entry in quality_entries}
-    if len(quality_entries) != len(config.formal_comparison_modes) or set(quality) != set(
+    gsm8k_entries = [
+        entry for entry in quality_entries
+        if getattr(entry[0], "benchmark", "gsm8k") in ("gsm8k", None) and entry[1].get("benchmark", "gsm8k") == "gsm8k"
+    ]
+    humaneval_entries = [
+        entry for entry in quality_entries
+        if getattr(entry[0], "benchmark", None) == "humaneval" or entry[1].get("benchmark") == "humaneval"
+    ]
+    gsm8k_quality = {str(entry[1].get("mode")): entry[1] for entry in gsm8k_entries}
+    if len(gsm8k_entries) != len(config.formal_comparison_modes) or set(gsm8k_quality) != set(
         config.formal_comparison_modes
     ):
-        raise ExperimentWorkerError("quality stage requires exactly both formal comparison modes")
+        raise ExperimentWorkerError("quality stage requires exactly both formal comparison modes for GSM8K")
+
+    he_quality = {str(entry[1].get("mode")): entry[1] for entry in humaneval_entries}
+    if len(humaneval_entries) != len(config.formal_comparison_modes) or set(he_quality) != set(
+        config.formal_comparison_modes
+    ):
+        raise ExperimentWorkerError("quality stage requires exactly both formal comparison modes for HumanEval")
+
     f16_records = _validate_quality_result(
         artifact_root,
         config,
-        quality[CACHE_MODE_F16],
+        gsm8k_quality[CACHE_MODE_F16],
         expected_examples=config.gsm8k_expected_examples,
     )
     int4_records = _validate_quality_result(
         artifact_root,
         config,
-        quality[CACHE_MODE_DIRECT],
+        gsm8k_quality[CACHE_MODE_DIRECT],
         expected_examples=config.gsm8k_expected_examples,
+    )
+    he_f16_records = _validate_humaneval_result(
+        artifact_root,
+        config,
+        he_quality[CACHE_MODE_F16],
+        expected_examples=config.humaneval_expected_examples,
+    )
+    he_int4_records = _validate_humaneval_result(
+        artifact_root,
+        config,
+        he_quality[CACHE_MODE_DIRECT],
+        expected_examples=config.humaneval_expected_examples,
     )
     quality_termination_classes = _assert_same_termination_contract(
         {
@@ -1831,14 +2295,32 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
         },
         label="quality",
     )
+    he_termination_classes = _assert_same_termination_contract(
+        {
+            CACHE_MODE_F16: list(he_f16_records.values()),
+            CACHE_MODE_DIRECT: list(he_int4_records.values()),
+        },
+        label="humaneval",
+    )
     quality_mechanisms = {
         mode: _read_json_object(
             _artifact_file(
                 artifact_root,
-                quality[mode].get("quality_mechanism_summary_path"),
+                gsm8k_quality[mode].get("quality_mechanism_summary_path"),
                 f"quality {mode} mechanism summary",
             ),
             f"quality {mode} mechanism summary",
+        )
+        for mode in config.formal_comparison_modes
+    }
+    he_mechanisms = {
+        mode: _read_json_object(
+            _artifact_file(
+                artifact_root,
+                he_quality[mode].get("quality_mechanism_summary_path"),
+                f"quality humaneval {mode} mechanism summary",
+            ),
+            f"quality humaneval {mode} mechanism summary",
         )
         for mode in config.formal_comparison_modes
     }
@@ -1850,6 +2332,7 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
             "experiment": "h100_fp8_int4",
             "all_quality_request_contracts_valid": True,
             "modes": quality_mechanisms,
+            "humaneval_modes": he_mechanisms,
         },
     )
     changed = []
@@ -1869,6 +2352,25 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
             )
     changed_path = artifact_root / "results" / "quality_changed.jsonl"
     atomic_write_text(changed_path, "".join(json.dumps(row, sort_keys=True) + "\n" for row in changed))
+
+    he_changed = []
+    for index in range(config.humaneval_expected_examples):
+        f16 = he_f16_records[index]
+        int4 = he_int4_records[index]
+        if f16["passed"] != int4["passed"]:
+            he_changed.append(
+                {
+                    "index": index,
+                    "task_id": f16["task_id"],
+                    "kv_f16_passed": f16["passed"],
+                    "int4_canvas256_passed": int4["passed"],
+                    "kv_f16_error": f16.get("error_message", ""),
+                    "int4_canvas256_error": int4.get("error_message", ""),
+                }
+            )
+    he_changed_path = artifact_root / "results" / "quality_humaneval_changed.jsonl"
+    atomic_write_text(he_changed_path, "".join(json.dumps(row, sort_keys=True) + "\n" for row in he_changed))
+
     summary = {
         "schema_version": RESULT_ENVELOPE_SCHEMA_VERSION,
         "experiment": "h100_fp8_int4",
@@ -1893,16 +2395,36 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
         },
         "numerical_generated_token_hashes": numerical_generated_hashes,
         "quality": {
-            mode: {
-                "examples": quality[mode]["examples"],
-                "correct": quality[mode]["correct"],
-                "exact_match": quality[mode]["exact_match"],
-            }
-            for mode in config.formal_comparison_modes
+            "gsm8k": {
+                mode: {
+                    "examples": gsm8k_quality[mode]["examples"],
+                    "correct": gsm8k_quality[mode]["correct"],
+                    "exact_match": gsm8k_quality[mode]["exact_match"],
+                }
+                for mode in config.formal_comparison_modes
+            },
+            "humaneval": {
+                mode: {
+                    "examples": he_quality[mode]["examples"],
+                    "passed": he_quality[mode]["correct"],
+                    "pass_at_1": he_quality[mode]["exact_match"],
+                }
+                for mode in config.formal_comparison_modes
+            },
+            **{
+                mode: {
+                    "examples": gsm8k_quality[mode]["examples"],
+                    "correct": gsm8k_quality[mode]["correct"],
+                    "exact_match": gsm8k_quality[mode]["exact_match"],
+                }
+                for mode in config.formal_comparison_modes
+            },
         },
         "quality_termination_classes": quality_termination_classes,
+        "quality_humaneval_termination_classes": he_termination_classes,
         "quality_mechanism_summary": str(quality_mechanism_summary_path),
         "quality_changed_examples": len(changed),
+        "quality_humaneval_changed_examples": len(he_changed),
         "observed_tps_is_separate_from_derived_tps": True,
     }
     summary_path = artifact_root / "results" / "summary.json"
@@ -1929,6 +2451,8 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
         "numerical_error_csv_sha256": sha256_file(numerical_error_csv),
         "changed_examples": str(changed_path),
         "changed_examples_sha256": sha256_file(changed_path),
+        "humaneval_changed_examples": str(he_changed_path),
+        "humaneval_changed_examples_sha256": sha256_file(he_changed_path),
         "quality_mechanism_summary": str(quality_mechanism_summary_path),
         "quality_mechanism_summary_sha256": sha256_file(quality_mechanism_summary_path),
         "checksum_finalization": "orchestrator_parent_required",
@@ -1980,7 +2504,10 @@ def run_worker(args: argparse.Namespace) -> Path:
     elif args.stage == "quality":
         if args.mode is None:
             raise ExperimentWorkerError("quality requires --mode")
-        payload = _run_quality(config, args.mode, process_root, artifact_root)
+        if getattr(args, "benchmark", "gsm8k") == "humaneval":
+            payload = _run_quality_humaneval(config, args.mode, process_root, artifact_root)
+        else:
+            payload = _run_quality(config, args.mode, process_root, artifact_root)
     elif args.stage == "aggregate":
         _validate_data_stage_snapshot(config, artifact_root)
         payload = _aggregate(config, artifact_root)
@@ -2014,6 +2541,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode")
     parser.add_argument("--capacity", type=int)
     parser.add_argument("--profile-cuda", action="store_true")
+    parser.add_argument(
+        "--benchmark",
+        choices=("gsm8k", "humaneval"),
+        default="gsm8k",
+    )
     return parser
 
 

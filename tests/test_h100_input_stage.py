@@ -16,10 +16,13 @@ from dgkv.int4_runtime.config import load_h100_int4_config
 from dgkv.int4_runtime.input_stage import (
     GSM8K_CONFIG,
     GSM8K_SPLIT,
+    HUMANEVAL_CONFIG,
+    HUMANEVAL_SPLIT,
     InputStageError,
     _runtime_hf_home,
     config_contract_sha256,
     validate_gsm8k_lock,
+    validate_humaneval_lock,
     validate_persistent_root,
 )
 from dgkv.v1_test_benchmark import V1TestBenchmarkError
@@ -62,6 +65,11 @@ def test_staging_requires_explicit_authorization_before_any_input_download(
     monkeypatch.setattr(
         input_stage,
         "_stage_gsm8k_lock",
+        lambda *_: pytest.fail("staging must be authorized before dataset download"),
+    )
+    monkeypatch.setattr(
+        input_stage,
+        "_stage_humaneval_lock",
         lambda *_: pytest.fail("staging must be authorized before dataset download"),
     )
 
@@ -119,6 +127,11 @@ def test_staging_rejects_cuda_hosts_before_any_input_download(
         "_stage_gsm8k_lock",
         lambda *_: pytest.fail("a CUDA host must be rejected before dataset staging"),
     )
+    monkeypatch.setattr(
+        input_stage,
+        "_stage_humaneval_lock",
+        lambda *_: pytest.fail("a CUDA host must be rejected before dataset staging"),
+    )
 
     with pytest.raises(InputStageError, match="prohibited on a GPU/H100 runtime"):
         input_stage.stage_h100_inputs(CONFIG_PATH, tmp_path)
@@ -173,4 +186,41 @@ def test_gsm8k_lock_requires_pinned_identity_checksum_and_order(tmp_path: Path) 
     verified = validate_gsm8k_lock(tmp_path, config)
 
     assert verified["examples"] == 1319
+    assert verified["sha256"] == manifest["sha256"]
+
+
+def test_humaneval_lock_requires_pinned_identity_checksum_and_order(tmp_path: Path) -> None:
+    config = load_h100_int4_config(CONFIG_PATH)
+    lock = tmp_path / "datasets" / "humaneval" / config.humaneval_revision / "test.jsonl"
+    rows = [
+        json.dumps(
+            {
+                "index": index,
+                "task_id": f"HumanEval/{index}",
+                "prompt": f"def f_{index}():\n",
+                "canonical_solution": "    return 42\n",
+                "test": f"assert f_{index}() == 42",
+                "entry_point": f"f_{index}",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        for index in range(config.humaneval_expected_examples)
+    ]
+    atomic_write_text(lock, "\n".join(rows) + "\n")
+    manifest = {
+        "schema_version": 1,
+        "repository": config.humaneval_repository,
+        "revision": config.humaneval_revision,
+        "config": HUMANEVAL_CONFIG,
+        "split": HUMANEVAL_SPLIT,
+        "examples": config.humaneval_expected_examples,
+        "lock_relative_path": str(lock.relative_to(tmp_path)),
+        "sha256": sha256_file(lock),
+    }
+    (lock.parent / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    verified = validate_humaneval_lock(tmp_path, config)
+
+    assert verified["examples"] == 164
     assert verified["sha256"] == manifest["sha256"]

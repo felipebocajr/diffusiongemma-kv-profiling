@@ -173,7 +173,7 @@ def test_plan_models_the_full_validated_predecessor_chain() -> None:
         if spec.stage == "memory"
     )
     assert plan[-1].stage == "aggregate"
-    assert len(plan[-1].depends_on) == 2
+    assert len(plan[-1].depends_on) == 4
 
 
 def test_manifest_rejects_release_or_plan_identity_drift() -> None:
