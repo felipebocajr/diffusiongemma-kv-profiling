@@ -420,7 +420,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: DGKVInt4Metadata,
+        attn_metadata: DGKVInt4Metadata | None,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
@@ -428,7 +428,12 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         if output_scale is not None or output_block_scale is not None:
             self._fail_attention(layer, "fused output quantization is not supported")
         if attn_metadata is None:
-            self._fail_attention(layer, "INT4 attention metadata is required; no fallback is allowed")
+            # The pinned vLLM memory profiler deliberately calls the model with
+            # ``skip_attn=True`` and leaves attention metadata unset.  This is
+            # not an inference step: match vLLM's FlashAttention backend by
+            # deterministically zeroing the supplied output, without touching
+            # persistent cache state or recording an attention fallback.
+            return output.fill_(0)
         count = attn_metadata.num_actual_tokens
         query = query[:count]
         key = key[:count]

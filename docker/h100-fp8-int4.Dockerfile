@@ -44,6 +44,7 @@ RUN apt-get update \
     && git clone --filter=blob:none --no-checkout https://github.com/vllm-project/vllm.git /tmp/vllm \
     && git -C /tmp/vllm fetch --depth=1 origin ee0da84ab9e04ac7610e28580af62c365e898389 \
     && git -C /tmp/vllm checkout --detach ee0da84ab9e04ac7610e28580af62c365e898389 \
+    && printf '%s\n' ee0da84ab9e04ac7610e28580af62c365e898389 > /opt/dgkv/VLLM_COMMIT \
     && VLLM_PACKAGE="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent)')" \
     && cmp -s /tmp/vllm/vllm/config/cache.py "$VLLM_PACKAGE/config/cache.py" \
     && cmp -s /tmp/vllm/vllm/model_executor/models/diffusion_gemma.py "$VLLM_PACKAGE/model_executor/models/diffusion_gemma.py" \

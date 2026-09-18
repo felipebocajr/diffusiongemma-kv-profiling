@@ -52,9 +52,21 @@ image digest, source commit, config hash, and process plan:
 The historical pre-fix root must not be reused for the final comparison. Neither
 command creates, starts, stops, or terminates a Pod.
 
+Worker output is mirrored to the SSH console and appended to the persistent
+`process.log`. Every failed attempt also writes an immutable, hash-bound
+`processes/<process-id>/failures/attempt_<NN>.json` with its phase, return code
+or signal, classified cause, decisive message, and a bounded credential-redacted
+log tail. Inspect all failed or interrupted stages without rerunning the model:
+
+```bash
+python3 -m dgkv.int4_runtime.failure_inspection \
+  --artifact-root /workspace/dgkv-data/artifacts/h100-fp8-int4-<run>
+```
+
 One timestamped `/workspace/dgkv-data/artifacts/h100-fp8-int4-*` directory
 contains the run manifest and resumable state, every independent process
-log/result, `inputs_manifest.json`, the final `throughput.csv`, `memory.csv`,
+log/result and failed-attempt report, `inputs_manifest.json`, the final
+`throughput.csv`, `memory.csv`,
 `profile.csv`, `profile_steps.csv`, `profile_components.csv`,
 `profile_summary.csv`, profile plots, `numerical_error.csv`, `quality_changed.jsonl`,
 `quality_mechanism_summary.json`, `summary.json`, and `SHA256SUMS`. The
@@ -89,7 +101,13 @@ The **v1-test benchmark** is an intermediate H100/FP8 validation, not the comple
 
 The image build is manual through **Publish H100 FP8 INT4 experiment image**.
 It validates the locked source and a local candidate image before publishing a
-digest. It starts SSH plus an idle foreground process and never launches inference.
+digest. The candidate and the published digest both run the non-GPU release
+audit, which verifies the embedded vLLM commit and executes the installed
+metadata-free profiler forward against the DGKV backend. The explicit runner
+repeats it before input/model loading and persists the latest report under
+`artifacts/release-audits`; stage `01-preflight` binds the same audit into the
+experiment result before loading the F16 engine. The image starts SSH plus an
+idle foreground process and never launches inference.
 After a fresh live H100/price/image check and explicit authorization, run it inside
 the authorized environment:
 

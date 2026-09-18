@@ -344,6 +344,8 @@ def test_recovered_result_is_eligible_for_aggregate_loading(tmp_path: Path) -> N
     )
     record = state["processes"][spec.process_id]  # type: ignore[index]
     record["status"] = "running"  # type: ignore[index]
+    record["attempts"] = 2  # type: ignore[index]
+    record["current_attempt"] = 2  # type: ignore[index]
     record.pop("result", None)  # type: ignore[union-attr]
     record.pop("result_sha256", None)  # type: ignore[union-attr]
     record.pop("returncode", None)  # type: ignore[union-attr]
@@ -361,6 +363,8 @@ def test_recovered_result_is_eligible_for_aggregate_loading(tmp_path: Path) -> N
     assert recovered["returncode"] == 0  # type: ignore[index]
     assert recovered["recovered_on_resume"] is True  # type: ignore[index]
     assert isinstance(recovered["recovered_at_utc"], str)  # type: ignore[index]
+    assert recovered["successful_attempt"] == 2  # type: ignore[index]
+    assert "current_attempt" not in recovered
     atomic_write_json(tmp_path / "state.json", state)
 
     manifest, completed = _completed_results(tmp_path)

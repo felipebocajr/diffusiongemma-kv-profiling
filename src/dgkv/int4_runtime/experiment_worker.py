@@ -46,6 +46,7 @@ from dgkv.int4_runtime.profile_report import (
     summarize_profile_components,
     write_profile_plots,
 )
+from dgkv.int4_runtime.release_audit import run_release_audit
 from dgkv.v1_test_benchmark import (
     _load_telemetry_record,
     _resolved_attention_backend,
@@ -2763,6 +2764,7 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
 
 
 def _preflight(config: H100INT4Config, process_root: Path) -> dict[str, Any]:
+    release_audit = run_release_audit(config)
     initialized = _initialize_engine(config, CACHE_MODE_F16, process_root)
     return {
         "schema_version": 1,
@@ -2770,6 +2772,7 @@ def _preflight(config: H100INT4Config, process_root: Path) -> dict[str, Any]:
         "mode": CACHE_MODE_F16,
         "generated_text": False,
         "profile_cuda": False,
+        "release_audit": release_audit,
         "runtime": initialized["runtime"],
     }
 

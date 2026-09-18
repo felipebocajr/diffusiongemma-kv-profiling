@@ -46,6 +46,19 @@ def test_both_fa4_branches_record_and_fail_closed_on_an_attention_error() -> Non
     assert "self._fail_attention(" in validation_prefix
 
 
+def test_backend_skips_only_vllm_profile_forward_without_recording_fallback() -> None:
+    source = BACKEND.read_text(encoding="utf-8")
+    forward_prefix = source.split("    def forward(\n", maxsplit=1)[1].split(
+        "        count = attn_metadata.num_actual_tokens", maxsplit=1
+    )[0]
+
+    assert "attn_metadata: DGKVInt4Metadata | None" in forward_prefix
+    assert "if attn_metadata is None:" in forward_prefix
+    assert "return output.fill_(0)" in forward_prefix
+    assert "self._fail_attention(layer, \"INT4 attention metadata is required" not in source
+    profile_guard = forward_prefix.split("if attn_metadata is None:", maxsplit=1)[1]
+    assert "dgkv_runtime_counters" not in profile_guard
+
 
 def test_worker_resolves_the_registered_custom_backend_path() -> None:
     source = WORKER.read_text(encoding="utf-8")

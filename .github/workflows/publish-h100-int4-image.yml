@@ -85,6 +85,12 @@ jobs:
             -m dgkv.int4_runtime.experiment --help
           docker run --rm --entrypoint python3 dgkv-h100-int4-validate:${{ github.sha }} \
             -m dgkv.int4_runtime.experiment_worker --help
+          # Exercise the installed vLLM profiler/DGKV metadata-free attention
+          # handshake. This is a real method call, not a source sentinel, and
+          # needs neither model weights nor a GPU.
+          docker run --rm --entrypoint python3 dgkv-h100-int4-validate:${{ github.sha }} \
+            -m dgkv.int4_runtime.release_audit \
+            --config /opt/dgkv/configs/h100_fp8_int4.yaml
           # The default entrypoint may only start SSH and exec this harmless
           # command; it must not construct an engine or begin inference.
           docker run --rm dgkv-h100-int4-validate:${{ github.sha }} true
@@ -128,6 +134,9 @@ jobs:
           '
           docker run --rm --entrypoint /bin/sh "${IMAGE_REF}" \
             -c "python3 -m pip check 2>&1 | grep -vE 'pygobject|nixl' | grep . && exit 1 || true"
+          docker run --rm --entrypoint python3 "${IMAGE_REF}" \
+            -m dgkv.int4_runtime.release_audit \
+            --config /opt/dgkv/configs/h100_fp8_int4.yaml
       - name: Record immutable digest
         env:
           IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}

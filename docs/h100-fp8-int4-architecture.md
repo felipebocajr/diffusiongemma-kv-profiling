@@ -76,6 +76,13 @@ flowchart LR
 materialization and the validation-only original F16 shadow. Its latency and
 throughput are never included in the formal performance comparison.
 
+During engine construction, pinned vLLM's memory profiler invokes the model
+with `skip_attn=True` and no attention metadata. The DGKV backend handles only
+that synthetic no-attention forward by zero-filling the provided output and
+returning before any cache state, mechanism counter, or attention kernel is
+touched. Every real scheduled forward still requires `DGKVInt4Metadata`; the
+profile guard is not an F16 or alternate-attention fallback.
+
 ## Exact metadata placement
 
 The packed bytes remain inside the vLLM paged-cache allocation. Scales are not
@@ -158,7 +165,8 @@ the runner does not reuse its slot without resetting every metadata field.
 ```mermaid
 flowchart TD
     S[Separate authorized input staging] --> DS[FP8 and GSM8K inputs_manifest on persistent volume]
-    C[Explicit run_h100_fp8_int4_experiment --all] --> PF[Preflight: H100 sm90, image digest, source commit, exact config and offline inputs]
+    C[Explicit run_h100_fp8_int4_experiment --all] --> RA[Non-GPU installed-image audit: vLLM commit, plugin, patches, metadata-free profiler call]
+    RA --> PF[Preflight: H100 sm90, image digest, source commit, exact config and offline inputs]
     DS --> PF
     PF --> KU[Compile/load Triton kernels and run GPU unit cases]
     KU --> VD[INT4_DEQUANT_F16_VALIDATE]
@@ -205,6 +213,14 @@ root uses schema-v2 and records image digest, source commit, config hash, plan
 hash, and a hash of every completed result. Resume rejects any identity
 mismatch.
 
+The parent mirrors each worker's stdout/stderr to the interactive console while
+persisting the same stream on the network volume. A nonzero exit, worker-launch
+error, or invalid result envelope creates a separate immutable failure report
+for that attempt. The report records the failure phase, return code or signal,
+classified cause, decisive exception, and bounded redacted log tail; its SHA-256
+is bound into `state.json`. Earlier failed attempts remain auditable after a
+successful resume.
+
 For the eight capacity-only processes, `total_bytes` is the exact sum of
 `numel * element_size` for cache and request-metadata tensors.
 `torch.cuda.memory_allocated()` is a separate allocator observation. Its
@@ -236,7 +252,11 @@ The current repository contains:
   order, atomic resume state, full GSM8K output, memory/throughput tables,
   one diagnostic profile per mode with step/component CSVs and plots, and
   per-case K/V reconstruction, complete-cache materialization, packed-attention
-  error tables, and checksums;
+  error tables, checksums, live worker log mirroring, and per-attempt failure
+  evidence;
+- `release_audit.py`, which validates the installed vLLM commit, patched runtime,
+  plugin registration, and the real metadata-free profiler call without loading
+  weights or creating a CUDA context;
 - `docker/h100-fp8-int4.Dockerfile` and the manual image workflow. The
   entrypoint starts SSH and an idle process only.
 

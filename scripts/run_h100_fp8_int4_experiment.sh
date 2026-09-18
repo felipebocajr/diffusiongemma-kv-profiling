@@ -94,6 +94,15 @@ export TRANSFORMERS_CACHE="${HF_HOME}/hub"
 export VLLM_USE_V2_MODEL_RUNNER=1
 export PYTHONPATH="${PROJECT_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
 
+# Fail before model/input loading if the installed image no longer satisfies
+# the exact pinned vLLM/DGKV profiler contract. Keep the latest audit on the
+# network volume so a disconnected SSH session does not erase the evidence.
+RELEASE_AUDIT_ROOT="${PERSISTENT_ROOT}/artifacts/release-audits"
+install -d -m 0755 "${RELEASE_AUDIT_ROOT}"
+python3 -m dgkv.int4_runtime.release_audit \
+  --config "${PROJECT_ROOT}/configs/h100_fp8_int4.yaml" \
+  --output "${RELEASE_AUDIT_ROOT}/${DGKV_SOURCE_COMMIT}.json"
+
 if [[ "${1:-}" == "--resume" ]]; then
   [[ $# -ge 2 ]] || {
     echo "usage: $0 --resume ARTIFACT_ROOT [--stage STAGE ...]" >&2

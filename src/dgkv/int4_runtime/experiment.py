@@ -21,10 +21,16 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from dgkv.capture_io import atomic_write_json, atomic_write_text, sha256_file, write_sha256sums
 from dgkv.int4_runtime.config import load_h100_int4_config
+from dgkv.int4_runtime.failure_inspection import (
+    FailureInspectionError,
+    build_failure_report,
+    inspect_artifact_failures,
+    write_failure_report,
+)
 from dgkv.int4_runtime.input_stage import InputStageError, validate_persistent_root
 from dgkv.int4_runtime.layout import CACHE_MODE_DIRECT, CACHE_MODE_F16, CACHE_MODE_VALIDATE
 
@@ -418,6 +424,12 @@ def _load_state(
         config_sha256=config_sha256,
         process_plan_sha256=process_plan_sha256,
     )
+    try:
+        inspect_artifact_failures(path.parent)
+    except FailureInspectionError as error:
+        raise ExperimentOrchestrationError(
+            f"resume failure history is invalid: {error}"
+        ) from error
     return state
 
 
@@ -752,6 +764,9 @@ def _record_complete(
             "result_sha256": sha256_file(path),
         }
     )
+    record.pop("current_attempt", None)
+    if isinstance(record.get("attempts"), int):
+        record["successful_attempt"] = record["attempts"]
     if recovered:
         # The worker result was authenticated against the immutable process
         # specification above.  A crash after its log closed but before the
@@ -855,6 +870,105 @@ def _remove_stale_checksums(artifact_root: Path) -> None:
         checksum_path.unlink()
 
 
+def _run_logged_command(command: list[str], log: TextIO) -> int:
+    """Run one worker while mirroring its output to the SSH-visible console."""
+    process = subprocess.Popen(
+        command,
+        cwd=PROJECT_ROOT,
+        env=os.environ.copy(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    if process.stdout is None:  # pragma: no cover - guaranteed by stdout=PIPE
+        process.terminate()
+        raise ExperimentOrchestrationError("worker stdout pipe was not created")
+    mirror_enabled = True
+    try:
+        for line in process.stdout:
+            log.write(line)
+            log.flush()
+            if mirror_enabled:
+                try:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                except BrokenPipeError:
+                    mirror_enabled = False
+        return process.wait()
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        raise
+    finally:
+        process.stdout.close()
+        log.flush()
+        os.fsync(log.fileno())
+
+
+def _record_attempt_failure(
+    *,
+    spec: ProcessSpec,
+    attempt: int,
+    phase: str,
+    artifact_root: Path,
+    process_root: Path,
+    log_path: Path,
+    record: dict[str, Any],
+    started_at_utc: str,
+    finished_at_utc: str,
+    returncode: int | None,
+    exception: BaseException | None = None,
+) -> dict[str, Any]:
+    """Persist immutable failure evidence and bind it into resumable state."""
+    report_path = process_root / "failures" / f"attempt_{attempt:02d}.json"
+    report_relative = str(report_path.relative_to(artifact_root))
+    log_relative = str(log_path.relative_to(artifact_root))
+    payload = build_failure_report(
+        process_id=spec.process_id,
+        stage=spec.stage,
+        mode=spec.mode,
+        attempt=attempt,
+        phase=phase,
+        log_path=log_path,
+        log_path_relative=log_relative,
+        started_at_utc=started_at_utc,
+        finished_at_utc=finished_at_utc,
+        returncode=returncode,
+        exception=exception,
+    )
+    digest = write_failure_report(report_path, payload)
+    entry = {
+        "attempt": attempt,
+        "phase": phase,
+        "category": payload["category"],
+        "summary": payload["summary"],
+        "path": report_relative,
+        "sha256": digest,
+    }
+    failures = record.setdefault("failures", [])
+    if not isinstance(failures, list):
+        raise ExperimentOrchestrationError(f"{spec.process_id} failure history is invalid")
+    failures.append(entry)
+    record["latest_failure"] = entry
+    return entry
+
+
+def _failure_guidance(artifact_root: Path, failure: Mapping[str, Any]) -> str:
+    report = artifact_root / str(failure["path"])
+    return (
+        f"report {report}; inspect all attempts with: {sys.executable} -m "
+        f"dgkv.int4_runtime.failure_inspection --artifact-root {artifact_root}"
+    )
+
+
 def _run_process(
     spec: ProcessSpec,
     *,
@@ -890,33 +1004,81 @@ def _run_process(
         command.append("--profile-cuda")
     _remove_stale_checksums(artifact_root)
     record = state["processes"][spec.process_id]
+    attempt = int(record.get("attempts", 0)) + 1
+    started_at_utc = datetime.now(UTC).isoformat()
     record.update(
         {
             "status": "running",
-            "started_at_utc": datetime.now(UTC).isoformat(),
+            "started_at_utc": started_at_utc,
             "command": command,
+            "attempts": attempt,
+            "current_attempt": attempt,
         }
     )
     state["finalization"] = {"status": "pending"}
     atomic_write_json(artifact_root / "state.json", state)
     log_path = process_root / "process.log"
     with log_path.open("a", encoding="utf-8") as log:
-        completed = subprocess.run(
-            command,
-            cwd=PROJECT_ROOT,
-            env=os.environ.copy(),
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            check=False,
-            text=True,
-        )
-    record["finished_at_utc"] = datetime.now(UTC).isoformat()
-    record["returncode"] = completed.returncode
-    if completed.returncode != 0:
+        log.write(f"\n=== attempt {attempt} started {started_at_utc} ===\n")
+        log.flush()
+        try:
+            returncode = _run_logged_command(command, log)
+        except Exception as error:
+            finished_at_utc = datetime.now(UTC).isoformat()
+            log.write(
+                f"\n[orchestrator] worker launch/stream failure: "
+                f"{type(error).__name__}: {error}\n"
+            )
+            log.flush()
+            record.update(
+                {
+                    "status": "failed",
+                    "finished_at_utc": finished_at_utc,
+                    "returncode": None,
+                }
+            )
+            failure = _record_attempt_failure(
+                spec=spec,
+                attempt=attempt,
+                phase="worker_launch_or_stream",
+                artifact_root=artifact_root,
+                process_root=process_root,
+                log_path=log_path,
+                record=record,
+                started_at_utc=started_at_utc,
+                finished_at_utc=finished_at_utc,
+                returncode=None,
+                exception=error,
+            )
+            atomic_write_json(artifact_root / "state.json", state)
+            raise ExperimentOrchestrationError(
+                f"{spec.process_id} could not run ({failure['category']}: "
+                f"{failure['summary']}); {_failure_guidance(artifact_root, failure)}"
+            ) from error
+        finished_at_utc = datetime.now(UTC).isoformat()
+        log.write(f"=== attempt {attempt} finished {finished_at_utc} rc={returncode} ===\n")
+        log.flush()
+        os.fsync(log.fileno())
+    record["finished_at_utc"] = finished_at_utc
+    record["returncode"] = returncode
+    if returncode != 0:
         record["status"] = "failed"
+        failure = _record_attempt_failure(
+            spec=spec,
+            attempt=attempt,
+            phase="worker_exit",
+            artifact_root=artifact_root,
+            process_root=process_root,
+            log_path=log_path,
+            record=record,
+            started_at_utc=started_at_utc,
+            finished_at_utc=finished_at_utc,
+            returncode=returncode,
+        )
         atomic_write_json(artifact_root / "state.json", state)
         raise ExperimentOrchestrationError(
-            f"{spec.process_id} failed; inspect {log_path}"
+            f"{spec.process_id} failed ({failure['category']}: {failure['summary']}); "
+            f"{_failure_guidance(artifact_root, failure)}"
         )
     try:
         _record_complete(
@@ -927,10 +1089,33 @@ def _run_process(
             config_sha256=config_sha256,
             process_plan_sha256=process_plan_sha256,
         )
-    except Exception:
+    except Exception as error:
         record["status"] = "failed"
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(
+                f"\n[orchestrator] result validation failure: "
+                f"{type(error).__name__}: {error}\n"
+            )
+            log.flush()
+            os.fsync(log.fileno())
+        failure = _record_attempt_failure(
+            spec=spec,
+            attempt=attempt,
+            phase="result_validation",
+            artifact_root=artifact_root,
+            process_root=process_root,
+            log_path=log_path,
+            record=record,
+            started_at_utc=started_at_utc,
+            finished_at_utc=finished_at_utc,
+            returncode=returncode,
+            exception=error,
+        )
         atomic_write_json(artifact_root / "state.json", state)
-        raise
+        raise ExperimentOrchestrationError(
+            f"{spec.process_id} produced an invalid result ({failure['category']}: "
+            f"{failure['summary']}); {_failure_guidance(artifact_root, failure)}"
+        ) from error
     atomic_write_json(artifact_root / "state.json", state)
 
 
@@ -1079,6 +1264,8 @@ def run_experiment(
             raise ExperimentOrchestrationError(
                 f"refusing to overwrite existing artifact root: {root}"
             ) from error
+
+    print(f"[orchestrator] artifact_root={root}", flush=True)
 
     with _artifact_lock(root):
         if resume:
