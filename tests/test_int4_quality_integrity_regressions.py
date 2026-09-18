@@ -252,6 +252,7 @@ def test_quality_rebuilds_jsonl_in_canonical_order_and_keeps_attempt_provenance(
     )
 
     result = _run_quality(config, CACHE_MODE_F16, process_root, artifact_root)
+    assert result["benchmark"] == "gsm8k"
 
     ordered = [
         json.loads(line)

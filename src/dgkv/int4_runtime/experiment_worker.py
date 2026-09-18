@@ -1147,6 +1147,7 @@ def _run_quality(
     return {
         "schema_version": 1,
         "stage": "quality",
+        "benchmark": "gsm8k",
         "mode": mode,
         "dataset_repository": config.gsm8k_repository,
         "dataset_revision": config.gsm8k_revision,
@@ -1667,12 +1668,20 @@ def _manifest_context(
             "profile_cuda",
             "depends_on",
         }
-        if set(spec) != expected_spec_fields:
-            raise ExperimentWorkerError("run manifest process specification is not complete")
         process_id = spec.get("process_id")
         stage = spec.get("stage")
         if not isinstance(process_id, str) or not process_id or not isinstance(stage, str) or not stage:
             raise ExperimentWorkerError("run manifest process specification is missing process_id or stage")
+        if stage == "quality":
+            if "benchmark" not in spec:
+                raise ExperimentWorkerError("run manifest quality process specification is missing benchmark")
+            expected_spec_fields.add("benchmark")
+        elif "benchmark" in spec:
+            raise ExperimentWorkerError("run manifest process specification includes unexpected benchmark")
+        if set(spec) != expected_spec_fields:
+            raise ExperimentWorkerError("run manifest process specification is not complete")
+        if "benchmark" in spec and (not isinstance(spec["benchmark"], str) or not spec["benchmark"]):
+            raise ExperimentWorkerError("run manifest process specification has invalid benchmark")
         if process_id in process_ids:
             raise ExperimentWorkerError("run manifest has duplicate process IDs")
         process_ids.add(process_id)
@@ -2513,12 +2522,16 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
             )
 
     gsm8k_entries = [
-        entry for entry in quality_entries
-        if getattr(entry[0], "benchmark", "gsm8k") in ("gsm8k", None) and entry[1].get("benchmark", "gsm8k") == "gsm8k"
+        entry
+        for entry in quality_entries
+        if entry[0].get("benchmark", "gsm8k") in ("gsm8k", None)
+        and entry[1].get("benchmark", "gsm8k") == "gsm8k"
     ]
     humaneval_entries = [
-        entry for entry in quality_entries
-        if getattr(entry[0], "benchmark", None) == "humaneval" or entry[1].get("benchmark") == "humaneval"
+        entry
+        for entry in quality_entries
+        if entry[0].get("benchmark") == "humaneval"
+        or entry[1].get("benchmark") == "humaneval"
     ]
     gsm8k_quality = {str(entry[1].get("mode")): entry[1] for entry in gsm8k_entries}
     if len(gsm8k_entries) != len(config.formal_comparison_modes) or set(gsm8k_quality) != set(

@@ -529,6 +529,7 @@ def _result_file_references(payload: Mapping[str, Any]) -> Iterator[tuple[str, s
         "profile_end_to_end_plot",
         "numerical_error_csv",
         "changed_examples",
+        "humaneval_changed_examples",
         "quality_mechanism_summary",
     }
     # These are provenance labels or in-container library files, not artifact
@@ -612,6 +613,7 @@ def _validate_result_references(artifact_root: Path, payload: Mapping[str, Any])
             "profile_end_to_end_plot",
             "numerical_error_csv",
             "changed_examples",
+            "humaneval_changed_examples",
             "quality_mechanism_summary",
         )
     for field in checksum_fields:
@@ -649,6 +651,14 @@ def _validate_worker_payload(payload: Mapping[str, Any], spec: ProcessSpec) -> N
     _require_equal(
         profile_cuda, spec.profile_cuda, f"worker result {spec.process_id}.profile_cuda"
     )
+    if spec.benchmark is not None:
+        _require_equal(
+            payload.get("benchmark"), spec.benchmark, f"worker result {spec.process_id}.benchmark"
+        )
+    elif payload.get("benchmark") is not None:
+        raise ExperimentOrchestrationError(
+            f"worker result {spec.process_id}.benchmark must be null for this process"
+        )
 
 
 def _result_envelope(

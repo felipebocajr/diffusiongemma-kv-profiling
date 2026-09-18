@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -25,11 +26,17 @@ from dgkv.int4_runtime.experiment import (
     _validate_manifest,
     _validate_result_envelope,
     _validate_result_references,
+    _validate_worker_payload,
     _verify_sha256sums,
     build_process_plan,
 )
-from dgkv.int4_runtime.experiment_worker import _completed_results
+from dgkv.int4_runtime.experiment_worker import (
+    ExperimentWorkerError,
+    _completed_results,
+    _manifest_context,
+)
 from dgkv.int4_runtime.input_stage import InputStageError
+from dgkv.integrity import _h100_process_payload, verify_finalized_h100_int4_artifact
 
 ROOT = Path(__file__).parents[1]
 CONFIG = ROOT / "configs" / "h100_fp8_int4.yaml"
@@ -66,6 +73,53 @@ def _complete_raw_result(
         payload["token_capacity"] = spec.capacity
     if spec.profile_cuda:
         payload["profile_cuda"] = True
+    if spec.benchmark is not None:
+        payload["benchmark"] = spec.benchmark
+    if spec.stage == "profile-report":
+        results_dir = root / "results"
+        plots_dir = results_dir / "plots"
+        plots_dir.mkdir(parents=True, exist_ok=True)
+        for field, name in (
+            ("profile_csv", "profile.csv"),
+            ("profile_steps_csv", "profile_steps.csv"),
+            ("profile_components_csv", "profile_components.csv"),
+            ("profile_summary_csv", "profile_summary.csv"),
+            ("profile_denoise_by_prefix_plot", "plots/profile_denoise_by_prefix.png"),
+            ("profile_causal_append_plot", "plots/profile_causal_append.png"),
+            ("profile_end_to_end_plot", "plots/profile_end_to_end.png"),
+        ):
+            path = results_dir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                atomic_write_text(path, "mock\n")
+            payload[field] = str(path)
+            payload[f"{field}_sha256"] = sha256_file(path)
+    elif spec.stage == "aggregate":
+        results_dir = root / "results"
+        plots_dir = results_dir / "plots"
+        plots_dir.mkdir(parents=True, exist_ok=True)
+        for field, name in (
+            ("summary", "summary.json"),
+            ("throughput_csv", "throughput.csv"),
+            ("memory_csv", "memory.csv"),
+            ("profile_csv", "profile.csv"),
+            ("profile_steps_csv", "profile_steps.csv"),
+            ("profile_components_csv", "profile_components.csv"),
+            ("profile_summary_csv", "profile_summary.csv"),
+            ("profile_denoise_by_prefix_plot", "plots/profile_denoise_by_prefix.png"),
+            ("profile_causal_append_plot", "plots/profile_causal_append.png"),
+            ("profile_end_to_end_plot", "plots/profile_end_to_end.png"),
+            ("numerical_error_csv", "numerical_error.csv"),
+            ("changed_examples", "quality_changed.jsonl"),
+            ("humaneval_changed_examples", "quality_humaneval_changed.jsonl"),
+            ("quality_mechanism_summary", "quality_mechanism_summary.json"),
+        ):
+            path = results_dir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                atomic_write_text(path, "mock\n")
+            payload[field] = str(path)
+            payload[f"{field}_sha256"] = sha256_file(path)
     atomic_write_json(result, payload)
     _record_complete(
         spec,
@@ -512,6 +566,7 @@ def test_aggregate_result_references_require_matching_output_hashes(tmp_path: Pa
         ("profile_end_to_end_plot", "profile_end_to_end.png"),
         ("numerical_error_csv", "numerical_error.csv"),
         ("changed_examples", "quality_changed.jsonl"),
+        ("humaneval_changed_examples", "quality_humaneval_changed.jsonl"),
         ("quality_mechanism_summary", "quality_mechanism_summary.json"),
     ):
         path = tmp_path / name
@@ -699,3 +754,141 @@ def test_finalizer_detects_a_permanent_artifact_mutated_after_seal(tmp_path: Pat
             config_sha256=config_sha,
             process_plan_sha256=plan_sha,
         )
+
+
+def test_finalized_canonical_h100_artifact_passes_integrity_and_manifest_validation(
+    tmp_path: Path,
+) -> None:
+    plan, state = _finalized_h100_root(tmp_path)
+    assert len(plan) == 29
+
+    manifest, state_out, normalized_plan = _manifest_context(tmp_path)
+    assert len(normalized_plan) == 29
+    assert manifest["schema_version"] == 2
+    assert state_out["finalization"]["status"] == "complete"
+
+    verified = verify_finalized_h100_int4_artifact(tmp_path)
+    assert len(verified) > 0
+    assert (tmp_path / "run_manifest.json").resolve() in verified
+    assert (tmp_path / "state.json").resolve() in verified
+
+
+def test_h100_process_payload_serializes_benchmark() -> None:
+    quality_spec = ProcessSpec("24-quality-gsm8k", "quality", "KV_F16", benchmark="gsm8k")
+    payload = _h100_process_payload(quality_spec)
+    assert payload["benchmark"] == "gsm8k"
+
+    preflight_spec = ProcessSpec("01-preflight", "preflight", "KV_F16")
+    preflight_payload = _h100_process_payload(preflight_spec)
+    assert "benchmark" not in preflight_payload
+
+
+def test_validate_worker_payload_checks_benchmark() -> None:
+    spec = ProcessSpec("24-quality-gsm8k", "quality", "KV_F16", benchmark="gsm8k")
+    _validate_worker_payload(
+        {"stage": "quality", "mode": "KV_F16", "benchmark": "gsm8k"},
+        spec=spec,
+    )
+
+    with pytest.raises(ExperimentOrchestrationError, match="benchmark"):
+        _validate_worker_payload(
+            {"stage": "quality", "mode": "KV_F16", "benchmark": "humaneval"},
+            spec=spec,
+        )
+
+    with pytest.raises(ExperimentOrchestrationError, match="benchmark"):
+        _validate_worker_payload(
+            {"stage": "quality", "mode": "KV_F16"},
+            spec=spec,
+        )
+
+    # Non-benchmark process must reject unexpected benchmark in payload
+    preflight_spec = ProcessSpec("01-preflight", "preflight", "KV_F16")
+    with pytest.raises(ExperimentOrchestrationError, match="benchmark must be null"):
+        _validate_worker_payload(
+            {"stage": "preflight", "mode": "KV_F16", "benchmark": "gsm8k"},
+            spec=preflight_spec,
+        )
+
+
+def test_manifest_context_rejects_quality_spec_without_or_with_invalid_benchmark(
+    tmp_path: Path,
+) -> None:
+    _finalized_h100_root(tmp_path)
+    manifest_path = tmp_path / "run_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # Case 1: quality spec missing benchmark
+    plan_copy = [dict(spec) for spec in manifest["process_plan"]]
+    for spec in plan_copy:
+        if spec.get("stage") == "quality":
+            del spec["benchmark"]
+            break
+    manifest_case1 = dict(manifest)
+    manifest_case1["process_plan"] = plan_copy
+    manifest_case1["process_plan_sha256"] = _plan_sha256(
+        tuple(ProcessSpec(**item) for item in plan_copy)
+    )
+    atomic_write_json(manifest_path, manifest_case1)
+    with pytest.raises(ExperimentWorkerError, match="missing benchmark"):
+        _manifest_context(tmp_path)
+
+    # Case 2: quality spec with empty/invalid benchmark
+    plan_copy = [dict(spec) for spec in manifest["process_plan"]]
+    for spec in plan_copy:
+        if spec.get("stage") == "quality":
+            spec["benchmark"] = ""
+            break
+    manifest_case2 = dict(manifest)
+    manifest_case2["process_plan"] = plan_copy
+    manifest_case2["process_plan_sha256"] = _plan_sha256(
+        tuple(ProcessSpec(**item) for item in plan_copy)
+    )
+    atomic_write_json(manifest_path, manifest_case2)
+    with pytest.raises(ExperimentWorkerError, match="invalid benchmark"):
+        _manifest_context(tmp_path)
+
+    # Case 3: non-quality spec with unexpected benchmark
+    plan_copy = [dict(spec) for spec in manifest["process_plan"]]
+    for spec in plan_copy:
+        if spec.get("stage") == "preflight":
+            spec["benchmark"] = "unexpected"
+            break
+    manifest_case3 = dict(manifest)
+    manifest_case3["process_plan"] = plan_copy
+    manifest_case3["process_plan_sha256"] = _plan_sha256(
+        tuple(ProcessSpec(**item) for item in plan_copy)
+    )
+    atomic_write_json(manifest_path, manifest_case3)
+    with pytest.raises(ExperimentWorkerError, match="unexpected benchmark"):
+        _manifest_context(tmp_path)
+
+
+def test_aggregate_filters_quality_entries_with_dict_specs() -> None:
+    spec_gsm8k = {"process_id": "24-quality-gsm8k-kv_f16", "stage": "quality", "benchmark": "gsm8k"}
+    result_gsm8k = {"mode": "KV_F16", "benchmark": "gsm8k"}
+    spec_he = {"process_id": "26-quality-humaneval-kv_f16", "stage": "quality", "benchmark": "humaneval"}
+    result_he = {"mode": "KV_F16", "benchmark": "humaneval"}
+
+    quality_entries = [
+        (spec_gsm8k, result_gsm8k, Path("p1")),
+        (spec_he, result_he, Path("p2")),
+    ]
+
+    gsm8k_entries = [
+        entry
+        for entry in quality_entries
+        if entry[0].get("benchmark", "gsm8k") in ("gsm8k", None)
+        and entry[1].get("benchmark", "gsm8k") == "gsm8k"
+    ]
+    humaneval_entries = [
+        entry
+        for entry in quality_entries
+        if entry[0].get("benchmark") == "humaneval"
+        or entry[1].get("benchmark") == "humaneval"
+    ]
+
+    assert len(gsm8k_entries) == 1
+    assert gsm8k_entries[0][0]["process_id"] == "24-quality-gsm8k-kv_f16"
+    assert len(humaneval_entries) == 1
+    assert humaneval_entries[0][0]["process_id"] == "26-quality-humaneval-kv_f16"

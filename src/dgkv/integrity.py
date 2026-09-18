@@ -149,7 +149,7 @@ def _read_h100_json(root: Path, relative: str, label: str) -> dict[str, object]:
 
 def _h100_process_payload(spec: object) -> dict[str, object]:
     """Serialize an experiment ProcessSpec without importing it at module load time."""
-    return {
+    payload: dict[str, object] = {
         "process_id": str(spec.process_id),
         "stage": str(spec.stage),
         "mode": spec.mode,
@@ -157,6 +157,9 @@ def _h100_process_payload(spec: object) -> dict[str, object]:
         "profile_cuda": bool(spec.profile_cuda),
         "depends_on": list(spec.depends_on),
     }
+    if getattr(spec, "benchmark", None) is not None:
+        payload["benchmark"] = spec.benchmark
+    return payload
 
 
 def _canonical_json_sha256(value: object) -> str:
