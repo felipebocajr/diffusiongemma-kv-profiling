@@ -47,18 +47,19 @@ index 9d6e99d4f0a8dfa0d1b271b3e32575a06e156d88..ca2750598149a9a8d872f68ac831e814
          self.req_states = sampler.req_states
          # Self-conditioning soft embed = probs @ embed_weight * normalizer,
          # computed in the sampler (see _compiled_sample_step).
-@@ -1518,10 +1533,21 @@ class DiffusionSampler:
+@@ -1518,10 +1533,22 @@ class DiffusionSampler:
          # Purge any stale logprobs stashed under this slot by a prior request
          # that was aborted between its converging denoise and commit steps.
          self._pending_logprobs.pop(req_idx, None)
-+        missing_stop_ids = _DGKV_REQUIRED_STOP_TOKEN_IDS.difference(
-+            sampling_params.all_stop_token_ids
-+        )
-+        if missing_stop_ids:
-+            raise ValueError(
-+                "DiffusionGemma requires EOS/stop token IDs [1, 106, 50]; "
-+                f"missing {sorted(missing_stop_ids)}"
++        if sampling_params.all_stop_token_ids:
++            missing_stop_ids = _DGKV_REQUIRED_STOP_TOKEN_IDS.difference(
++                sampling_params.all_stop_token_ids
 +            )
++            if missing_stop_ids:
++                raise ValueError(
++                    "DiffusionGemma requires EOS/stop token IDs [1, 106, 50]; "
++                    f"missing {sorted(missing_stop_ids)}"
++                )
 +        self.diffusion_states.min_output_tokens[req_idx] = sampling_params.min_tokens
          self.sampling_states.add_request(req_idx, sampling_params)
 +        self.logit_bias_state.add_request(req_idx, prompt_len, sampling_params)
