@@ -233,9 +233,26 @@ def validate_gsm8k_lock(root: Path, config: H100INT4Config) -> dict[str, Any]:
 
 def _stage_gsm8k_lock(root: Path, config: H100INT4Config) -> dict[str, Any]:
     lock_path, manifest_path = _gsm8k_paths(root, config)
-    if lock_path.exists() or manifest_path.exists():
-        if lock_path.is_file() and manifest_path.is_file():
+    if lock_path.is_file() and manifest_path.is_file():
+        try:
             return validate_gsm8k_lock(root, config)
+        except InputStageError:
+            pass
+    if lock_path.is_file():
+        rows = _validate_gsm8k_rows(lock_path, config)
+        manifest = {
+            "schema_version": 1,
+            "repository": config.gsm8k_repository,
+            "revision": config.gsm8k_revision,
+            "config": GSM8K_CONFIG,
+            "split": GSM8K_SPLIT,
+            "examples": len(rows),
+            "lock_relative_path": str(lock_path.relative_to(root)),
+            "sha256": sha256_file(lock_path),
+        }
+        atomic_write_json(manifest_path, manifest)
+        return validate_gsm8k_lock(root, config)
+    if manifest_path.exists():
         raise InputStageError("refusing to overwrite an incomplete GSM8K staging directory")
     try:
         from datasets import load_dataset
@@ -372,9 +389,26 @@ def validate_humaneval_lock(root: Path, config: H100INT4Config) -> dict[str, Any
 
 def _stage_humaneval_lock(root: Path, config: H100INT4Config) -> dict[str, Any]:
     lock_path, manifest_path = _humaneval_paths(root, config)
-    if lock_path.exists() or manifest_path.exists():
-        if lock_path.is_file() and manifest_path.is_file():
+    if lock_path.is_file() and manifest_path.is_file():
+        try:
             return validate_humaneval_lock(root, config)
+        except InputStageError:
+            pass
+    if lock_path.is_file():
+        rows = _validate_humaneval_rows(lock_path, config)
+        manifest = {
+            "schema_version": 1,
+            "repository": config.humaneval_repository,
+            "revision": config.humaneval_revision,
+            "config": HUMANEVAL_CONFIG,
+            "split": HUMANEVAL_SPLIT,
+            "examples": len(rows),
+            "lock_relative_path": str(lock_path.relative_to(root)),
+            "sha256": sha256_file(lock_path),
+        }
+        atomic_write_json(manifest_path, manifest)
+        return validate_humaneval_lock(root, config)
+    if manifest_path.exists():
         raise InputStageError("refusing to overwrite an incomplete HumanEval staging directory")
     try:
         from datasets import load_dataset
