@@ -500,6 +500,12 @@ def test_aggregate_result_references_require_matching_output_hashes(tmp_path: Pa
         ("throughput_csv", "throughput.csv"),
         ("memory_csv", "memory.csv"),
         ("profile_csv", "profile.csv"),
+        ("profile_steps_csv", "profile_steps.csv"),
+        ("profile_components_csv", "profile_components.csv"),
+        ("profile_summary_csv", "profile_summary.csv"),
+        ("profile_denoise_by_prefix_plot", "profile_denoise_by_prefix.png"),
+        ("profile_causal_append_plot", "profile_causal_append.png"),
+        ("profile_end_to_end_plot", "profile_end_to_end.png"),
         ("numerical_error_csv", "numerical_error.csv"),
         ("changed_examples", "quality_changed.jsonl"),
         ("quality_mechanism_summary", "quality_mechanism_summary.json"),
@@ -512,6 +518,28 @@ def test_aggregate_result_references_require_matching_output_hashes(tmp_path: Pa
 
     payload["profile_csv_sha256"] = "0" * 64
     with pytest.raises(ExperimentOrchestrationError, match="profile_csv"):
+        _validate_result_references(tmp_path, payload)
+
+
+def test_profile_report_requires_checksums_before_quality(tmp_path: Path) -> None:
+    payload: dict[str, object] = {"stage": "profile-report"}
+    for field, name in (
+        ("profile_csv", "profile.csv"),
+        ("profile_steps_csv", "profile_steps.csv"),
+        ("profile_components_csv", "profile_components.csv"),
+        ("profile_summary_csv", "profile_summary.csv"),
+        ("profile_denoise_by_prefix_plot", "profile_denoise_by_prefix.png"),
+        ("profile_causal_append_plot", "profile_causal_append.png"),
+        ("profile_end_to_end_plot", "profile_end_to_end.png"),
+    ):
+        path = tmp_path / name
+        atomic_write_text(path, "profile\n")
+        payload[field] = name
+        payload[f"{field}_sha256"] = sha256_file(path)
+
+    _validate_result_references(tmp_path, payload)
+    payload["profile_summary_csv_sha256"] = "0" * 64
+    with pytest.raises(ExperimentOrchestrationError, match="profile_summary_csv"):
         _validate_result_references(tmp_path, payload)
 
 

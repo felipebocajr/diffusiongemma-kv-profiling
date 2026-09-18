@@ -62,6 +62,10 @@ jobs:
           git -C /tmp/vllm apply "$GITHUB_WORKSPACE/patches/vllm/0002-dgkv-int4-cache-contract.patch"
           git -C /tmp/vllm apply --check "$GITHUB_WORKSPACE/patches/vllm/0003-dgkv-int4-eos-and-scheduler-metadata.patch"
           git -C /tmp/vllm apply "$GITHUB_WORKSPACE/patches/vllm/0003-dgkv-int4-eos-and-scheduler-metadata.patch"
+          git -C /tmp/vllm apply --check "$GITHUB_WORKSPACE/patches/vllm/0004-dgkv-min-output-contract.patch"
+          git -C /tmp/vllm apply "$GITHUB_WORKSPACE/patches/vllm/0004-dgkv-min-output-contract.patch"
+          git -C /tmp/vllm apply --check "$GITHUB_WORKSPACE/patches/vllm/0005-dgkv-profile-breakdown.patch"
+          git -C /tmp/vllm apply "$GITHUB_WORKSPACE/patches/vllm/0005-dgkv-profile-breakdown.patch"
           git -C /tmp/vllm diff --check
           python3 -m compileall -q \
             /tmp/vllm/vllm/config/cache.py \
@@ -73,4 +77,6 @@ jobs:
           python3 -m compileall -q \
             "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/triton_kernels.py" \
             "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/vllm_backend.py" \
-            "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/vllm_plugin.py"
+            "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/vllm_plugin.py" \
+            "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/profiling.py" \
+            "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/profile_report.py"

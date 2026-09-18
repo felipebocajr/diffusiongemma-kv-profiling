@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
@@ -25,7 +26,10 @@ def test_direct_backend_has_no_sdpa_or_alternate_cache_reader() -> None:
     assert "direct_prefix_attention(" in source
     assert "materialize_prefix_f16(" in source
     assert "current_output = torch.empty_like(query)" in source
-    assert "prefix_lse,\n                current_output," in source
+    assert re.search(
+        r"merge_attn_states\(\s*output_view,\s*prefix_output,\s*prefix_lse,\s*current_output,",
+        source,
+    )
     assert "self.mode == CACHE_MODE_VALIDATE" in source
     assert "dynamic_causal=prefix_causal" in source
     assert "scaled_dot_product_attention" not in source

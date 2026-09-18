@@ -17,6 +17,7 @@ def test_complete_plan_has_isolated_memory_throughput_profile_and_quality_proces
     memory = [item for item in plan if item.stage == "memory"]
     throughput = [item for item in plan if item.stage == "throughput"]
     profiles = [item for item in plan if item.stage == "profile"]
+    profile_reports = [item for item in plan if item.stage == "profile-report"]
     quality = [item for item in plan if item.stage == "quality"]
 
     assert len(memory) == 8
@@ -36,16 +37,18 @@ def test_complete_plan_has_isolated_memory_throughput_profile_and_quality_proces
     assert len({item.process_id for item in throughput}) == 6
     assert {item.mode for item in profiles} == {CACHE_MODE_F16, CACHE_MODE_DIRECT}
     assert all(item.profile_cuda for item in profiles)
+    assert len(profile_reports) == 1
+    assert profile_reports[0].depends_on == tuple(item.process_id for item in profiles)
     assert {item.mode for item in quality} == {CACHE_MODE_F16, CACHE_MODE_DIRECT}
     assert len(quality) == 4
     assert {item.benchmark for item in quality} == {"gsm8k", "humaneval"}
     assert [item.process_id for item in quality] == [
-        "23-quality-gsm8k-kv_f16",
-        "24-quality-gsm8k-int4_canvas256",
-        "25-quality-humaneval-kv_f16",
-        "26-quality-humaneval-int4_canvas256",
+        "24-quality-gsm8k-kv_f16",
+        "25-quality-gsm8k-int4_canvas256",
+        "26-quality-humaneval-kv_f16",
+        "27-quality-humaneval-int4_canvas256",
     ]
-    assert len(plan) == 28
+    assert len(plan) == 29
 
 
 def test_plan_never_contains_a_runpod_lifecycle_stage() -> None:

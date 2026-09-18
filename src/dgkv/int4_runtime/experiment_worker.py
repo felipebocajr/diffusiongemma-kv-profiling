@@ -40,6 +40,12 @@ from dgkv.int4_runtime.layout import (
     diffusion_gemma_layer_geometry,
     f16_cache_capacity_bytes,
 )
+from dgkv.int4_runtime.profile_report import (
+    ProfileReportError,
+    build_profile_tables,
+    summarize_profile_components,
+    write_profile_plots,
+)
 from dgkv.v1_test_benchmark import (
     _load_telemetry_record,
     _resolved_attention_backend,
@@ -236,6 +242,7 @@ def _initialize_engine(
     mode: str,
     process_root: Path,
     *,
+    min_output_tokens: int = 0,
     require_isolated_gpu: bool = True,
 ) -> dict[str, Any]:
     image, commit = _release_identity()
@@ -307,9 +314,11 @@ def _initialize_engine(
             f"CUSTOM resolved to {backend_path}; expected {config.int4_backend_class}"
         )
     sampling = SamplingParams(
+        min_tokens=min_output_tokens,
         max_tokens=config.max_output_tokens,
         ignore_eos=False,
         seed=config.seed,
+        stop_token_ids=list(config.eos_token_ids),
     )
     return {
         "llm": llm,
@@ -334,6 +343,12 @@ def _initialize_engine(
             "enforce_eager": True,
             "cuda_graph_replay": False,
             "sampler_source": sampler_source,
+            "sampling": {
+                "min_tokens": min_output_tokens,
+                "max_tokens": config.max_output_tokens,
+                "ignore_eos": False,
+                "stop_token_ids": list(config.eos_token_ids),
+            },
             "gpu": gpu,
             "offline_model_stage": storage,
         },
@@ -380,6 +395,11 @@ def _one_generation(
     request = outputs[0]
     completion = request.outputs[0]
     token_ids = [int(value) for value in completion.token_ids]
+    if len(token_ids) < config.min_output_tokens:
+        raise ExperimentWorkerError(
+            "main PG-19 generation stopped before generation.min_output_tokens: "
+            f"{len(token_ids)} < {config.min_output_tokens}"
+        )
     finish_reason = str(getattr(completion, "finish_reason", ""))
     stop_reason = str(getattr(completion, "stop_reason", ""))
     telemetry = _load_telemetry_record(telemetry_path, str(request.request_id))
@@ -566,7 +586,15 @@ def _run_generation_stage(
     telemetry_path = process_root / f"vllm_telemetry_attempt_{attempt:02d}.jsonl"
     os.environ["DGKV_V1_TELEMETRY_PATH"] = str(telemetry_path)
     os.environ["DGKV_V1_TELEMETRY_PROFILE"] = "1" if profile_cuda else "0"
-    initialized = _initialize_engine(config, mode, process_root)
+    os.environ["DGKV_PROFILE_COMPONENTS"] = (
+        "1" if stage == "profile" and profile_cuda else "0"
+    )
+    initialized = _initialize_engine(
+        config,
+        mode,
+        process_root,
+        min_output_tokens=config.min_output_tokens,
+    )
     generation = _one_generation(initialized, config, telemetry_path)
     _assert_int4_runtime_contract(mode, generation["telemetry"])
     payload: dict[str, Any] = {
@@ -799,6 +827,7 @@ def _quality_identity(
         },
         "sampling": {
             "seed": config.seed,
+            "min_tokens": 0,
             "max_tokens": config.max_output_tokens,
             "ignore_eos": False,
         },
@@ -1014,6 +1043,7 @@ def _run_quality(
     telemetry_path = _next_quality_telemetry_path(process_root)
     os.environ["DGKV_V1_TELEMETRY_PATH"] = str(telemetry_path)
     os.environ["DGKV_V1_TELEMETRY_PROFILE"] = "0"
+    os.environ["DGKV_PROFILE_COMPONENTS"] = "0"
     initialized = _initialize_engine(config, mode, process_root)
     rows, gsm8k = _gsm8k_rows(config)
     checkpoint_manifest_path, identity_sha256 = _quality_checkpoint_manifest(
@@ -1228,6 +1258,7 @@ def _quality_humaneval_identity(
         },
         "sampling": {
             "seed": config.seed,
+            "min_tokens": 0,
             "max_tokens": config.max_output_tokens,
             "ignore_eos": False,
         },
@@ -1347,6 +1378,7 @@ def _run_quality_humaneval(
     telemetry_path = _next_quality_telemetry_path(process_root)
     os.environ["DGKV_V1_TELEMETRY_PATH"] = str(telemetry_path)
     os.environ["DGKV_V1_TELEMETRY_PROFILE"] = "0"
+    os.environ["DGKV_PROFILE_COMPONENTS"] = "0"
     initialized = _initialize_engine(config, mode, process_root)
     rows, humaneval = _humaneval_rows(config)
     checkpoint_manifest_path, identity_sha256 = _quality_checkpoint_manifest(
@@ -1573,12 +1605,16 @@ def _validate_humaneval_result(
     return validated_records
 
 
-def _write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None:
+def _csv_content(rows: list[dict[str, Any]], fields: list[str]) -> str:
     buffer = io.StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=fields)
     writer.writeheader()
     writer.writerows(rows)
-    atomic_write_text(path, buffer.getvalue())
+    return buffer.getvalue()
+
+
+def _write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None:
+    atomic_write_text(path, _csv_content(rows, fields))
 
 
 def _manifest_context(
@@ -1769,7 +1805,8 @@ def _validate_profile_result(
     artifact_root: Path,
     spec: Mapping[str, Any],
     result: Mapping[str, Any],
-) -> dict[str, Any]:
+    config: H100INT4Config,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     if result.get("profile_cuda") is not True:
         raise ExperimentWorkerError(f"{spec['process_id']} did not enable CUDA profiling")
     generation = _require_mapping(result.get("generation"), f"{spec['process_id']}.generation")
@@ -1787,14 +1824,178 @@ def _validate_profile_result(
         result.get("telemetry_path"),
         f"{spec['process_id']} telemetry path",
     )
+    _validate_main_generation_result(
+        result,
+        label=str(spec["process_id"]),
+        config=config,
+    )
+    try:
+        return build_profile_tables(
+            process_id=str(spec["process_id"]),
+            mode=str(result["mode"]),
+            telemetry_path=telemetry_path,
+            telemetry=telemetry,
+        )
+    except ProfileReportError as error:
+        raise ExperimentWorkerError(
+            f"{spec['process_id']} has invalid schema-2 profile telemetry: {error}"
+        ) from error
+
+
+def _assemble_profile_tables(
+    config: H100INT4Config,
+    artifact_root: Path,
+    profiles: list[tuple[dict[str, Any], dict[str, Any], Path]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    if len(profiles) != len(config.formal_comparison_modes) or {
+        entry[1].get("mode") for entry in profiles
+    } != set(config.formal_comparison_modes):
+        raise ExperimentWorkerError("profile report requires exactly two CUDA Event results")
+    tables = [
+        _validate_profile_result(artifact_root, spec, result, config)
+        for spec, result, _ in profiles
+    ]
+    profile_rows = [table[0] for table in tables]
+    step_rows = [row for table in tables for row in table[1]]
+    component_rows = [row for table in tables for row in table[2]]
+    mode_order = {mode: index for index, mode in enumerate(config.formal_comparison_modes)}
+    profile_rows.sort(key=lambda row: mode_order[str(row["mode"])])
+    step_rows.sort(key=lambda row: (mode_order[str(row["mode"])], int(row["step_index"])))
+    component_rows.sort(
+        key=lambda row: (
+            mode_order[str(row["mode"])],
+            int(row["step_index"]),
+            str(row["component"]),
+        )
+    )
+    for mode in config.formal_comparison_modes:
+        denoise_prefixes = {
+            int(row["prefix_tokens_before"])
+            for row in step_rows
+            if row["mode"] == mode and row["phase"] == "denoise"
+        }
+        required_prefixes = {config.input_tokens, config.input_tokens + config.canvas_length}
+        if not required_prefixes.issubset(denoise_prefixes):
+            raise ExperimentWorkerError(
+                f"{mode} profile is missing guaranteed denoise prefix buckets: "
+                f"{sorted(required_prefixes - denoise_prefixes)}"
+            )
+    return profile_rows, step_rows, component_rows
+
+
+def _write_profile_report(
+    config: H100INT4Config,
+    artifact_root: Path,
+    profiles: list[tuple[dict[str, Any], dict[str, Any], Path]],
+) -> dict[str, Any]:
+    profile_rows, step_rows, component_rows = _assemble_profile_tables(
+        config, artifact_root, profiles
+    )
+    profile_csv = artifact_root / "results" / "profile.csv"
+    _write_csv(profile_csv, profile_rows, list(profile_rows[0]))
+    profile_steps_csv = artifact_root / "results" / "profile_steps.csv"
+    _write_csv(profile_steps_csv, step_rows, list(step_rows[0]))
+    profile_components_csv = artifact_root / "results" / "profile_components.csv"
+    _write_csv(profile_components_csv, component_rows, list(component_rows[0]))
+    summary_rows = summarize_profile_components(component_rows)
+    profile_summary_csv = artifact_root / "results" / "profile_summary.csv"
+    _write_csv(profile_summary_csv, summary_rows, list(summary_rows[0]))
+    plots = write_profile_plots(
+        output_dir=artifact_root / "results" / "plots",
+        step_rows=step_rows,
+        component_rows=component_rows,
+    )
     return {
-        "process_id": str(spec["process_id"]),
-        "mode": str(result["mode"]),
-        "telemetry_path": str(telemetry_path),
-        "prefill_cuda_seconds": telemetry["prefill_cuda_seconds"],
-        "denoise_cuda_seconds": telemetry["denoise_cuda_seconds"],
-        "causal_append_cuda_seconds": telemetry["causal_append_cuda_seconds"],
+        "schema_version": 1,
+        "stage": "profile-report",
+        "profile_rows": len(profile_rows),
+        "profile_step_rows": len(step_rows),
+        "profile_component_rows": len(component_rows),
+        "profile_csv": str(profile_csv),
+        "profile_csv_sha256": sha256_file(profile_csv),
+        "profile_steps_csv": str(profile_steps_csv),
+        "profile_steps_csv_sha256": sha256_file(profile_steps_csv),
+        "profile_components_csv": str(profile_components_csv),
+        "profile_components_csv_sha256": sha256_file(profile_components_csv),
+        "profile_summary_csv": str(profile_summary_csv),
+        "profile_summary_csv_sha256": sha256_file(profile_summary_csv),
+        "profile_denoise_by_prefix_plot": str(plots["denoise_by_prefix"]),
+        "profile_denoise_by_prefix_plot_sha256": sha256_file(plots["denoise_by_prefix"]),
+        "profile_causal_append_plot": str(plots["causal_append"]),
+        "profile_causal_append_plot_sha256": sha256_file(plots["causal_append"]),
+        "profile_end_to_end_plot": str(plots["end_to_end"]),
+        "profile_end_to_end_plot_sha256": sha256_file(plots["end_to_end"]),
     }
+
+
+_PROFILE_ARTIFACT_FIELDS = (
+    "profile_csv",
+    "profile_steps_csv",
+    "profile_components_csv",
+    "profile_summary_csv",
+    "profile_denoise_by_prefix_plot",
+    "profile_causal_append_plot",
+    "profile_end_to_end_plot",
+)
+
+
+def _validate_profile_report_result(
+    artifact_root: Path,
+    result: Mapping[str, Any],
+) -> dict[str, Path]:
+    if result.get("stage") != "profile-report":
+        raise ExperimentWorkerError("profile report result has an invalid stage")
+    paths: dict[str, Path] = {}
+    for field in _PROFILE_ARTIFACT_FIELDS:
+        path = _artifact_file(artifact_root, result.get(field), field)
+        if result.get(f"{field}_sha256") != sha256_file(path):
+            raise ExperimentWorkerError(f"profile report has an invalid checksum for {field}")
+        paths[field] = path
+    return paths
+
+
+def _completed_profile_results(
+    artifact_root: Path,
+) -> list[tuple[dict[str, Any], dict[str, Any], Path]]:
+    manifest, state, plan = _manifest_context(artifact_root)
+    profiles = [spec for spec in plan if spec["stage"] == "profile"]
+    completed = []
+    for spec in profiles:
+        process_id = str(spec["process_id"])
+        state_record = state["processes"].get(process_id)
+        if (
+            not isinstance(state_record, Mapping)
+            or state_record.get("status") != "complete"
+            or state_record.get("returncode") != 0
+        ):
+            raise ExperimentWorkerError(f"{process_id} is not a completed profile")
+        result_path = _artifact_file(
+            artifact_root, state_record.get("result"), f"profile result {process_id}"
+        )
+        if state_record.get("result_sha256") != sha256_file(result_path):
+            raise ExperimentWorkerError(f"{process_id} profile result checksum is invalid")
+        result = _read_json_object(result_path, f"profile result {process_id}")
+        expected = {
+            "schema_version": RESULT_ENVELOPE_SCHEMA_VERSION,
+            "process_id": process_id,
+            "stage": "profile",
+            "mode": spec["mode"],
+            "capacity": None,
+            "profile_cuda": True,
+            "process_spec": spec,
+            "release_identity": manifest["release_identity"],
+            "config_sha256": manifest["config_sha256"],
+            "process_plan_sha256": manifest["process_plan_sha256"],
+        }
+        for field, value in expected.items():
+            if result.get(field) != value:
+                raise ExperimentWorkerError(f"{process_id} profile envelope is inconsistent")
+        completed.append((spec, result, result_path))
+    return completed
+
+
+def _run_profile_report(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
+    return _write_profile_report(config, artifact_root, _completed_profile_results(artifact_root))
 
 
 def _quality_records(
@@ -1877,6 +2078,7 @@ def _validate_quality_result(
         },
         "sampling": {
             "seed": config.seed,
+            "min_tokens": 0,
             "max_tokens": config.max_output_tokens,
             "ignore_eos": False,
         },
@@ -2044,6 +2246,36 @@ def _validate_generation_runtime(result: Mapping[str, Any], *, label: str) -> Ma
     return _require_mapping(result.get("generation"), f"{label}.generation")
 
 
+def _validate_main_generation_result(
+    result: Mapping[str, Any],
+    *,
+    label: str,
+    config: H100INT4Config,
+) -> Mapping[str, Any]:
+    generation = _validate_generation_runtime(result, label=label)
+    runtime = _require_mapping(result.get("runtime"), f"{label}.runtime")
+    sampling = _require_mapping(runtime.get("sampling"), f"{label}.runtime.sampling")
+    expected_sampling = {
+        "min_tokens": config.min_output_tokens,
+        "max_tokens": config.max_output_tokens,
+        "ignore_eos": False,
+        "stop_token_ids": list(config.eos_token_ids),
+    }
+    if dict(sampling) != expected_sampling:
+        raise ExperimentWorkerError(
+            f"{label} does not record the main PG-19 sampling contract"
+        )
+    finalized = generation.get("finalized_output_tokens")
+    if isinstance(finalized, bool) or not isinstance(finalized, int):
+        raise ExperimentWorkerError(f"{label} has an invalid finalized output count")
+    if not config.min_output_tokens <= finalized <= config.max_output_tokens:
+        raise ExperimentWorkerError(
+            f"{label} finalized {finalized} tokens outside "
+            f"[{config.min_output_tokens}, {config.max_output_tokens}]"
+        )
+    return generation
+
+
 def _validate_memory_results(
     config: H100INT4Config,
     entries: list[tuple[dict[str, Any], dict[str, Any], Path]],
@@ -2106,6 +2338,7 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
     warmups = _stage_results(completed, "warmup")
     throughput = _stage_results(completed, "throughput")
     profiles = _stage_results(completed, "profile")
+    profile_reports = _stage_results(completed, "profile-report")
     quality_entries = _stage_results(completed, "quality")
     if len(data) != 1 or len(preflight) != 1 or len(kernels) != 1:
         raise ExperimentWorkerError("aggregate requires exactly one data, preflight, and kernel result")
@@ -2113,6 +2346,12 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
         entry[1].get("mode") for entry in warmups
     } != set(config.formal_comparison_modes):
         raise ExperimentWorkerError("aggregate requires exactly one excluded warmup per formal mode")
+    for spec, result, _ in warmups:
+        _validate_main_generation_result(
+            result,
+            label=str(spec["process_id"]),
+            config=config,
+        )
     kernel_result = kernels[0][1]
     if kernel_result.get("all_cases_passed") is not True:
         raise ExperimentWorkerError("aggregate requires a passing H100 kernel result")
@@ -2143,10 +2382,16 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
         raise ExperimentWorkerError("numerical stage requires exactly validation and direct results")
     validation_spec, validation_result, validation_path = numerical_by_mode[CACHE_MODE_VALIDATE]
     direct_spec, direct_result, _ = numerical_by_mode[CACHE_MODE_DIRECT]
-    validation_generation = _validate_generation_runtime(
-        validation_result, label=str(validation_spec["process_id"])
+    validation_generation = _validate_main_generation_result(
+        validation_result,
+        label=str(validation_spec["process_id"]),
+        config=config,
     )
-    direct_generation = _validate_generation_runtime(direct_result, label=str(direct_spec["process_id"]))
+    direct_generation = _validate_main_generation_result(
+        direct_result,
+        label=str(direct_spec["process_id"]),
+        config=config,
+    )
     direct_parity = _require_mapping(direct_result.get("direct_parity"), "direct parity evidence")
     if direct_parity.get("passed") is not True or direct_parity.get("reference_process_id") != str(
         validation_spec["process_id"]
@@ -2189,7 +2434,11 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
         mode: [] for mode in config.formal_comparison_modes
     }
     for index, (spec, result, _) in enumerate(throughput, start=1):
-        generation = _validate_generation_runtime(result, label=str(spec["process_id"]))
+        generation = _validate_main_generation_result(
+            result,
+            label=str(spec["process_id"]),
+            config=config,
+        )
         for field in (
             "finalized_output_tokens",
             "generation_wall_seconds",
@@ -2233,16 +2482,35 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
             ),
         }
 
-    if len(profiles) != len(config.formal_comparison_modes) or {
-        entry[1].get("mode") for entry in profiles
-    } != set(config.formal_comparison_modes):
-        raise ExperimentWorkerError("aggregate requires exactly two CUDA Event profile results")
-    profile_rows = [
-        _validate_profile_result(artifact_root, spec, result) for spec, result, _ in profiles
-    ]
-    profile_rows.sort(key=lambda row: list(config.formal_comparison_modes).index(row["mode"]))
-    profile_csv = artifact_root / "results" / "profile.csv"
-    _write_csv(profile_csv, profile_rows, list(profile_rows[0]))
+    profile_rows, profile_step_rows, profile_component_rows = _assemble_profile_tables(
+        config, artifact_root, profiles
+    )
+    if len(profile_reports) != 1:
+        raise ExperimentWorkerError("aggregate requires exactly one completed profile report")
+    profile_report_result = profile_reports[0][1]
+    profile_paths = _validate_profile_report_result(artifact_root, profile_report_result)
+    if (
+        profile_report_result.get("profile_rows") != len(profile_rows)
+        or profile_report_result.get("profile_step_rows") != len(profile_step_rows)
+        or profile_report_result.get("profile_component_rows")
+        != len(profile_component_rows)
+    ):
+        raise ExperimentWorkerError("profile report row counts differ from raw telemetry")
+    profile_csv = profile_paths["profile_csv"]
+    profile_steps_csv = profile_paths["profile_steps_csv"]
+    profile_components_csv = profile_paths["profile_components_csv"]
+    profile_summary_csv = profile_paths["profile_summary_csv"]
+    expected_profile_csvs = (
+        (profile_csv, profile_rows),
+        (profile_steps_csv, profile_step_rows),
+        (profile_components_csv, profile_component_rows),
+        (profile_summary_csv, summarize_profile_components(profile_component_rows)),
+    )
+    for path, rows in expected_profile_csvs:
+        if path.read_text(encoding="utf-8") != _csv_content(rows, list(rows[0])):
+            raise ExperimentWorkerError(
+                f"profile report CSV differs from raw schema-2 telemetry: {path.name}"
+            )
 
     gsm8k_entries = [
         entry for entry in quality_entries
@@ -2381,6 +2649,8 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
         "throughput_termination_classes": throughput_termination_classes,
         "memory_rows": len(memory_rows),
         "profile_rows": len(profile_rows),
+        "profile_step_rows": len(profile_step_rows),
+        "profile_component_rows": len(profile_component_rows),
         "numerical_error_cases": len(numerical_error_rows),
         "numerical_error_maxima": {
             field: max(float(row[field]) for row in numerical_error_rows)
@@ -2447,6 +2717,26 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
         "memory_csv_sha256": sha256_file(memory_csv),
         "profile_csv": str(profile_csv),
         "profile_csv_sha256": sha256_file(profile_csv),
+        "profile_steps_csv": str(profile_steps_csv),
+        "profile_steps_csv_sha256": sha256_file(profile_steps_csv),
+        "profile_components_csv": str(profile_components_csv),
+        "profile_components_csv_sha256": sha256_file(profile_components_csv),
+        "profile_summary_csv": str(profile_summary_csv),
+        "profile_summary_csv_sha256": sha256_file(profile_summary_csv),
+        "profile_denoise_by_prefix_plot": str(
+            profile_paths["profile_denoise_by_prefix_plot"]
+        ),
+        "profile_denoise_by_prefix_plot_sha256": sha256_file(
+            profile_paths["profile_denoise_by_prefix_plot"]
+        ),
+        "profile_causal_append_plot": str(profile_paths["profile_causal_append_plot"]),
+        "profile_causal_append_plot_sha256": sha256_file(
+            profile_paths["profile_causal_append_plot"]
+        ),
+        "profile_end_to_end_plot": str(profile_paths["profile_end_to_end_plot"]),
+        "profile_end_to_end_plot_sha256": sha256_file(
+            profile_paths["profile_end_to_end_plot"]
+        ),
         "numerical_error_csv": str(numerical_error_csv),
         "numerical_error_csv_sha256": sha256_file(numerical_error_csv),
         "changed_examples": str(changed_path),
@@ -2472,6 +2762,11 @@ def _preflight(config: H100INT4Config, process_root: Path) -> dict[str, Any]:
 
 
 def run_worker(args: argparse.Namespace) -> Path:
+    # Every isolated worker starts with profiling disabled. The generation
+    # helper opts in only for the two canonical ``profile`` processes before
+    # importing vLLM or the custom backend.
+    os.environ["DGKV_PROFILE_COMPONENTS"] = "0"
+    os.environ["DGKV_V1_TELEMETRY_PROFILE"] = "0"
     config = load_h100_int4_config(Path(args.config))
     process_root = Path(args.process_root).resolve()
     artifact_root = Path(args.artifact_root).resolve()
@@ -2501,6 +2796,8 @@ def run_worker(args: argparse.Namespace) -> Path:
         if args.mode is None or args.capacity is None:
             raise ExperimentWorkerError("memory requires --mode and --capacity")
         payload = _allocate_memory(config, args.mode, args.capacity)
+    elif args.stage == "profile-report":
+        payload = _run_profile_report(config, artifact_root)
     elif args.stage == "quality":
         if args.mode is None:
             raise ExperimentWorkerError("quality requires --mode")
@@ -2531,6 +2828,7 @@ def build_parser() -> argparse.ArgumentParser:
             "warmup",
             "throughput",
             "profile",
+            "profile-report",
             "quality",
             "aggregate",
         ),

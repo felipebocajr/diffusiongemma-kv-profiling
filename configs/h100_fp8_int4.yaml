@@ -73,6 +73,7 @@ generation:
   seed: 42
   batch_size: 1
   input_tokens: 4096
+  min_output_tokens: 512
   max_output_tokens: 1024
   canvas_length: 256
   max_canvases: 4

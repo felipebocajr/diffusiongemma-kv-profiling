@@ -35,6 +35,7 @@ from vllm.v1.attention.backends.fa_utils import (
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 
 from dgkv.int4_runtime.layout import CACHE_MODE_DIRECT, CACHE_MODE_VALIDATE
+from dgkv.int4_runtime.profiling import profile_component, profile_components_enabled
 from dgkv.int4_runtime.triton_kernels import (
     apply_current_rope,
     begin_causal_groups,
@@ -45,6 +46,7 @@ from dgkv.int4_runtime.triton_kernels import (
 
 _CACHE_DTYPE = "dgkv_int4_canvas256"
 _RUNTIME_MODE_ENV = "DGKV_INT4_RUNTIME_MODE"
+_PROFILE_COMPONENTS = profile_components_enabled()
 _PACKED_ATTENTION_CALLS = 0
 _PACKED_PAYLOAD_LOGICAL_BYTES = 1
 _SCALE_BANK_LOGICAL_BYTES = 2
@@ -447,21 +449,41 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             begin_causal_groups(layer, attn_metadata, count)
 
         current_key = torch.empty_like(key)
-        apply_current_rope(
-            key,
-            attn_metadata.positions,
-            layer.dgkv_rope_cos_sin_cache,
-            current_key,
-        )
+        if _PROFILE_COMPONENTS:
+            with profile_component("current_rope", layer.dgkv_layer_index):
+                apply_current_rope(
+                    key,
+                    attn_metadata.positions,
+                    layer.dgkv_rope_cos_sin_cache,
+                    current_key,
+                )
+        else:
+            apply_current_rope(
+                key,
+                attn_metadata.positions,
+                layer.dgkv_rope_cos_sin_cache,
+                current_key,
+            )
         current_output = torch.empty_like(query)
-        current_lse = self._current_attention(
-            layer,
-            query,
-            current_key,
-            value,
-            attn_metadata,
-            current_output,
-        )
+        if _PROFILE_COMPONENTS:
+            with profile_component("current_fa4", layer.dgkv_layer_index):
+                current_lse = self._current_attention(
+                    layer,
+                    query,
+                    current_key,
+                    value,
+                    attn_metadata,
+                    current_output,
+                )
+        else:
+            current_lse = self._current_attention(
+                layer,
+                query,
+                current_key,
+                value,
+                attn_metadata,
+                current_output,
+            )
 
         if self.mode == CACHE_MODE_DIRECT or attn_metadata.prefix_len_cpu > 0:
             prefix_output = torch.empty_like(query)
@@ -506,33 +528,64 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                     * 2
                 )
                 try:
-                    direct_prefix_attention(
-                        layer,
-                        attn_metadata,
-                        query,
-                        kv_cache,
-                        prefix_output,
-                        prefix_lse,
-                        scale=self.scale,
-                        sliding_window=self.sliding_window,
-                        logits_soft_cap=self.logits_soft_cap,
-                        prefix_len_cpu=attn_metadata.prefix_len_cpu,
-                    )
+                    if _PROFILE_COMPONENTS:
+                        with profile_component(
+                            "packed_prefix_attention", layer.dgkv_layer_index
+                        ):
+                            direct_prefix_attention(
+                                layer,
+                                attn_metadata,
+                                query,
+                                kv_cache,
+                                prefix_output,
+                                prefix_lse,
+                                scale=self.scale,
+                                sliding_window=self.sliding_window,
+                                logits_soft_cap=self.logits_soft_cap,
+                                prefix_len_cpu=attn_metadata.prefix_len_cpu,
+                            )
+                    else:
+                        direct_prefix_attention(
+                            layer,
+                            attn_metadata,
+                            query,
+                            kv_cache,
+                            prefix_output,
+                            prefix_lse,
+                            scale=self.scale,
+                            sliding_window=self.sliding_window,
+                            logits_soft_cap=self.logits_soft_cap,
+                            prefix_len_cpu=attn_metadata.prefix_len_cpu,
+                        )
                 except Exception as error:
                     self._fail_attention(
                         layer,
                         "packed INT4 prefix attention failed; no fallback is allowed",
                         error,
                     )
-            merge_attn_states(
-                output_view,
-                prefix_output,
-                prefix_lse,
-                current_output,
-                current_lse,
-            )
+            if _PROFILE_COMPONENTS:
+                with profile_component("attention_merge", layer.dgkv_layer_index):
+                    merge_attn_states(
+                        output_view,
+                        prefix_output,
+                        prefix_lse,
+                        current_output,
+                        current_lse,
+                    )
+            else:
+                merge_attn_states(
+                    output_view,
+                    prefix_output,
+                    prefix_lse,
+                    current_output,
+                    current_lse,
+                )
         else:
-            output_view.copy_(current_output)
+            if _PROFILE_COMPONENTS:
+                with profile_component("attention_merge", layer.dgkv_layer_index):
+                    output_view.copy_(current_output)
+            else:
+                output_view.copy_(current_output)
 
         slot = layer.dgkv_request_slots[0]
         causal_groups = (
@@ -540,12 +593,23 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             * layer.dgkv_pending_group_count[slot].to(torch.int64)
         )
         layer.dgkv_runtime_counters[_CAUSAL_GROUP_WRITES].add_(causal_groups)
-        quantize_store_groups(
-            layer,
-            attn_metadata,
-            key,
-            value,
-            kv_cache,
-            keep_shadow=self.mode == CACHE_MODE_VALIDATE,
-        )
+        if _PROFILE_COMPONENTS:
+            with profile_component("int4_writer_kernel", layer.dgkv_layer_index):
+                quantize_store_groups(
+                    layer,
+                    attn_metadata,
+                    key,
+                    value,
+                    kv_cache,
+                    keep_shadow=self.mode == CACHE_MODE_VALIDATE,
+                )
+        else:
+            quantize_store_groups(
+                layer,
+                attn_metadata,
+                key,
+                value,
+                kv_cache,
+                keep_shadow=self.mode == CACHE_MODE_VALIDATE,
+            )
         return output

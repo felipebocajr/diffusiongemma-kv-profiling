@@ -69,6 +69,7 @@ class H100INT4Config:
     max_groups: int
     seed: int
     input_tokens: int
+    min_output_tokens: int
     max_output_tokens: int
     canvas_length: int
     max_canvases: int
@@ -213,6 +214,7 @@ def load_h100_int4_config(path: Path) -> H100INT4Config:
         (generation.get("seed"), 42, "generation.seed"),
         (generation.get("batch_size"), 1, "generation.batch_size"),
         (generation.get("input_tokens"), 4096, "generation.input_tokens"),
+        (generation.get("min_output_tokens"), 512, "generation.min_output_tokens"),
         (generation.get("max_output_tokens"), 1024, "generation.max_output_tokens"),
         (generation.get("canvas_length"), 256, "generation.canvas_length"),
         (generation.get("max_canvases"), 4, "generation.max_canvases"),
@@ -296,6 +298,7 @@ def load_h100_int4_config(path: Path) -> H100INT4Config:
         max_groups=int(cache["max_groups"]),
         seed=int(generation["seed"]),
         input_tokens=int(generation["input_tokens"]),
+        min_output_tokens=int(generation["min_output_tokens"]),
         max_output_tokens=int(generation["max_output_tokens"]),
         canvas_length=int(generation["canvas_length"]),
         max_canvases=int(generation["max_canvases"]),

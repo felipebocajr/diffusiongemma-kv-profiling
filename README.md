@@ -14,7 +14,11 @@ placement plus the write/read/RunPod flowcharts are in
 [`docs/h100-fp8-int4-architecture.md`](docs/h100-fp8-int4-architecture.md).
 
 The complete runner uses independent processes for all memory, warmup,
-throughput, profiling, and quality executions. It does not authorize throughput
+throughput, profiling, and quality executions. The main PG-19 request uses
+`min_tokens=512` while keeping EOS valid through the 1,024-token maximum;
+GSM8K and HumanEval retain natural EOS with `min_tokens=0`. A CPU-only
+`profile-report` process writes the diagnostic CSVs and plots immediately after
+the one profile per mode, before quality begins. It does not authorize throughput
 claims until the H100 kernel, numerical, direct-parity, mechanism, provenance,
 and artifact-integrity gates have produced passing artifacts. Before any H100
 allocation, prepare the pinned FP8 snapshot and GSM8K lock on the mounted volume
@@ -51,7 +55,8 @@ command creates, starts, stops, or terminates a Pod.
 One timestamped `/workspace/dgkv-data/artifacts/h100-fp8-int4-*` directory
 contains the run manifest and resumable state, every independent process
 log/result, `inputs_manifest.json`, the final `throughput.csv`, `memory.csv`,
-`profile.csv`, `numerical_error.csv`, `quality_changed.jsonl`,
+`profile.csv`, `profile_steps.csv`, `profile_components.csv`,
+`profile_summary.csv`, profile plots, `numerical_error.csv`, `quality_changed.jsonl`,
 `quality_mechanism_summary.json`, `summary.json`, and `SHA256SUMS`. The
 numerical table
 reports K/V reconstruction error, complete-cache F16 materialization error,

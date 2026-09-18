@@ -171,10 +171,13 @@ def test_derived_metrics_accept_early_eos_but_reject_counter_drift() -> None:
         derive_metrics(output_tokens=512, generation_seconds=0.4, telemetry=bad, config=config)
 
 
-def test_load_telemetry_record_matches_v2_request_id_and_newlines(tmp_path: Path) -> None:
+@pytest.mark.parametrize("schema_version", [1, 2])
+def test_load_telemetry_record_matches_v2_request_id_and_newlines(
+    tmp_path: Path, schema_version: int
+) -> None:
     path = tmp_path / "telemetry.jsonl"
     record = {
-        "schema_version": 1,
+        "schema_version": schema_version,
         "request_id": "0-94cf023f",
         "finalized_tokens": 3,
         "denoising_forwards": 35,
@@ -422,6 +425,10 @@ def test_v1_test_standalone_pipeline_files_are_retired() -> None:
         encoding="utf-8"
     )
     assert "DGKV_V1_TEST_TELEMETRY_SCHEMA = 1" in patch
+    profile_patch = (
+        ROOT / "patches" / "vllm" / "0005-dgkv-profile-breakdown.patch"
+    ).read_text(encoding="utf-8")
+    assert "DGKV_V1_TEST_TELEMETRY_SCHEMA = 2" in profile_patch
     assert "logits.cpu(" not in patch
     assert "torch.cuda.synchronize()" in patch
 

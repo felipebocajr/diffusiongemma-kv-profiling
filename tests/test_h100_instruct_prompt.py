@@ -59,6 +59,7 @@ def test_instruct_prompt_loads_via_int4_experiment_worker() -> None:
     int4_config = load_h100_int4_config(H100_INT4_CONFIG)
     token_ids, v1_config = _load_locked_prompt(int4_config)
 
+    assert int4_config.min_output_tokens == 512
     assert len(token_ids) == 4096
     serialized = ",".join(str(item) for item in token_ids).encode("ascii")
     assert hashlib.sha256(serialized).hexdigest() == EXPECTED_SHA256

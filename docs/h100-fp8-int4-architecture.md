@@ -143,8 +143,12 @@ stateDiagram-v2
     COMMITTED --> COMMITTED: attention reads immutable bytes and scales
 ```
 
-The finalized canvas is scanned for EOS on the GPU before its causal write.
-`group_valid_length` ends at the first EOS token, inclusive. Tokens after EOS
+The main PG-19 request masks EOS/stop IDs `1`, `106`, and `50` in the custom
+diffusion sampler until output token 512. The scheduler retains its normal
+`min_tokens` check as a second defense. The finalized canvas is scanned for EOS
+on the GPU before its causal write, and that scan ignores any EOS before the
+per-request minimum. `group_valid_length` ends at the first eligible EOS token,
+inclusive. GSM8K and HumanEval use `min_tokens=0`. Tokens after EOS
 and padding keep `token_to_group = -1` and receive no packed-cache write. A
 process error while any group is `WRITING` invalidates the request artifact;
 the runner does not reuse its slot without resetting every metadata field.
@@ -170,7 +174,8 @@ flowchart TD
     T5 --> T6[INT4_CANVAS256]
     T6 --> PF16[Separate CUDA-event profile: KV_F16]
     PF16 --> PI4[Separate CUDA-event profile: INT4_CANVAS256]
-    PI4 --> GF[Full GSM8K test: one process per mode]
+    PI4 --> PR[CPU-only profile report: CSVs and plots]
+    PR --> GF[Full GSM8K test: one process per mode]
     GF --> AR[Aggregate exact canonical process plan]
     AR --> FS[Parent finalizes state and writes SHA256SUMS]
     FS --> RV[Retrieve and verify checksums locally]
@@ -220,14 +225,16 @@ The current repository contains:
   complete-cache materialization, attention fallback, CPU sampling, or
   denoiser write is observed in `src/dgkv/int4_runtime/telemetry.py`;
 - the pinned experiment configuration in `configs/h100_fp8_int4.yaml`;
-- vLLM patches `0001`, `0002`, and `0003`, which register the cache dtype,
+- vLLM patches `0001` through `0005`, which register the cache dtype,
   allocate half-width pages and GPU metadata, expose normalized pre-RoPE K,
-  limit causal writes at the first EOS, and export post-request counters;
+  enforce the 512-token main-request EOS floor, limit causal writes at the first
+  eligible EOS, and export schema-2 per-step/component telemetry;
 - `triton_kernels.py` and `vllm_backend.py`, which implement the packed writer,
   complete-cache validation materialization, packed prefix attention, FA4 over
   current tokens, and stable output/LSE merging;
 - `experiment.py` and `experiment_worker.py`, which define the isolated process
-  order, atomic resume state, full GSM8K output, memory/throughput tables, and
+  order, atomic resume state, full GSM8K output, memory/throughput tables,
+  one diagnostic profile per mode with step/component CSVs and plots, and
   per-case K/V reconstruction, complete-cache materialization, packed-attention
   error tables, and checksums;
 - `docker/h100-fp8-int4.Dockerfile` and the manual image workflow. The

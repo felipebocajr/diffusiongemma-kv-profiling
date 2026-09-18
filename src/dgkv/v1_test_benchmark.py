@@ -32,7 +32,8 @@ from .capture_io import atomic_write_json, atomic_write_text, sha256_file, write
 BENCHMARK_NAME = "v1-test benchmark"
 BENCHMARK_ID = "v1_test_benchmark"
 REPORT_URL = "https://arxiv.org/html/2608.00146v1"
-TELEMETRY_SCHEMA_VERSION = 1
+TELEMETRY_SCHEMA_VERSION = 2
+READABLE_TELEMETRY_SCHEMA_VERSIONS = frozenset({1, TELEMETRY_SCHEMA_VERSION})
 VLLM_TELEMETRY_MARKER = "DGKV_V1_TEST_TELEMETRY_SCHEMA"
 PERSISTENT_ROOT_ENV = "DGKV_PERSISTENT_ROOT"
 MODEL_STAGE_MANIFEST = "dgkv-v1-test-model-manifest.json"
@@ -691,7 +692,13 @@ def _load_telemetry_record(path: Path, request_id: str, timeout_seconds: float =
                 payload = _mapping(json.loads(line), "vLLM telemetry record")
                 rec_id = str(payload.get("request_id"))
                 if rec_id == request_id or rec_id.startswith(f"{request_id}-"):
-                    _exact(payload.get("schema_version"), TELEMETRY_SCHEMA_VERSION, "telemetry.schema_version")
+                    schema_version = payload.get("schema_version")
+                    if schema_version not in READABLE_TELEMETRY_SCHEMA_VERSIONS:
+                        raise V1TestBenchmarkError(
+                            "telemetry.schema_version must be one of "
+                            f"{sorted(READABLE_TELEMETRY_SCHEMA_VERSIONS)!r}; "
+                            f"found {schema_version!r}"
+                        )
                     return payload
         if time.monotonic() >= deadline:
             raise V1TestBenchmarkError(f"missing v1-test telemetry for request {request_id!r}")

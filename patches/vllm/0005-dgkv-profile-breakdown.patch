@@ -1,0 +1,238 @@
+diff --git i/vllm/model_executor/models/diffusion_gemma.py w/vllm/model_executor/models/diffusion_gemma.py
+index ca2750598149a9a8d872f68ac831e8147ea6fb33..0e1a9e6e9866a475f9c771d55deee83e2e2e1db8 100644
+--- i/vllm/model_executor/models/diffusion_gemma.py
++++ w/vllm/model_executor/models/diffusion_gemma.py
+@@ -30,6 +30,12 @@ from torch import nn
+ from torch.nn import functional as F
+ from transformers import AutoModel
+ 
++from dgkv.int4_runtime.profiling import (
++    begin_profile_step,
++    end_profile_step,
++    finish_profile_request,
++)
++
+ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.logger import init_logger
+@@ -69,7 +75,7 @@ logger = init_logger(__name__)
+ 
+ # Versioned, opt-in telemetry for the dgkv v1-test benchmark.  The runner
+ # validates this marker before it accepts any result as report-style data.
+-DGKV_V1_TEST_TELEMETRY_SCHEMA = 1
++DGKV_V1_TEST_TELEMETRY_SCHEMA = 2
+ _DGKV_V1_PREFILL = 0
+ _DGKV_V1_DENOISE = 1
+ _DGKV_V1_CAUSAL_APPEND = 2
+@@ -138,11 +144,15 @@ class _DgkvV1Telemetry:
+             raise RuntimeError(f"dgkv telemetry request timing is not positive for {req_id}")
+         return elapsed
+ 
+-    def begin_step(self, req_id: str) -> None:
++    def begin_step(self, req_id: str, query_tokens: int) -> None:
+         if req_id in self._active:
+             raise RuntimeError(f"dgkv telemetry already has an active step for {req_id}")
+-        event: dict[str, Any] = {"wall_started": time.perf_counter()}
++        event: dict[str, Any] = {
++            "wall_started": time.perf_counter(),
++            "query_tokens": query_tokens,
++        }
+         if self.profile_cuda:
++            begin_profile_step(req_id, len(self._events.get(req_id, [])))
+             cuda_start = torch.cuda.Event(enable_timing=True)
+             cuda_start.record()
+             event["cuda_start"] = cuda_start
+@@ -157,12 +167,15 @@ class _DgkvV1Telemetry:
+             cuda_end = torch.cuda.Event(enable_timing=True)
+             cuda_end.record()
+             event["cuda_end"] = cuda_end
++            end_profile_step(req_id)
+         self._events.setdefault(req_id, []).append(event)
+ 
+     def finish_request(
+         self,
+         req_id: str,
+         phase_codes: list[int],
++        finalized_by_event: list[int],
++        prompt_tokens: int,
+         counters: dict[str, int],
+         request_wall_seconds: float,
+         int4_runtime: dict[str, Any] | None = None,
+@@ -177,6 +190,8 @@ class _DgkvV1Telemetry:
+                 "dgkv telemetry phase/event mismatch: "
+                 f"{len(phase_codes)} phases for {len(events)} events"
+             )
++        if len(finalized_by_event) != len(phase_codes):
++            raise RuntimeError("dgkv telemetry finalized-token/event mismatch")
+         phase_names = {
+             _DGKV_V1_PREFILL: "prefill",
+             _DGKV_V1_DENOISE: "denoise",
+@@ -188,11 +203,53 @@ class _DgkvV1Telemetry:
+         cuda_seconds = {name: 0.0 for name in phase_names.values()}
+         if self.profile_cuda:
+             torch.cuda.synchronize()
+-        for code, event in zip(phase_codes, events, strict=True):
++        component_profile = finish_profile_request(req_id)
++        steps = []
++        prefix_tokens = 0
++        canvas_index = 0
++        step_in_canvas = 0
++        for step_index, (code, finalized_tokens, event) in enumerate(
++            zip(phase_codes, finalized_by_event, events, strict=True)
++        ):
+             name = phase_names[code]
+             wall_seconds[name] += event["wall_ended"] - event["wall_started"]
++            prefix_before = prefix_tokens
++            if code == _DGKV_V1_PREFILL:
++                prefix_tokens += event["query_tokens"]
++                current_canvas = 0
++                current_step = 0
++            elif code == _DGKV_V1_DENOISE:
++                canvas_index = max(canvas_index, 1)
++                step_in_canvas += 1
++                current_canvas = canvas_index
++                current_step = step_in_canvas
++            else:
++                canvas_index = max(canvas_index, 1)
++                current_canvas = canvas_index
++                current_step = step_in_canvas
++                prefix_tokens += finalized_tokens
++                canvas_index += 1
++                step_in_canvas = 0
+             if self.profile_cuda:
+-                cuda_seconds[name] += event["cuda_start"].elapsed_time(event["cuda_end"]) / 1000
++                step_cuda_seconds = (
++                    event["cuda_start"].elapsed_time(event["cuda_end"]) / 1000
++                )
++                cuda_seconds[name] += step_cuda_seconds
++                steps.append(
++                    {
++                        "step_index": step_index,
++                        "phase": name,
++                        "canvas_index": current_canvas,
++                        "step_in_canvas": current_step,
++                        "query_tokens": event["query_tokens"],
++                        "finalized_tokens": finalized_tokens,
++                        "prefix_tokens_before": prefix_before,
++                        "prefix_tokens_after": prefix_tokens,
++                        "cuda_seconds": step_cuda_seconds,
++                    }
++                )
++        if prefix_tokens != prompt_tokens + counters["finalized_tokens"]:
++            raise RuntimeError("dgkv telemetry prefix reconstruction mismatch")
+         payload: dict[str, Any] = {
+             "schema_version": DGKV_V1_TEST_TELEMETRY_SCHEMA,
+             "request_id": req_id,
+@@ -214,6 +271,8 @@ class _DgkvV1Telemetry:
+                     "prefill_cuda_seconds": cuda_seconds["prefill"],
+                     "denoise_cuda_seconds": cuda_seconds["denoise"],
+                     "causal_append_cuda_seconds": cuda_seconds["causal_append"],
++                    "steps": steps,
++                    "component_profile": component_profile,
+                 }
+             )
+         if int4_runtime is not None:
+@@ -1085,6 +1144,11 @@ class DiffusionGemmaModelState(ModelState):
+                 dtype=torch.int8,
+                 device=device,
+             )
++            self._dgkv_v1_finalized_tokens_by_event = torch.zeros(
++                (self.max_num_reqs, self._dgkv_v1_max_events),
++                dtype=torch.int32,
++                device=device,
++            )
+             self._dgkv_v1_denoising_forwards = torch.zeros(
+                 self.max_num_reqs, dtype=torch.int32, device=device
+             )
+@@ -1152,6 +1216,7 @@ class DiffusionGemmaModelState(ModelState):
+         if self._dgkv_v1_telemetry is not None:
+             self._dgkv_v1_event_counts[req_index] = 0
+             self._dgkv_v1_phase_codes[req_index].fill_(-1)
++            self._dgkv_v1_finalized_tokens_by_event[req_index].zero_()
+             self._dgkv_v1_denoising_forwards[req_index] = 0
+             self._dgkv_v1_causal_encoder_forwards[req_index] = 0
+             self._dgkv_v1_finalized_tokens[req_index] = 0
+@@ -1191,9 +1256,17 @@ class DiffusionGemmaModelState(ModelState):
+                     int(value)
+                     for value in self._dgkv_v1_phase_codes[idx, :event_count].cpu().tolist()
+                 ]
++                finalized_by_event = [
++                    int(value)
++                    for value in self._dgkv_v1_finalized_tokens_by_event[
++                        idx, :event_count
++                    ].cpu().tolist()
++                ]
+                 self._dgkv_v1_telemetry.finish_request(
+                     req_id,
+                     phase_codes,
++                    finalized_by_event,
++                    int(self.diffusion_states.prompt_len[idx].item()),
+                     {
+                         "denoising_forwards": int(
+                             self._dgkv_v1_denoising_forwards[idx].item()
+@@ -1213,7 +1286,10 @@ class DiffusionGemmaModelState(ModelState):
+             return
+         if input_batch.num_reqs != 1:
+             raise RuntimeError("dgkv v1 telemetry requires batch size 1")
+-        self._dgkv_v1_telemetry.begin_step(str(input_batch.req_ids[0]))
++        self._dgkv_v1_telemetry.begin_step(
++            str(input_batch.req_ids[0]),
++            int(input_batch.num_scheduled_tokens[0]),
++        )
+ 
+     def finish_dgkv_v1_step(self, input_batch: Any) -> None:
+         if self._dgkv_v1_telemetry is None:
+@@ -1233,6 +1309,9 @@ class DiffusionGemmaModelState(ModelState):
+             return
+         event_indices = self._dgkv_v1_event_counts[slots]
+         self._dgkv_v1_phase_codes[slots, event_indices] = phase_codes.to(torch.int8)
++        self._dgkv_v1_finalized_tokens_by_event[slots, event_indices] = (
++            finalized_tokens.to(torch.int32)
++        )
+         self._dgkv_v1_event_counts.index_add_(
+             0,
+             slots,
+diff --git i/vllm/model_executor/models/gemma4.py w/vllm/model_executor/models/gemma4.py
+index 8e21a3bbed9d5b060ae15b08e8c60610c58d9cef..b29feb6b7ba6e7d540cdc261b28d59c3db567bfb 100644
+--- i/vllm/model_executor/models/gemma4.py
++++ w/vllm/model_executor/models/gemma4.py
+@@ -26,6 +26,8 @@ import regex as re
+ import torch
+ from torch import nn
+ 
++from dgkv.int4_runtime.profiling import profile_component, profile_components_enabled
++
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+ from vllm.distributed import (
+@@ -85,6 +87,7 @@ from .utils import (
+ logger = init_logger(__name__)
+ 
+ _DGKV_INT4_CACHE_DTYPE = "dgkv_int4_canvas256"
++_DGKV_PROFILE_COMPONENTS = profile_components_enabled()
+ 
+ 
+ def _remap_gemma4_expert_weight_name(name: str) -> str:
+@@ -503,6 +506,7 @@ class Gemma4Attention(nn.Module):
+             kv_sharing_target_layer_name=kv_sharing_target_layer_name,
+             prefix=f"{prefix}.attn",
+         )
++        self.dgkv_profile_layer_index = layer_idx
+         if (
+             cache_config is not None
+             and cache_config.cache_dtype == _DGKV_INT4_CACHE_DTYPE
+@@ -569,7 +573,13 @@ class Gemma4Attention(nn.Module):
+             # Shared: only apply RoPE to Q
+             q = self.rotary_emb(positions, q, k)[0]
+ 
+-        attn_output = self.attn(q, k, v)
++        if _DGKV_PROFILE_COMPONENTS:
++            with profile_component(
++                "kv_attention_total", self.dgkv_profile_layer_index
++            ):
++                attn_output = self.attn(q, k, v)
++        else:
++            attn_output = self.attn(q, k, v)
+         output, _ = self.o_proj(attn_output)
+ 
+         return output

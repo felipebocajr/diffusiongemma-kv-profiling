@@ -23,6 +23,7 @@ def test_h100_int4_config_loads_all_three_execution_modes() -> None:
     assert config.max_groups == 20
     assert config.torch_version == "2.11.0+cu130"
     assert config.torch_cuda_version == "13.0"
+    assert config.min_output_tokens == 512
     assert config.gsm8k_revision == "a8402b897b382048aed4a75738da3c83e908a7f9"
 
 
@@ -66,4 +67,15 @@ def test_config_rejects_group_size_drift(tmp_path: Path) -> None:
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
 
     with pytest.raises(INT4ConfigError, match="group_size"):
+        load_h100_int4_config(path)
+
+
+@pytest.mark.parametrize("minimum", [0, 511, 513, 1025])
+def test_config_rejects_minimum_output_drift(tmp_path: Path, minimum: int) -> None:
+    data = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    data["generation"]["min_output_tokens"] = minimum
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    with pytest.raises(INT4ConfigError, match="min_output_tokens"):
         load_h100_int4_config(path)

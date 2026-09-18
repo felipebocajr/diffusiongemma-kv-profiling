@@ -1,0 +1,122 @@
+diff --git i/vllm/model_executor/models/diffusion_gemma.py w/vllm/model_executor/models/diffusion_gemma.py
+index 9d6e99d4f0a8dfa0d1b271b3e32575a06e156d88..ca2750598149a9a8d872f68ac831e8147ea6fb33 100644
+--- i/vllm/model_executor/models/diffusion_gemma.py
++++ w/vllm/model_executor/models/diffusion_gemma.py
+@@ -73,6 +73,7 @@ DGKV_V1_TEST_TELEMETRY_SCHEMA = 1
+ _DGKV_V1_PREFILL = 0
+ _DGKV_V1_DENOISE = 1
+ _DGKV_V1_CAUSAL_APPEND = 2
++_DGKV_REQUIRED_STOP_TOKEN_IDS = frozenset({1, 106, 50})
+ _DGKV_INT4_CACHE_DTYPE = "dgkv_int4_canvas256"
+ _DGKV_INT4_COMMITTED_GROUP_REWRITES = 8
+ _DGKV_INT4_INVALID_NIBBLE_CODES = 9
+@@ -865,6 +866,11 @@ class DiffusionGemmaRequestStates:
+             dtype=torch.int32,
+             device=device,
+         )
++        self.min_output_tokens = torch.zeros(
++            max_num_reqs,
++            dtype=torch.int32,
++            device=device,
++        )
+ 
+         # Per-slot confidence flag, set by the sampler each step.
+         self.confident = torch.zeros(max_num_reqs, dtype=torch.bool, device=device)
+@@ -1399,7 +1405,15 @@ class DiffusionGemmaModelState(ModelState):
+                     canvas.shape[1], dtype=torch.int32, device=canvas.device
+                 )
+                 inside_query = canvas_offsets[None, :] < query_lengths[:, None]
+-                eos_mask = inside_query & (
++                generated_before = (
++                    self.diffusion_states.dgkv_committed_tokens[slots]
++                    - self.diffusion_states.prompt_len[slots]
++                ).clamp_min(0)
++                eos_eligible = (
++                    generated_before[:, None] + canvas_offsets[None, :] + 1
++                    >= self.diffusion_states.min_output_tokens[slots, None]
++                )
++                eos_mask = inside_query & eos_eligible & (
+                     (canvas == 1) | (canvas == 106) | (canvas == 50)
+                 )
+                 has_eos = eos_mask.any(dim=1)
+@@ -1471,6 +1485,7 @@ class DiffusionSampler:
+         normalizer: torch.Tensor,
+     ):
+         self.sampling_states = sampler.sampling_states
++        self.logit_bias_state = sampler.logit_bias_state
+         self.req_states = sampler.req_states
+         # Self-conditioning soft embed = probs @ embed_weight * normalizer,
+         # computed in the sampler (see _compiled_sample_step).
+@@ -1518,10 +1533,21 @@ class DiffusionSampler:
+         # Purge any stale logprobs stashed under this slot by a prior request
+         # that was aborted between its converging denoise and commit steps.
+         self._pending_logprobs.pop(req_idx, None)
++        missing_stop_ids = _DGKV_REQUIRED_STOP_TOKEN_IDS.difference(
++            sampling_params.all_stop_token_ids
++        )
++        if missing_stop_ids:
++            raise ValueError(
++                "DiffusionGemma requires EOS/stop token IDs [1, 106, 50]; "
++                f"missing {sorted(missing_stop_ids)}"
++            )
++        self.diffusion_states.min_output_tokens[req_idx] = sampling_params.min_tokens
+         self.sampling_states.add_request(req_idx, sampling_params)
++        self.logit_bias_state.add_request(req_idx, prompt_len, sampling_params)
+ 
+     def apply_staged_writes(self) -> None:
+         self.sampling_states.apply_staged_writes()
++        self.logit_bias_state.apply_staged_writes()
+ 
+     @property
+     def penalties_state(self):
+@@ -1672,6 +1698,26 @@ class DiffusionSampler:
+             valid_canvas_len_np.astype(np.int64), device=device
+         )
+ 
++        position_parts = []
++        for req_index, valid_length in zip(
++            decode_indices_np, valid_canvas_len_np, strict=True
++        ):
++            query_start = input_batch.query_start_loc_np[req_index]
++            position_parts.append(
++                input_batch.positions[query_start : query_start + valid_length]
++            )
++        decode_positions = torch.cat(position_parts)
++        expanded_decode_slots = torch.repeat_interleave(
++            decode_slots, valid_canvas_len
++        )
++        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
++        self.logit_bias_state.apply_logit_bias(
++            logits,
++            expanded_decode_slots,
++            decode_slots_np,
++            decode_positions,
++        )
++
+         # Pad any truncated canvas back to CL so the uniform-CL sampler math
+         # holds. Phantom (padded) positions are zeroed → uniform logits → high
+         # entropy (no premature convergence) and argmax 0 (stable); they are
+@@ -1682,6 +1728,9 @@ class DiffusionSampler:
+             valid = ar.unsqueeze(0) < valid_canvas_len.unsqueeze(1)  # [num_decode, CL]
+             src = (starts.unsqueeze(1) + ar.unsqueeze(0)).clamp_max(logits.shape[0] - 1)
+             logits = logits[src.reshape(-1)] * valid.reshape(-1, 1).to(logits.dtype)
++            sampled_positions = decode_positions[src] * valid.to(decode_positions.dtype)
++        else:
++            sampled_positions = decode_positions.reshape(num_decode, CL)
+ 
+         # Cleared inside _compiled_sample_step so prefill/non-decode slots stay 0.
+         sampled = self._sampled[:num_reqs]
+@@ -1730,7 +1779,12 @@ class DiffusionSampler:
+             ST=states.stability_threshold,
+             entropy_bound=self.entropy_bound,
+         )
+-        eos_mask = (
++        eos_eligible = (
++            sampled_positions + 1
++            >= states.prompt_len[decode_slots, None]
++            + states.min_output_tokens[decode_slots, None]
++        )
++        eos_mask = eos_eligible & (
+             (sampled[decode_idx] == 1)
+             | (sampled[decode_idx] == 106)
+             | (sampled[decode_idx] == 50)

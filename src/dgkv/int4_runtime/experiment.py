@@ -174,6 +174,14 @@ def build_process_plan(config_path: Path) -> tuple[ProcessSpec, ...]:
     plan.extend(profiles)
     profile_ids = tuple(spec.process_id for spec in profiles)
 
+    profile_report = ProcessSpec(
+        f"{process_number:02d}-profile-report",
+        "profile-report",
+        depends_on=profile_ids,
+    )
+    process_number += 1
+    plan.append(profile_report)
+
     quality_gsm8k: list[ProcessSpec] = []
     for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
         quality_gsm8k.append(
@@ -182,7 +190,7 @@ def build_process_plan(config_path: Path) -> tuple[ProcessSpec, ...]:
                 "quality",
                 mode,
                 benchmark="gsm8k",
-                depends_on=profile_ids,
+                depends_on=(profile_report.process_id,),
             )
         )
         process_number += 1
@@ -513,6 +521,12 @@ def _result_file_references(payload: Mapping[str, Any]) -> Iterator[tuple[str, s
         "throughput_csv",
         "memory_csv",
         "profile_csv",
+        "profile_steps_csv",
+        "profile_components_csv",
+        "profile_summary_csv",
+        "profile_denoise_by_prefix_plot",
+        "profile_causal_append_plot",
+        "profile_end_to_end_plot",
         "numerical_error_csv",
         "changed_examples",
         "quality_mechanism_summary",
@@ -570,22 +584,40 @@ def _validate_result_references(artifact_root: Path, payload: Mapping[str, Any])
                 f"result reference {field} is missing: {raw_path}"
             )
         references[field] = resolved
-    if payload.get("stage") == "aggregate":
-        for field in (
+    checksum_fields: tuple[str, ...] = ()
+    if payload.get("stage") == "profile-report":
+        checksum_fields = (
+            "profile_csv",
+            "profile_steps_csv",
+            "profile_components_csv",
+            "profile_summary_csv",
+            "profile_denoise_by_prefix_plot",
+            "profile_causal_append_plot",
+            "profile_end_to_end_plot",
+        )
+    elif payload.get("stage") == "aggregate":
+        checksum_fields = (
             "summary",
             "throughput_csv",
             "memory_csv",
             "profile_csv",
+            "profile_steps_csv",
+            "profile_components_csv",
+            "profile_summary_csv",
+            "profile_denoise_by_prefix_plot",
+            "profile_causal_append_plot",
+            "profile_end_to_end_plot",
             "numerical_error_csv",
             "changed_examples",
             "quality_mechanism_summary",
-        ):
-            path = references.get(field)
-            digest = payload.get(f"{field}_sha256")
-            if path is None or not isinstance(digest, str) or digest != sha256_file(path):
-                raise ExperimentOrchestrationError(
-                    f"aggregate result has an invalid checksum for {field}"
-                )
+        )
+    for field in checksum_fields:
+        path = references.get(field)
+        digest = payload.get(f"{field}_sha256")
+        if path is None or not isinstance(digest, str) or digest != sha256_file(path):
+            raise ExperimentOrchestrationError(
+                f"{payload.get('stage')} result has an invalid checksum for {field}"
+            )
 
 
 def _validate_worker_payload(payload: Mapping[str, Any], spec: ProcessSpec) -> None:
@@ -1015,6 +1047,8 @@ def run_experiment(
     known_stages = {spec.stage for spec in plan}
     if selected_stages is not None and not selected_stages.issubset(known_stages):
         raise ExperimentOrchestrationError("selected stages are not in the canonical process plan")
+    if selected_stages is not None and "profile" in selected_stages:
+        selected_stages = {*selected_stages, "profile-report"}
     release_identity = _validated_release_identity()
     config_sha256 = sha256_file(config_path)
     process_plan_sha256 = _plan_sha256(plan)
@@ -1170,6 +1204,7 @@ def build_parser() -> argparse.ArgumentParser:
             "warmup",
             "throughput",
             "profile",
+            "profile-report",
             "quality",
             "aggregate",
         ),

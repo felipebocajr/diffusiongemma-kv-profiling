@@ -57,6 +57,10 @@ RUN apt-get update \
     && git -C /tmp/vllm apply /opt/dgkv/patches/vllm/0002-dgkv-int4-cache-contract.patch \
     && git -C /tmp/vllm apply --check /opt/dgkv/patches/vllm/0003-dgkv-int4-eos-and-scheduler-metadata.patch \
     && git -C /tmp/vllm apply /opt/dgkv/patches/vllm/0003-dgkv-int4-eos-and-scheduler-metadata.patch \
+    && git -C /tmp/vllm apply --check /opt/dgkv/patches/vllm/0004-dgkv-min-output-contract.patch \
+    && git -C /tmp/vllm apply /opt/dgkv/patches/vllm/0004-dgkv-min-output-contract.patch \
+    && git -C /tmp/vllm apply --check /opt/dgkv/patches/vllm/0005-dgkv-profile-breakdown.patch \
+    && git -C /tmp/vllm apply /opt/dgkv/patches/vllm/0005-dgkv-profile-breakdown.patch \
     && install -m 0644 /tmp/vllm/vllm/config/cache.py "$VLLM_PACKAGE/config/cache.py" \
     && install -m 0644 /tmp/vllm/vllm/model_executor/models/diffusion_gemma.py "$VLLM_PACKAGE/model_executor/models/diffusion_gemma.py" \
     && install -m 0644 /tmp/vllm/vllm/model_executor/models/gemma4.py "$VLLM_PACKAGE/model_executor/models/gemma4.py" \

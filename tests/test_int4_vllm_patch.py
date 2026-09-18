@@ -5,6 +5,8 @@ from pathlib import Path
 ROOT = Path(__file__).parents[1]
 PATCH = ROOT / "patches" / "vllm" / "0002-dgkv-int4-cache-contract.patch"
 EOS_PATCH = ROOT / "patches" / "vllm" / "0003-dgkv-int4-eos-and-scheduler-metadata.patch"
+MIN_OUTPUT_PATCH = ROOT / "patches" / "vllm" / "0004-dgkv-min-output-contract.patch"
+PROFILE_PATCH = ROOT / "patches" / "vllm" / "0005-dgkv-profile-breakdown.patch"
 
 
 def test_int4_vllm_patch_declares_storage_and_metadata_contract() -> None:
@@ -50,3 +52,29 @@ def test_eos_patch_limits_causal_write_before_attention_metadata_is_built() -> N
     assert ".cpu().numpy()" not in added_lines
     assert "committed_group_rewrites" in added_lines
     assert "invalid_nibble_codes" in added_lines
+
+
+def test_minimum_output_patch_masks_all_stop_ids_before_sampling_and_commit() -> None:
+    patch = MIN_OUTPUT_PATCH.read_text(encoding="utf-8")
+
+    assert "self.logit_bias_state = sampler.logit_bias_state" in patch
+    assert "self.logit_bias_state.add_request(req_idx, prompt_len, sampling_params)" in patch
+    assert "self.logit_bias_state.apply_staged_writes()" in patch
+    assert "self.logit_bias_state.apply_logit_bias(" in patch
+    assert "frozenset({1, 106, 50})" in patch
+    assert "states.min_output_tokens" in patch
+    assert "eos_eligible" in patch
+    assert "generated_before[:, None] + canvas_offsets[None, :] + 1" in patch
+
+
+def test_profile_patch_uses_one_terminal_sync_and_schema_two() -> None:
+    patch = PROFILE_PATCH.read_text(encoding="utf-8")
+    added = "\n".join(
+        line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")
+    )
+
+    assert "DGKV_V1_TEST_TELEMETRY_SCHEMA = 2" in patch
+    assert added.count("torch.cuda.synchronize()") == 0
+    assert "component_profile" in patch
+    assert '"steps": steps' in patch
+    assert '"kv_attention_total"' in patch
