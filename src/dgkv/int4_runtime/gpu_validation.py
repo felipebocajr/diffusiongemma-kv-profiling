@@ -581,7 +581,7 @@ def _direct_fixture_without_shadow(
     layer.dgkv_rope_cos_sin_cache = torch.from_numpy(
         _rope_cache(length + 8, geometry.head_dim)
     ).cuda()
-    num_blocks = (length + config.block_size - 1) // config.block_size
+    num_blocks = (allocation_capacity + config.block_size - 1) // config.block_size
     payload = torch.zeros(
         2,
         num_blocks,
@@ -592,7 +592,7 @@ def _direct_fixture_without_shadow(
         device="cuda",
     )
     block_table, slot_mapping = _noncontiguous_mapping(
-        capacity=length,
+        capacity=allocation_capacity,
         block_size=config.block_size,
         logical_start=0,
         count=length,
@@ -608,8 +608,9 @@ def _direct_fixture_without_shadow(
     key = torch.zeros(
         length, geometry.num_kv_heads, geometry.head_dim, dtype=torch.float16, device="cuda"
     )
+    layer.dgkv_pending_valid_tokens.fill_(length)
     begin_causal_groups(layer, metadata, length)
-    layer.dgkv_layer_write_mask.fill_((1 << 30) - 1 ^ (1 << 29))
+    layer.dgkv_layer_write_mask.fill_((1 << 29) - 1)
     quantize_store_groups(layer, metadata, key, torch.zeros_like(key), payload, keep_shadow=False)
     torch.cuda.synchronize()
     if not bool(layer.dgkv_request_valid.item()) or int(layer.dgkv_committed_tokens.item()) != length:
