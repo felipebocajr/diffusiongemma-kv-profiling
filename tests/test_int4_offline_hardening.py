@@ -580,6 +580,10 @@ def test_prefix_length_extraction_rules() -> None:
     """Test the prefix length extraction logic used in DGKVInt4MetadataBuilder."""
     _orig_torch = sys.modules.get("torch")
     _orig_vllm = sys.modules.get("vllm")
+    backend_module_name = "dgkv.int4_runtime.vllm_backend"
+    kernels_module_name = "dgkv.int4_runtime.triton_kernels"
+    _orig_backend = sys.modules.pop(backend_module_name, None)
+    _orig_kernels = sys.modules.pop(kernels_module_name, None)
 
     class MockTensor:
         def __init__(self, numel_val=1):
@@ -653,11 +657,8 @@ def test_prefix_length_extraction_rules() -> None:
     merge_mod.merge_attn_states = MagicMock()
 
     triton_utils = sys.modules["vllm.triton_utils"]
-    triton_utils.tl = MagicMock()
-    triton_utils.triton = MagicMock()
-    triton_utils.triton.cdiv = lambda a, b: (a + b - 1) // b
-    triton_utils.triton.next_power_of_2 = lambda n: 1 << (n - 1).bit_length()
-    triton_utils.triton.jit = lambda fn: fn
+    triton_utils.tl = None
+    triton_utils.triton = None
 
     # The pinned vLLM module deliberately omits flash_attn_varlen_func when
     # compiled GPU extensions are unavailable.  Importing the DGKV backend
@@ -716,3 +717,9 @@ def test_prefix_length_extraction_rules() -> None:
         for m in list(sys.modules.keys()):
             if m == "vllm" or m.startswith("vllm."):
                 del sys.modules[m]
+    sys.modules.pop(backend_module_name, None)
+    sys.modules.pop(kernels_module_name, None)
+    if _orig_backend is not None:
+        sys.modules[backend_module_name] = _orig_backend
+    if _orig_kernels is not None:
+        sys.modules[kernels_module_name] = _orig_kernels

@@ -78,6 +78,32 @@ def test_backend_resolves_flash_attn_varlen_only_after_gpu_availability_checks()
     assert source.count("self.flash_attn_varlen_func(") == 2
 
 
+def test_backend_resolves_triton_kernels_only_after_gpu_availability_checks() -> None:
+    source = BACKEND.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    top_level_modules = {
+        node.module for node in tree.body if isinstance(node, ast.ImportFrom)
+    }
+
+    assert "dgkv.int4_runtime.triton_kernels" not in top_level_modules
+    constructor = source.split("    def __init__(\n", maxsplit=1)[1].split(
+        "    def _ensure_validation_shadow", maxsplit=1
+    )[0]
+    assert "if not current_platform.is_cuda():" in constructor
+    assert "from dgkv.int4_runtime.triton_kernels import (" in constructor
+    assert constructor.index("if not current_platform.is_cuda():") < constructor.index(
+        "from dgkv.int4_runtime.triton_kernels import ("
+    )
+    for entrypoint in (
+        "apply_current_rope",
+        "begin_causal_groups",
+        "direct_prefix_attention",
+        "materialize_prefix_f16",
+        "quantize_store_groups",
+    ):
+        assert f"self.{entrypoint} = {entrypoint}" in constructor
+
+
 def test_worker_resolves_the_registered_custom_backend_path() -> None:
     source = WORKER.read_text(encoding="utf-8")
 

@@ -40,7 +40,7 @@
   - Peak GPU memory: 74.59 GB (87.7%).
 - Established runtime invariants:
   - FA4 dtype alignment: When `kv_cache_dtype` is `float16` or `fp16`, the engine `dtype` must be explicitly configured as `float16` so that Q, K, and V share the same dtype.
-  - CPU release-audit importability: vLLM exports `flash_attn_varlen_func` only when its compiled FlashAttention extension is available. Keep the DGKV backend module importable without that symbol and resolve it only after the CUDA/FA4 availability checks during real backend construction.
+  - CPU release-audit importability: without an active GPU driver, vLLM omits `flash_attn_varlen_func` and exposes `vllm.triton_utils.tl` as `None`. Keep the DGKV backend module importable in that state; resolve the FA varlen entrypoint and import project Triton kernels only after the CUDA/FA4 availability checks during real backend construction.
   - Request ID matching: Telemetry loader must accept vLLM V2 UUID suffix format (`<request_id>-*`).
   - GPU telemetry: Telemetry must detect EOS tokens (`[1, 106, 50]`) on GPU to maintain exact token alignment without CPU readbacks or synchronization in the inference loop.
   - vLLM INT4 KV-cache page sizing: Both `FullAttentionSpec` and `SlidingWindowSpec` must calculate `real_page_size_bytes` using packed INT4 dimensions `self.block_size * self.num_kv_heads * ((self.head_size // 2) + (self.head_size_v // 2)) * get_dtype_size(self.dtype)` (32,768 bytes/block) rather than falling through to unpacked 16-bit sizing (65,536 bytes/block).

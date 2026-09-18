@@ -36,13 +36,6 @@ from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 
 from dgkv.int4_runtime.layout import CACHE_MODE_DIRECT, CACHE_MODE_VALIDATE
 from dgkv.int4_runtime.profiling import profile_component, profile_components_enabled
-from dgkv.int4_runtime.triton_kernels import (
-    apply_current_rope,
-    begin_causal_groups,
-    direct_prefix_attention,
-    materialize_prefix_f16,
-    quantize_store_groups,
-)
 
 _CACHE_DTYPE = "dgkv_int4_canvas256"
 _RUNTIME_MODE_ENV = "DGKV_INT4_RUNTIME_MODE"
@@ -277,6 +270,23 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         from vllm.v1.attention.backends.fa_utils import flash_attn_varlen_func
 
         self.flash_attn_varlen_func = flash_attn_varlen_func
+        # Triton is intentionally disabled by vLLM on CPU-only runners, where
+        # ``tl`` is None.  Import the GPU kernels only after CUDA and FA4 have
+        # been proven available so the release audit can import this backend
+        # and exercise the metadata-free profiler guard without a GPU.
+        from dgkv.int4_runtime.triton_kernels import (
+            apply_current_rope,
+            begin_causal_groups,
+            direct_prefix_attention,
+            materialize_prefix_f16,
+            quantize_store_groups,
+        )
+
+        self.apply_current_rope = apply_current_rope
+        self.begin_causal_groups = begin_causal_groups
+        self.direct_prefix_attention = direct_prefix_attention
+        self.materialize_prefix_f16 = materialize_prefix_f16
+        self.quantize_store_groups = quantize_store_groups
         config = get_current_vllm_config()
         if config.scheduler_config.max_num_seqs != 1:
             raise DGKVBackendError("DGKV backend requires max_num_seqs=1")
@@ -376,7 +386,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             device=query.device,
         )
         value_f16 = torch.empty_like(key_f16)
-        materialize_prefix_f16(
+        self.materialize_prefix_f16(
             layer,
             metadata,
             payload,
@@ -459,19 +469,19 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             )
 
         if layer.dgkv_layer_index == 0:
-            begin_causal_groups(layer, attn_metadata, count)
+            self.begin_causal_groups(layer, attn_metadata, count)
 
         current_key = torch.empty_like(key)
         if _PROFILE_COMPONENTS:
             with profile_component("current_rope", layer.dgkv_layer_index):
-                apply_current_rope(
+                self.apply_current_rope(
                     key,
                     attn_metadata.positions,
                     layer.dgkv_rope_cos_sin_cache,
                     current_key,
                 )
         else:
-            apply_current_rope(
+            self.apply_current_rope(
                 key,
                 attn_metadata.positions,
                 layer.dgkv_rope_cos_sin_cache,
@@ -545,7 +555,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                         with profile_component(
                             "packed_prefix_attention", layer.dgkv_layer_index
                         ):
-                            direct_prefix_attention(
+                            self.direct_prefix_attention(
                                 layer,
                                 attn_metadata,
                                 query,
@@ -558,7 +568,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                                 prefix_len_cpu=attn_metadata.prefix_len_cpu,
                             )
                     else:
-                        direct_prefix_attention(
+                        self.direct_prefix_attention(
                             layer,
                             attn_metadata,
                             query,
@@ -608,7 +618,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         layer.dgkv_runtime_counters[_CAUSAL_GROUP_WRITES].add_(causal_groups)
         if _PROFILE_COMPONENTS:
             with profile_component("int4_writer_kernel", layer.dgkv_layer_index):
-                quantize_store_groups(
+                self.quantize_store_groups(
                     layer,
                     attn_metadata,
                     key,
@@ -617,7 +627,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                     keep_shadow=self.mode == CACHE_MODE_VALIDATE,
                 )
         else:
-            quantize_store_groups(
+            self.quantize_store_groups(
                 layer,
                 attn_metadata,
                 key,
