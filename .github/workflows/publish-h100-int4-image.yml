@@ -65,7 +65,7 @@ jobs:
           assert str(torch.__version__) == "2.11.0+cu130"
           assert str(torch.version.cuda) == "13.0"
           assert open("/opt/dgkv/SOURCE_COMMIT", encoding="utf-8").read().strip() == "${{ github.sha }}"
-          assert diffusion_gemma.DGKV_V1_TEST_TELEMETRY_SCHEMA == 1
+          assert diffusion_gemma.DGKV_V1_TEST_TELEMETRY_SCHEMA == 2
           assert "dgkv_int4_canvas256" in get_args(CacheDType)
           assert hasattr(diffusion_gemma.DiffusionGemmaRequestStates, "initialize_dgkv_int4_metadata")
           assert "dgkv_runtime_counters" in inspect.getsource(gemma4.Gemma4Attention)
