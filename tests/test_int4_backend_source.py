@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -58,6 +59,23 @@ def test_backend_skips_only_vllm_profile_forward_without_recording_fallback() ->
     assert "self._fail_attention(layer, \"INT4 attention metadata is required" not in source
     profile_guard = forward_prefix.split("if attn_metadata is None:", maxsplit=1)[1]
     assert "dgkv_runtime_counters" not in profile_guard
+
+
+def test_backend_resolves_flash_attn_varlen_only_after_gpu_availability_checks() -> None:
+    source = BACKEND.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    top_level_fa_imports = {
+        alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "vllm.v1.attention.backends.fa_utils"
+        for alias in node.names
+    }
+
+    assert "flash_attn_varlen_func" not in top_level_fa_imports
+    assert "if not is_flash_attn_varlen_func_available():" in source
+    assert "self.flash_attn_varlen_func = flash_attn_varlen_func" in source
+    assert source.count("self.flash_attn_varlen_func(") == 2
 
 
 def test_worker_resolves_the_registered_custom_backend_path() -> None:

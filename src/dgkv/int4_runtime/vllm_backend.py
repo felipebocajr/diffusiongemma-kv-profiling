@@ -28,9 +28,9 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
 from vllm.v1.attention.backends.fa_utils import (
-    flash_attn_varlen_func,
     get_flash_attn_version,
     is_fa_version_supported,
+    is_flash_attn_varlen_func_available,
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 
@@ -269,6 +269,14 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             raise DGKVBackendError(f"DGKV backend requires sm_90; found {capability}")
         if not is_fa_version_supported(4) or get_flash_attn_version(head_size=head_size) != 4:
             raise DGKVBackendError("the current-token branch requires FlashAttention-4")
+        if not is_flash_attn_varlen_func_available():
+            raise DGKVBackendError("the FlashAttention varlen entrypoint is unavailable")
+        # vLLM only exports this symbol when its compiled FlashAttention
+        # extension is available.  Resolve it after the CUDA/FA4 checks so the
+        # backend module remains importable by the CPU-only release audit.
+        from vllm.v1.attention.backends.fa_utils import flash_attn_varlen_func
+
+        self.flash_attn_varlen_func = flash_attn_varlen_func
         config = get_current_vllm_config()
         if config.scheduler_config.max_num_seqs != 1:
             raise DGKVBackendError("DGKV backend requires max_num_seqs=1")
@@ -325,7 +333,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         if self.sliding_window is not None:
             window = [self.sliding_window - 1, self.sliding_window - 1]
         try:
-            result, lse = flash_attn_varlen_func(
+            result, lse = self.flash_attn_varlen_func(
                 q=query,
                 k=current_key,
                 v=value,
@@ -386,7 +394,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             metadata.query_start_loc.shape[0] - 1, dtype=torch.bool, device=query.device
         )
         try:
-            result, lse = flash_attn_varlen_func(
+            result, lse = self.flash_attn_varlen_func(
                 q=query,
                 k=key_f16,
                 v=value_f16,

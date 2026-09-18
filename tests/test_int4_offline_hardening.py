@@ -645,9 +645,9 @@ def test_prefix_length_extraction_rules() -> None:
     backend_mod.CommonAttentionMetadata = type("CommonAttentionMetadata", (), {})
 
     fa_utils = sys.modules["vllm.v1.attention.backends.fa_utils"]
-    fa_utils.flash_attn_varlen_func = MagicMock()
     fa_utils.get_flash_attn_version = MagicMock()
     fa_utils.is_fa_version_supported = MagicMock()
+    fa_utils.is_flash_attn_varlen_func_available = MagicMock(return_value=False)
 
     merge_mod = sys.modules["vllm.v1.attention.ops.merge_attn_states"]
     merge_mod.merge_attn_states = MagicMock()
@@ -659,6 +659,10 @@ def test_prefix_length_extraction_rules() -> None:
     triton_utils.triton.next_power_of_2 = lambda n: 1 << (n - 1).bit_length()
     triton_utils.triton.jit = lambda fn: fn
 
+    # The pinned vLLM module deliberately omits flash_attn_varlen_func when
+    # compiled GPU extensions are unavailable.  Importing the DGKV backend
+    # must still work so the CPU-only release audit can exercise its profiler
+    # guard before the image is published.
     from dgkv.int4_runtime.vllm_backend import DGKVBackendError, DGKVInt4MetadataBuilder
 
     builder = DGKVInt4MetadataBuilder(MagicMock(), MagicMock(), MagicMock(), MagicMock())
