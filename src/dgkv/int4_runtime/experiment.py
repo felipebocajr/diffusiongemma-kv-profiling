@@ -531,11 +531,12 @@ def _result_file_references(payload: Mapping[str, Any]) -> Iterator[tuple[str, s
         "changed_examples",
         "quality_mechanism_summary",
     }
-    # These are provenance labels, not filesystem references.  In particular,
-    # the vLLM CUSTOM backend is recorded as a dotted Python class path; trying
-    # to resolve it relative to an artifact root would make every real INT4
-    # preflight fail before its result can be accepted.
+    # These are provenance labels or in-container library files, not artifact
+    # references on the persistent volume. In particular, the vLLM CUSTOM
+    # backend is recorded as a dotted Python class path, and sampler_source
+    # records the in-container library source file.
     non_file_path_fields = {"attention_backend_path"}
+    ignored_provenance_paths = {"runtime.sampler_source.path"}
 
     def visit(value: object, prefix: str = "") -> Iterator[tuple[str, str]]:
         if isinstance(value, Mapping):
@@ -543,6 +544,8 @@ def _result_file_references(payload: Mapping[str, Any]) -> Iterator[tuple[str, s
                 if not isinstance(key, str):
                     continue
                 name = f"{prefix}.{key}" if prefix else key
+                if name in ignored_provenance_paths or name.endswith(".sampler_source.path"):
+                    continue
                 if (
                     isinstance(nested, str)
                     and (

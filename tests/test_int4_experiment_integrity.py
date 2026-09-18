@@ -484,7 +484,11 @@ def test_result_references_ignore_runtime_class_and_relative_provenance_paths(
         tmp_path,
         {
             "runtime": {
-                "attention_backend_path": "dgkv.int4_runtime.vllm_backend.DGKVPersistentINT4Backend"
+                "attention_backend_path": "dgkv.int4_runtime.vllm_backend.DGKVPersistentINT4Backend",
+                "sampler_source": {
+                    "path": "/opt/vllm/vllm/model_executor/models/diffusion_gemma.py",
+                    "sha256": "0" * 64,
+                },
             },
             "model": {"snapshot_relative_path": "hf/snapshot"},
             "gsm8k": {"lock_relative_path": "datasets/gsm8k/test.jsonl"},
