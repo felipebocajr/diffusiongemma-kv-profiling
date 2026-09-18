@@ -15,11 +15,11 @@
     "HUGGINGFACE_HUB_CACHE": "/workspace/dgkv-data/hf/hub",
     "TRANSFORMERS_OFFLINE": "1",
     "TRANSFORMERS_CACHE": "/workspace/dgkv-data/hf/hub",
-    "DGKV_IMAGE_REFERENCE": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:556559d0dc78167ae36dc00327200ff037ea86f54b6c7438549d5b266e770315",
-    "DGKV_SOURCE_COMMIT": "abde4db8cfeb96d2e6d9e957a597eeba87964d32",
+    "DGKV_IMAGE_REFERENCE": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:2f0992ed128bd30d96f6c99d736bbbd5a47edf0fb0d1347f10484abb81673a51",
+    "DGKV_SOURCE_COMMIT": "3cfe8831cecd6e5932837233bcd70cbbee34e8f9",
     "PUBLIC_KEY": "REPLACE_WITH_SSH_PUBLIC_KEY",
     "PYTHONUNBUFFERED": "1"
   },
-  "image": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:556559d0dc78167ae36dc00327200ff037ea86f54b6c7438549d5b266e770315",
+  "image": "ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:2f0992ed128bd30d96f6c99d736bbbd5a47edf0fb0d1347f10484abb81673a51",
   "automatic_inference": false
 }
