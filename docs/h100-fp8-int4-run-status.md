@@ -72,13 +72,28 @@ stage-03 attempt tells whether the output is coherent text, which separates the
 FP16 hypothesis from a metadata fault. A first-invalidation-site code in the
 kernels would pin it directly, but needs a patch-0003 counter change.
 
+### Second proving run of 2026-09-19 (`h100-fp8-int4-20260919T053147905624Z`)
+
+Image `sha256:289eb17b…` (commit `ef8dd68`). Pod 05:30:44–05:44:38 UTC, about
+USD 0.80. Stages 00–02 passed; stage 03 failed again on `request_valid=False`,
+with the same signature (`causal_group_layer_writes` 480). The teardown fix
+worked: the worker exited, the failure report was written
+(`failures/attempt_01.json`), and the GPU was empty afterwards.
+
+`generation_attempt_01.json`: 1,024 tokens, `finish_reason=length`, and the text
+is **garbage from the first token** (multilingual word salad dominated by
+" much" and " own"). The model is not producing language in this mode. This is
+consistent with the FP16-overflow hypothesis but does not prove it: a corrupted
+committed cache would also yield garbage. The discriminating experiment is a
+`KV_F16` generation (no INT4 path) in float16, or the same prompt in bfloat16.
+
 ## Current release
 
 | | |
 |---|---|
 | Branch | `experiment/h100-fp8-int4` |
-| Source commit | `0b9986aaddbfff138e332845b12b403e66064f82` |
-| Image digest | `sha256:91a495113d5255f38f71bd109c65959f87fa90f388c5fc3c7b5c420ad12f7925` |
+| Source commit | `ef8dd68b705a56f17c8952b80d671cec8bbbbf7d` |
+| Image digest | `sha256:289eb17b21d9e675ccd081897a94fe4d482a3922ab08f2653572de323ee48b89` |
 | Pod | `d9okfzw1czn6cz`, **stopped**, already repointed to the digest above |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB, ~72.7 GB free) |
 
