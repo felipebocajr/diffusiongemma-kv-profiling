@@ -1,5 +1,5 @@
 diff --git i/vllm/model_executor/models/diffusion_gemma.py w/vllm/model_executor/models/diffusion_gemma.py
-index 91dd5e6b6..ff39b4fa7 100644
+index 91dd5e6b6..83324fe86 100644
 --- i/vllm/model_executor/models/diffusion_gemma.py
 +++ w/vllm/model_executor/models/diffusion_gemma.py
 @@ -16,7 +16,11 @@ via Gemma4MultimodalEmbedder.
@@ -14,7 +14,7 @@ index 91dd5e6b6..ff39b4fa7 100644
  from types import SimpleNamespace
  from typing import Any
  
-@@ -63,6 +67,133 @@ from .interfaces import (
+@@ -63,6 +67,150 @@ from .interfaces import (
  logger = init_logger(__name__)
  
  
@@ -24,6 +24,11 @@ index 91dd5e6b6..ff39b4fa7 100644
 +_DGKV_V1_PREFILL = 0
 +_DGKV_V1_DENOISE = 1
 +_DGKV_V1_CAUSAL_APPEND = 2
++# ``warmup_kernels`` issues synthetic requests under this prefix to exercise the
++# sampler and the attention kernels while the engine is still being built.  They
++# never register ``prompt_len``, so they carry no measurable prompt and must stay
++# out of this telemetry entirely.
++_DGKV_V1_SYNTHETIC_REQUEST_PREFIX = "_warmup_"
 +
 +
 +class _DgkvV1Telemetry:
@@ -50,6 +55,18 @@ index 91dd5e6b6..ff39b4fa7 100644
 +        if req_id in self._request_wall_started:
 +            raise RuntimeError(f"dgkv telemetry already has an active request for {req_id}")
 +        self._request_wall_started[req_id] = time.perf_counter()
++
++    def tracks(self, req_id: str) -> bool:
++        """Return whether ``req_id`` was registered as measurable work.
++
++        Only requests admitted through ``begin_request`` are measured.  vLLM
++        drives the per-step hooks for synthetic batches too: ``warmup_kernels``
++        issues ``_warmup_``-prefixed requests, and the memory profiler's dummy
++        runs invent ``req_<n>_<uuid>`` ids that never reach ``add_request`` at
++        all.  Neither is measurable work, and admitting either one corrupts the
++        reconstruction checks in ``finish_request`` or leaks its events.
++        """
++        return req_id in self._request_wall_started
 +
 +    def mark_request_terminal(self, req_id: str) -> float:
 +        """End the measured request before diagnostics/readbacks and artifact I/O."""
@@ -148,7 +165,7 @@ index 91dd5e6b6..ff39b4fa7 100644
  class DiffusionGemmaSelfConditioning(nn.Module):
      """Gated MLP that processes soft embeddings from the previous denoising step.
  
-@@ -735,6 +866,14 @@ class DiffusionGemmaRequestStates:
+@@ -735,6 +883,14 @@ class DiffusionGemmaRequestStates:
          self.accepted_canvas_history_len[slot_idx] = 0
          self.self_conditioning_embeds[slot_idx] = 0
  
@@ -163,7 +180,7 @@ index 91dd5e6b6..ff39b4fa7 100644
      def remove_request(self, slot_idx: int) -> None:
          self.is_encoder_phase[slot_idx] = False
          self.accepted_canvas_history_len[slot_idx] = 0
-@@ -809,6 +948,29 @@ class DiffusionGemmaModelState(ModelState):
+@@ -809,6 +965,29 @@ class DiffusionGemmaModelState(ModelState):
              stability_threshold=self.gen_config["stability_threshold"],
          )
          self._req_id_to_index: dict[str, int] = {}
@@ -193,25 +210,35 @@ index 91dd5e6b6..ff39b4fa7 100644
  
          # Persistent buffer for per-request causal flags, updated in-place
          # so FULL CUDA graph replay sees the latest values.
-@@ -860,6 +1022,13 @@ class DiffusionGemmaModelState(ModelState):
+@@ -860,15 +1039,108 @@ class DiffusionGemmaModelState(ModelState):
      def add_request(self, req_index: int, new_req_data: Any) -> None:
          self._req_id_to_index[new_req_data.req_id] = req_index
          self.diffusion_states.add_request(req_index)
+-        if not new_req_data.req_id.startswith("_warmup_"):
++        # One decision, shared by the telemetry admission below and the
++        # prompt-length registration under it, so the two can never drift apart.
++        is_synthetic = new_req_data.req_id.startswith(_DGKV_V1_SYNTHETIC_REQUEST_PREFIX)
 +        if self._dgkv_v1_telemetry is not None:
++            # The per-slot accumulators are cleared for every occupant,
++            # synthetic requests included, so a later real request cannot
++            # inherit warmup counts from the slot it reuses.
 +            self._dgkv_v1_event_counts[req_index] = 0
 +            self._dgkv_v1_phase_codes[req_index].fill_(-1)
 +            self._dgkv_v1_denoising_forwards[req_index] = 0
 +            self._dgkv_v1_causal_encoder_forwards[req_index] = 0
 +            self._dgkv_v1_finalized_tokens[req_index] = 0
-+            self._dgkv_v1_telemetry.begin_request(new_req_data.req_id)
-         if not new_req_data.req_id.startswith("_warmup_"):
++            if not is_synthetic:
++                self._dgkv_v1_telemetry.begin_request(new_req_data.req_id)
++        if not is_synthetic:
              prompt_len = len(new_req_data.prompt_token_ids)
              self.diffusion_states.prompt_len[req_index] = prompt_len
-@@ -867,8 +1036,75 @@ class DiffusionGemmaModelState(ModelState):
+ 
      def remove_request(self, req_id: str) -> None:
          idx = self._req_id_to_index.pop(req_id, None)
          if idx is not None:
-+            if self._dgkv_v1_telemetry is not None:
++            if self._dgkv_v1_telemetry is not None and self._dgkv_v1_telemetry.tracks(
++                req_id
++            ):
 +                request_wall_seconds = self._dgkv_v1_telemetry.mark_request_terminal(req_id)
 +                event_count = int(self._dgkv_v1_event_counts[idx].item())
 +                phase_codes = [
@@ -234,19 +261,29 @@ index 91dd5e6b6..ff39b4fa7 100644
 +                )
              self.diffusion_states.remove_request(idx)
  
++    def _dgkv_v1_step_request(self, input_batch: Any) -> str | None:
++        """Return the measured request id for this step, or ``None`` to skip it."""
++        telemetry = self._dgkv_v1_telemetry
++        if telemetry is None or input_batch.num_reqs < 1:
++            return None
++        req_id = str(input_batch.req_ids[0])
++        return req_id if telemetry.tracks(req_id) else None
++
 +    def begin_dgkv_v1_step(self, input_batch: Any) -> None:
-+        if self._dgkv_v1_telemetry is None:
++        req_id = self._dgkv_v1_step_request(input_batch)
++        if req_id is None:
 +            return
 +        if input_batch.num_reqs != 1:
 +            raise RuntimeError("dgkv v1 telemetry requires batch size 1")
-+        self._dgkv_v1_telemetry.begin_step(str(input_batch.req_ids[0]))
++        self._dgkv_v1_telemetry.begin_step(req_id)
 +
 +    def finish_dgkv_v1_step(self, input_batch: Any) -> None:
-+        if self._dgkv_v1_telemetry is None:
++        req_id = self._dgkv_v1_step_request(input_batch)
++        if req_id is None:
 +            return
 +        if input_batch.num_reqs != 1:
 +            raise RuntimeError("dgkv v1 telemetry requires batch size 1")
-+        self._dgkv_v1_telemetry.end_step(str(input_batch.req_ids[0]))
++        self._dgkv_v1_telemetry.end_step(req_id)
 +
 +    def record_dgkv_v1_phases(
 +        self,
@@ -283,7 +320,7 @@ index 91dd5e6b6..ff39b4fa7 100644
      def get_mm_embeddings(self, scheduled_encoder_inputs, input_batch):
          if not self.supports_mm_inputs:
              return None
-@@ -1151,6 +1387,16 @@ class DiffusionSampler:
+@@ -1151,6 +1423,16 @@ class DiffusionSampler:
          device: torch.device,
      ) -> SamplerOutput:
          num_reqs = input_batch.num_reqs
@@ -300,7 +337,7 @@ index 91dd5e6b6..ff39b4fa7 100644
          self._finish_prefills(input_batch, np.arange(num_reqs))
          sampled = self._sampled[:num_reqs, :1]
          sampled.zero_()
-@@ -1267,6 +1513,11 @@ class DiffusionSampler:
+@@ -1267,6 +1549,11 @@ class DiffusionSampler:
          # Snapshot which slots are committing BEFORE the compiled step runs,
          # since it mutates is_encoder_phase (commit→False, converge→True).
          is_committing = states.is_encoder_phase[decode_slots].clone()
@@ -312,7 +349,7 @@ index 91dd5e6b6..ff39b4fa7 100644
  
          # --- Single compiled call: temp → sample → probs → post-process ---
          scaled = _compiled_sample_step(
-@@ -1300,6 +1551,27 @@ class DiffusionSampler:
+@@ -1300,6 +1587,27 @@ class DiffusionSampler:
              ST=states.stability_threshold,
              entropy_bound=self.entropy_bound,
          )

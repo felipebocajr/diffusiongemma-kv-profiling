@@ -15,6 +15,8 @@ import re
 import stat
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -41,6 +43,12 @@ EXPERIMENT_NAME = "h100_fp8_int4"
 LOCK_NAME = ".orchestration.lock"
 CHECKSUM_NAME = "SHA256SUMS"
 CONFIG_SNAPSHOT_NAME = "h100_fp8_int4.config.yaml"
+# A worker that has emitted nothing for this long is treated as hung.  The
+# budget is generous because staging re-hashes the ~27 GB model in silence
+# before every stage; it exists to bound a deadlocked engine, not to pace work.
+DEFAULT_WORKER_SILENCE_TIMEOUT_SECONDS = 1800.0
+WORKER_SILENCE_TIMEOUT_ENV = "DGKV_WORKER_SILENCE_TIMEOUT_SECONDS"
+WORKER_POLL_INTERVAL_SECONDS = 5.0
 
 IMAGE_PATTERN = re.compile(
     r"^ghcr\.io/felipebocajr/diffusiongemma-kv-profiling@sha256:[0-9a-f]{64}$"
@@ -870,8 +878,44 @@ def _remove_stale_checksums(artifact_root: Path) -> None:
         checksum_path.unlink()
 
 
+def _worker_silence_timeout() -> float | None:
+    """Seconds of worker silence that count as a hang; ``0`` disables the guard."""
+    raw = os.environ.get(WORKER_SILENCE_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_WORKER_SILENCE_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise ExperimentOrchestrationError(
+            f"{WORKER_SILENCE_TIMEOUT_ENV} must be a number, got {raw!r}"
+        ) from error
+    if value < 0:
+        raise ExperimentOrchestrationError(
+            f"{WORKER_SILENCE_TIMEOUT_ENV} must not be negative, got {value}"
+        )
+    return value or None
+
+
+def _stop_worker(process: subprocess.Popen[str]) -> None:
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
 def _run_logged_command(command: list[str], log: TextIO) -> int:
-    """Run one worker while mirroring its output to the SSH-visible console."""
+    """Run one worker while mirroring its output to the SSH-visible console.
+
+    A hung worker used to hang the whole experiment: both the read loop and
+    ``wait()`` were unbounded, so a deadlocked engine burned pod time until a
+    human noticed.  Output is drained on a reader thread so the main thread can
+    hold the worker to a silence budget.  The budget is inactivity, not total
+    runtime, because a full GSM8K stage legitimately runs for hours.
+    """
+    timeout = _worker_silence_timeout()
     process = subprocess.Popen(
         command,
         cwd=PROJECT_ROOT,
@@ -886,28 +930,54 @@ def _run_logged_command(command: list[str], log: TextIO) -> int:
     if process.stdout is None:  # pragma: no cover - guaranteed by stdout=PIPE
         process.terminate()
         raise ExperimentOrchestrationError("worker stdout pipe was not created")
-    mirror_enabled = True
-    try:
-        for line in process.stdout:
+    state_lock = threading.Lock()
+    last_activity = time.monotonic()
+
+    def _drain() -> None:
+        nonlocal last_activity
+        mirror_enabled = True
+        for line in process.stdout:  # type: ignore[union-attr]
             log.write(line)
             log.flush()
+            with state_lock:
+                last_activity = time.monotonic()
             if mirror_enabled:
                 try:
                     sys.stdout.write(line)
                     sys.stdout.flush()
                 except BrokenPipeError:
                     mirror_enabled = False
-        return process.wait()
-    except BaseException:
-        if process.poll() is None:
-            process.terminate()
+
+    reader = threading.Thread(target=_drain, name="dgkv-worker-log", daemon=True)
+    reader.start()
+    poll_seconds = WORKER_POLL_INTERVAL_SECONDS
+    if timeout is not None:
+        poll_seconds = min(poll_seconds, timeout)
+    try:
+        while True:
             try:
-                process.wait(timeout=10)
+                returncode = process.wait(timeout=poll_seconds)
+                break
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                if timeout is None:
+                    continue
+                with state_lock:
+                    idle_seconds = time.monotonic() - last_activity
+                if idle_seconds > timeout:
+                    _stop_worker(process)
+                    raise ExperimentOrchestrationError(
+                        f"worker produced no output for {idle_seconds:.0f}s "
+                        f"(limit {timeout:.0f}s); treating it as hung. Raise or "
+                        f"disable the budget with {WORKER_SILENCE_TIMEOUT_ENV}."
+                    ) from None
+        return returncode
+    except BaseException:
+        _stop_worker(process)
         raise
     finally:
+        # Terminating the worker closes the pipe, so the reader always reaches
+        # EOF; join before closing it so the drain never writes to a dead file.
+        reader.join(timeout=30)
         process.stdout.close()
         log.flush()
         os.fsync(log.fileno())
@@ -958,7 +1028,38 @@ def _record_attempt_failure(
         raise ExperimentOrchestrationError(f"{spec.process_id} failure history is invalid")
     failures.append(entry)
     record["latest_failure"] = entry
+    quarantined = _quarantine_unbound_result(
+        spec, artifact_root=artifact_root, process_root=process_root, attempt=attempt
+    )
+    if quarantined is not None:
+        entry["quarantined_result"] = quarantined
     return entry
+
+
+def _quarantine_unbound_result(
+    spec: ProcessSpec, *, artifact_root: Path, process_root: Path, attempt: int
+) -> str | None:
+    """Move a failed attempt's ``result.json`` aside so resume is not dead-ended.
+
+    A worker that writes its result and then dies during teardown, or whose
+    result fails envelope validation, leaves ``result.json`` on disk while the
+    process is recorded as ``failed``.  Resume refuses to bind such a file and
+    refuses to delete it, so the artifact root becomes permanently unresumable
+    and the only recovery is a manual ``rm``.  Retaining the file under
+    ``failures/`` keeps the original evidence — required by the release and
+    failure-inspection contract — while letting the stage run again.
+    """
+    result_path = _result_path(artifact_root, spec)
+    if not result_path.is_file():
+        return None
+    destination = process_root / "failures" / f"attempt_{attempt:02d}.result.json"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise ExperimentOrchestrationError(
+            f"{spec.process_id} already quarantined a result for attempt {attempt}"
+        )
+    result_path.replace(destination)
+    return str(destination.relative_to(artifact_root))
 
 
 def _failure_guidance(artifact_root: Path, failure: Mapping[str, Any]) -> str:

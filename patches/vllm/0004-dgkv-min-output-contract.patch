@@ -1,16 +1,16 @@
 diff --git i/vllm/model_executor/models/diffusion_gemma.py w/vllm/model_executor/models/diffusion_gemma.py
-index 9d6e99d4f0a8dfa0d1b271b3e32575a06e156d88..ca2750598149a9a8d872f68ac831e8147ea6fb33 100644
+index 3b1525330..4707a38b8 100644
 --- i/vllm/model_executor/models/diffusion_gemma.py
 +++ w/vllm/model_executor/models/diffusion_gemma.py
-@@ -73,6 +73,7 @@ DGKV_V1_TEST_TELEMETRY_SCHEMA = 1
- _DGKV_V1_PREFILL = 0
- _DGKV_V1_DENOISE = 1
- _DGKV_V1_CAUSAL_APPEND = 2
+@@ -78,6 +78,7 @@ _DGKV_V1_CAUSAL_APPEND = 2
+ # never register ``prompt_len``, so they carry no measurable prompt and must stay
+ # out of this telemetry entirely.
+ _DGKV_V1_SYNTHETIC_REQUEST_PREFIX = "_warmup_"
 +_DGKV_REQUIRED_STOP_TOKEN_IDS = frozenset({1, 106, 50})
  _DGKV_INT4_CACHE_DTYPE = "dgkv_int4_canvas256"
  _DGKV_INT4_COMMITTED_GROUP_REWRITES = 8
  _DGKV_INT4_INVALID_NIBBLE_CODES = 9
-@@ -865,6 +866,11 @@ class DiffusionGemmaRequestStates:
+@@ -882,6 +883,11 @@ class DiffusionGemmaRequestStates:
              dtype=torch.int32,
              device=device,
          )
@@ -22,7 +22,7 @@ index 9d6e99d4f0a8dfa0d1b271b3e32575a06e156d88..ca2750598149a9a8d872f68ac831e814
  
          # Per-slot confidence flag, set by the sampler each step.
          self.confident = torch.zeros(max_num_reqs, dtype=torch.bool, device=device)
-@@ -1399,7 +1405,15 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1435,7 +1441,15 @@ class DiffusionGemmaModelState(ModelState):
                      canvas.shape[1], dtype=torch.int32, device=canvas.device
                  )
                  inside_query = canvas_offsets[None, :] < query_lengths[:, None]
@@ -39,7 +39,7 @@ index 9d6e99d4f0a8dfa0d1b271b3e32575a06e156d88..ca2750598149a9a8d872f68ac831e814
                      (canvas == 1) | (canvas == 106) | (canvas == 50)
                  )
                  has_eos = eos_mask.any(dim=1)
-@@ -1471,6 +1485,7 @@ class DiffusionSampler:
+@@ -1507,6 +1521,7 @@ class DiffusionSampler:
          normalizer: torch.Tensor,
      ):
          self.sampling_states = sampler.sampling_states
@@ -47,7 +47,7 @@ index 9d6e99d4f0a8dfa0d1b271b3e32575a06e156d88..ca2750598149a9a8d872f68ac831e814
          self.req_states = sampler.req_states
          # Self-conditioning soft embed = probs @ embed_weight * normalizer,
          # computed in the sampler (see _compiled_sample_step).
-@@ -1518,10 +1533,22 @@ class DiffusionSampler:
+@@ -1554,10 +1569,22 @@ class DiffusionSampler:
          # Purge any stale logprobs stashed under this slot by a prior request
          # that was aborted between its converging denoise and commit steps.
          self._pending_logprobs.pop(req_idx, None)
@@ -70,7 +70,7 @@ index 9d6e99d4f0a8dfa0d1b271b3e32575a06e156d88..ca2750598149a9a8d872f68ac831e814
  
      @property
      def penalties_state(self):
-@@ -1672,6 +1698,26 @@ class DiffusionSampler:
+@@ -1708,6 +1735,26 @@ class DiffusionSampler:
              valid_canvas_len_np.astype(np.int64), device=device
          )
  
@@ -97,7 +97,7 @@ index 9d6e99d4f0a8dfa0d1b271b3e32575a06e156d88..ca2750598149a9a8d872f68ac831e814
          # Pad any truncated canvas back to CL so the uniform-CL sampler math
          # holds. Phantom (padded) positions are zeroed → uniform logits → high
          # entropy (no premature convergence) and argmax 0 (stable); they are
-@@ -1682,6 +1728,9 @@ class DiffusionSampler:
+@@ -1718,6 +1765,9 @@ class DiffusionSampler:
              valid = ar.unsqueeze(0) < valid_canvas_len.unsqueeze(1)  # [num_decode, CL]
              src = (starts.unsqueeze(1) + ar.unsqueeze(0)).clamp_max(logits.shape[0] - 1)
              logits = logits[src.reshape(-1)] * valid.reshape(-1, 1).to(logits.dtype)
@@ -107,7 +107,7 @@ index 9d6e99d4f0a8dfa0d1b271b3e32575a06e156d88..ca2750598149a9a8d872f68ac831e814
  
          # Cleared inside _compiled_sample_step so prefill/non-decode slots stay 0.
          sampled = self._sampled[:num_reqs]
-@@ -1730,7 +1779,12 @@ class DiffusionSampler:
+@@ -1766,7 +1816,12 @@ class DiffusionSampler:
              ST=states.stability_threshold,
              entropy_bound=self.entropy_bound,
          )

@@ -1,10 +1,10 @@
 diff --git i/vllm/model_executor/models/diffusion_gemma.py w/vllm/model_executor/models/diffusion_gemma.py
-index 34952e1e9..9d6e99d4f 100644
+index f4d836e1a..3b1525330 100644
 --- i/vllm/model_executor/models/diffusion_gemma.py
 +++ w/vllm/model_executor/models/diffusion_gemma.py
-@@ -74,6 +74,32 @@ _DGKV_V1_PREFILL = 0
- _DGKV_V1_DENOISE = 1
- _DGKV_V1_CAUSAL_APPEND = 2
+@@ -79,6 +79,32 @@ _DGKV_V1_CAUSAL_APPEND = 2
+ # out of this telemetry entirely.
+ _DGKV_V1_SYNTHETIC_REQUEST_PREFIX = "_warmup_"
  _DGKV_INT4_CACHE_DTYPE = "dgkv_int4_canvas256"
 +_DGKV_INT4_COMMITTED_GROUP_REWRITES = 8
 +_DGKV_INT4_INVALID_NIBBLE_CODES = 9
@@ -35,7 +35,7 @@ index 34952e1e9..9d6e99d4f 100644
  
  
  class _DgkvV1Telemetry:
-@@ -138,6 +164,7 @@ class _DgkvV1Telemetry:
+@@ -155,6 +181,7 @@ class _DgkvV1Telemetry:
          phase_codes: list[int],
          counters: dict[str, int],
          request_wall_seconds: float,
@@ -43,7 +43,7 @@ index 34952e1e9..9d6e99d4f 100644
      ) -> None:
          if request_wall_seconds <= 0:
              raise RuntimeError("dgkv telemetry request wall time must be positive")
-@@ -188,6 +215,8 @@ class _DgkvV1Telemetry:
+@@ -205,6 +232,8 @@ class _DgkvV1Telemetry:
                      "causal_append_cuda_seconds": cuda_seconds["causal_append"],
                  }
              )
@@ -52,18 +52,18 @@ index 34952e1e9..9d6e99d4f 100644
          self.output_path.parent.mkdir(parents=True, exist_ok=True)
          with self.output_path.open("a", encoding="utf-8") as handle:
              handle.write(json.dumps(payload, sort_keys=True) + "\n")
-@@ -1112,6 +1141,8 @@ class DiffusionGemmaModelState(ModelState):
-         self.diffusion_states.add_request(req_index)
+@@ -1132,6 +1161,8 @@ class DiffusionGemmaModelState(ModelState):
+         is_synthetic = new_req_data.req_id.startswith(_DGKV_V1_SYNTHETIC_REQUEST_PREFIX)
          if self._dgkv_int4_enabled:
              self.diffusion_states.reset_dgkv_int4_slot(req_index)
 +            for decoder_layer in self.model.model.layers:
 +                decoder_layer.self_attn.attn.dgkv_runtime_counters.zero_()
          if self._dgkv_v1_telemetry is not None:
-             self._dgkv_v1_event_counts[req_index] = 0
-             self._dgkv_v1_phase_codes[req_index].fill_(-1)
-@@ -1128,6 +1159,27 @@ class DiffusionGemmaModelState(ModelState):
-         if idx is not None:
-             if self._dgkv_v1_telemetry is not None:
+             # The per-slot accumulators are cleared for every occupant,
+             # synthetic requests included, so a later real request cannot
+@@ -1154,6 +1185,27 @@ class DiffusionGemmaModelState(ModelState):
+                 req_id
+             ):
                  request_wall_seconds = self._dgkv_v1_telemetry.mark_request_terminal(req_id)
 +                # The terminal time was captured before all counter readbacks.
 +                int4_runtime = None
@@ -89,7 +89,7 @@ index 34952e1e9..9d6e99d4f 100644
                  event_count = int(self._dgkv_v1_event_counts[idx].item())
                  phase_codes = [
                      int(value)
-@@ -1146,6 +1198,7 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1172,6 +1224,7 @@ class DiffusionGemmaModelState(ModelState):
                          "finalized_tokens": int(self._dgkv_v1_finalized_tokens[idx].item()),
                      },
                      request_wall_seconds,
@@ -97,7 +97,7 @@ index 34952e1e9..9d6e99d4f 100644
                  )
              self.diffusion_states.remove_request(idx)
  
-@@ -1335,6 +1388,36 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1371,6 +1424,36 @@ class DiffusionGemmaModelState(ModelState):
              self._dgkv_request_slots[:actual_num_reqs].copy_(slots)
              if actual_num_reqs < num_reqs:
                  self._dgkv_request_slots[actual_num_reqs:num_reqs] = 0
@@ -134,7 +134,7 @@ index 34952e1e9..9d6e99d4f 100644
          if actual_num_reqs < num_reqs:
              self._causal_buf[actual_num_reqs:num_reqs] = False
          causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
-@@ -1348,6 +1431,7 @@ class DiffusionGemmaModelState(ModelState):
+@@ -1384,6 +1467,7 @@ class DiffusionGemmaModelState(ModelState):
              max_query_len=max_query_len,
              seq_lens=input_batch.seq_lens,
              max_seq_len=self.max_model_len,

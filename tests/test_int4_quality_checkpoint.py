@@ -11,13 +11,13 @@ from dgkv.capture_io import atomic_write_json, sha256_file
 from dgkv.int4_runtime.config import load_h100_int4_config
 from dgkv.int4_runtime.experiment_worker import (
     ExperimentWorkerError,
-    _assert_same_termination_contract,
     _next_quality_telemetry_path,
     _quality_checkpoint_manifest,
     _quality_expected_answer,
     _quality_question_sha256,
     _quality_record_path,
     _quality_records,
+    _termination_classes,
     _validate_data_stage_snapshot,
     _validate_quality_record,
 )
@@ -274,12 +274,47 @@ def test_later_stage_rejects_stage_zero_source_provenance_drift(
         _validate_data_stage_snapshot(object(), artifact_root)  # type: ignore[arg-type]
 
 
-def test_quality_aggregate_rejects_different_termination_classes() -> None:
-    with pytest.raises(ExperimentWorkerError, match="termination classes differ"):
-        _assert_same_termination_contract(
+def test_different_termination_classes_are_recorded_rather_than_fatal() -> None:
+    """Quantization may legitimately move where generation stops.
+
+    This used to abort at stage 28, discarding a complete run over a result the
+    experiment exists to measure.  The sampling contract stays fatal elsewhere,
+    per result, in ``_validate_main_generation_result``.
+    """
+    classes, diverged = _termination_classes(
+        {
+            CACHE_MODE_F16: [_record(0, CACHE_MODE_F16, "eos")],
+            CACHE_MODE_DIRECT: [_record(0, CACHE_MODE_DIRECT, "max_output_tokens")],
+        },
+        label="quality",
+    )
+
+    assert diverged is True
+    assert classes == {
+        CACHE_MODE_F16: ["eos"],
+        CACHE_MODE_DIRECT: ["max_output_tokens"],
+    }
+
+
+def test_matching_termination_classes_are_not_flagged() -> None:
+    classes, diverged = _termination_classes(
+        {
+            CACHE_MODE_F16: [_record(0, CACHE_MODE_F16, "eos")],
+            CACHE_MODE_DIRECT: [_record(0, CACHE_MODE_DIRECT, "eos")],
+        },
+        label="quality",
+    )
+
+    assert diverged is False
+    assert classes == {CACHE_MODE_F16: ["eos"], CACHE_MODE_DIRECT: ["eos"]}
+
+
+def test_a_mode_without_termination_evidence_is_still_fatal() -> None:
+    with pytest.raises(ExperimentWorkerError, match="missing termination evidence"):
+        _termination_classes(
             {
                 CACHE_MODE_F16: [_record(0, CACHE_MODE_F16, "eos")],
-                CACHE_MODE_DIRECT: [_record(0, CACHE_MODE_DIRECT, "max_output_tokens")],
+                CACHE_MODE_DIRECT: [],
             },
             label="quality",
         )

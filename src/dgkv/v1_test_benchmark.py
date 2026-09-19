@@ -682,11 +682,12 @@ def _load_telemetry_record(path: Path, request_id: str, timeout_seconds: float =
     deadline = time.monotonic() + timeout_seconds
     while True:
         if path.is_file():
-            for line in (
-                path.read_text(encoding="utf-8")
-                .replace(chr(92) + "n", chr(10))
-                .splitlines()
-            ):
+            # Read as strict JSONL.  A global backslash-n substitution used to
+            # run here; json.dumps writes an embedded newline as the two-character
+            # escape, so that substitution would split such a record across lines
+            # and make it unparseable.  No field carries free text today, which is
+            # the only reason it never corrupted a run.
+            for line in path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
                 payload = _mapping(json.loads(line), "vLLM telemetry record")

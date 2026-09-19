@@ -172,7 +172,7 @@ def test_derived_metrics_accept_early_eos_but_reject_counter_drift() -> None:
 
 
 @pytest.mark.parametrize("schema_version", [1, 2])
-def test_load_telemetry_record_matches_v2_request_id_and_newlines(
+def test_load_telemetry_record_matches_the_v2_request_id_suffix(
     tmp_path: Path, schema_version: int
 ) -> None:
     path = tmp_path / "telemetry.jsonl"
@@ -186,10 +186,34 @@ def test_load_telemetry_record_matches_v2_request_id_and_newlines(
         "denoise_wall_seconds": 0.04,
         "causal_append_wall_seconds": 0.001,
     }
-    path.write_text(json.dumps(record) + "\\n", encoding="utf-8")
+    # The patched vLLM writes strict JSONL: json.dumps(...) + a real newline.
+    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
     loaded = _load_telemetry_record(path, "0", timeout_seconds=0.1)
     assert loaded["request_id"] == "0-94cf023f"
     assert loaded["finalized_tokens"] == 3
+
+
+def test_load_telemetry_record_preserves_an_embedded_newline(tmp_path: Path) -> None:
+    """A newline inside a string value must survive the round trip.
+
+    The loader used to substitute every backslash-n in the whole file before
+    splitting it.  json.dumps writes an embedded newline as that same two-character
+    escape, so such a record was split across lines and became unparseable.  No
+    telemetry field carries free text today, which is the only reason the
+    substitution never corrupted a run.
+    """
+    path = tmp_path / "telemetry.jsonl"
+    record = {
+        "schema_version": 2,
+        "request_id": "7",
+        "finalized_tokens": 1,
+        "note": "first line\nsecond line",
+    }
+    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    loaded = _load_telemetry_record(path, "7", timeout_seconds=0.1)
+
+    assert loaded["note"] == "first line\nsecond line"
 
 
 def test_summary_requires_three_measurements() -> None:

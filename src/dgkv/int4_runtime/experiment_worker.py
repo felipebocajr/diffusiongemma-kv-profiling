@@ -2226,22 +2226,39 @@ def _validate_quality_result(
     return validated_records
 
 
-def _assert_same_termination_contract(
+def _termination_classes(
     records_by_mode: Mapping[str, list[Mapping[str, Any]]],
     *,
     label: str,
-) -> dict[str, list[str]]:
+) -> tuple[dict[str, list[str]], bool]:
+    """Return each mode's observed termination kinds and whether they diverged.
+
+    Divergence is a measurement, not a breach.  INT4 quantization changes the
+    logits, so once EOS becomes eligible at ``min_output_tokens`` the two modes
+    may legitimately stop at different points; that is part of what the
+    experiment measures.  The sampling *contract* — ``min_tokens``,
+    ``max_tokens``, ``ignore_eos``, ``stop_token_ids`` — is enforced per result
+    by ``_validate_main_generation_result`` and remains fatal.  Aborting here
+    used to discard a complete run at the final stage over an expected result.
+    """
     classes = {
         mode: sorted({str(record.get("termination_kind")) for record in records})
         for mode, records in records_by_mode.items()
     }
-    expected = classes.get(CACHE_MODE_F16)
-    actual = classes.get(CACHE_MODE_DIRECT)
-    if not expected or not actual or expected != actual:
+    baseline = classes.get(CACHE_MODE_F16)
+    candidate = classes.get(CACHE_MODE_DIRECT)
+    if not baseline or not candidate:
         raise ExperimentWorkerError(
-            f"{label} termination classes differ between KV_F16 and INT4_CANVAS256: {classes}"
+            f"{label} is missing termination evidence for a required mode: {classes}"
         )
-    return classes
+    diverged = baseline != candidate
+    if diverged:
+        print(
+            f"[worker] {label} termination kinds differ between KV_F16 and "
+            f"INT4_CANVAS256: {classes}; recorded as a result",
+            flush=True,
+        )
+    return classes, diverged
 
 
 def _validate_eager_runtime(result: Mapping[str, Any], *, label: str) -> Mapping[str, Any]:
@@ -2476,7 +2493,7 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
                 "tps_report_style": generation["tps_report_style"],
             }
         )
-    throughput_termination_classes = _assert_same_termination_contract(
+    throughput_termination_classes, throughput_termination_diverged = _termination_classes(
         throughput_generations, label="throughput"
     )
     throughput_csv = artifact_root / "results" / "throughput.csv"
@@ -2570,14 +2587,14 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
         he_quality[CACHE_MODE_DIRECT],
         expected_examples=config.humaneval_expected_examples,
     )
-    quality_termination_classes = _assert_same_termination_contract(
+    quality_termination_classes, quality_termination_diverged = _termination_classes(
         {
             CACHE_MODE_F16: list(f16_records.values()),
             CACHE_MODE_DIRECT: list(int4_records.values()),
         },
         label="quality",
     )
-    he_termination_classes = _assert_same_termination_contract(
+    he_termination_classes, he_termination_diverged = _termination_classes(
         {
             CACHE_MODE_F16: list(he_f16_records.values()),
             CACHE_MODE_DIRECT: list(he_int4_records.values()),
@@ -2661,6 +2678,7 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
         "process_plan_sha256": manifest["process_plan_sha256"],
         "throughput": throughput_summary,
         "throughput_termination_classes": throughput_termination_classes,
+        "throughput_termination_diverged": throughput_termination_diverged,
         "memory_rows": len(memory_rows),
         "profile_rows": len(profile_rows),
         "profile_step_rows": len(profile_step_rows),
@@ -2705,7 +2723,9 @@ def _aggregate(config: H100INT4Config, artifact_root: Path) -> dict[str, Any]:
             },
         },
         "quality_termination_classes": quality_termination_classes,
+        "quality_termination_diverged": quality_termination_diverged,
         "quality_humaneval_termination_classes": he_termination_classes,
+        "quality_humaneval_termination_diverged": he_termination_diverged,
         "quality_mechanism_summary": str(quality_mechanism_summary_path),
         "quality_changed_examples": len(changed),
         "quality_humaneval_changed_examples": len(he_changed),

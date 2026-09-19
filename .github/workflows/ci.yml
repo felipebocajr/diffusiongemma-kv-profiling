@@ -50,6 +50,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.7"
+          python-version: "3.11"
       - name: Apply the pinned vLLM patches
         run: |
           set -Eeuo pipefail
@@ -80,3 +84,13 @@ jobs:
             "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/vllm_plugin.py" \
             "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/profiling.py" \
             "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/profile_report.py"
+      # compileall proves the patches parse; it cannot prove the patched request
+      # lifecycle behaves.  This drives the real hooks against vLLM's synthetic
+      # warmup and profiler batches on CPU.
+      - name: Audit the patched telemetry request lifecycle
+        env:
+          DGKV_PATCHED_VLLM_ROOT: /tmp/vllm
+        run: |
+          set -Eeuo pipefail
+          uv sync --locked --extra dev
+          uv run pytest tests/test_dgkv_v1_lifecycle.py -q

@@ -215,3 +215,94 @@ def test_orchestrator_persists_failed_attempt_and_actionable_summary(
     assert record["latest_failure"]["category"] == "runtime_contract"
     report_path = tmp_path / record["latest_failure"]["path"]
     assert sha256_file(report_path) == record["latest_failure"]["sha256"]
+
+
+def test_failed_attempt_quarantines_its_result_so_resume_is_not_dead_ended(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that writes a result and then dies must stay resumable.
+
+    ``_write_result`` refuses to overwrite and resume refuses to bind a
+    ``result.json`` belonging to a ``failed`` process, so leaving the file in
+    place made the artifact root permanently unresumable.  The file is retained
+    under ``failures/`` instead: evidence preserved, stage re-runnable.
+    """
+    spec = ProcessSpec("03-numerical-validation", "numerical", "INT4_DEQUANT_F16_VALIDATE")
+    plan = (spec,)
+    plan_sha = _plan_sha256(plan)
+    config_sha = sha256_file(CONFIG)
+    state = _initial_state(
+        plan,
+        release_identity=RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+    result_path = tmp_path / "processes" / spec.process_id / "result.json"
+
+    def worker_dies_after_writing_its_result(_command: list[str], log: object) -> int:
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(result_path, {"process_id": spec.process_id, "status": "complete"})
+        log.write("Segmentation fault during CUDA teardown\n")
+        log.flush()
+        return 139
+
+    monkeypatch.setattr(
+        "dgkv.int4_runtime.experiment._run_logged_command",
+        worker_dies_after_writing_its_result,
+    )
+
+    with pytest.raises(ExperimentOrchestrationError):
+        _run_process(
+            spec,
+            config_path=CONFIG,
+            artifact_root=tmp_path,
+            state=state,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        )
+
+    assert not result_path.exists(), "the unbound result must not block a later resume"
+    persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    failure = persisted["processes"][spec.process_id]["latest_failure"]
+    quarantined = tmp_path / failure["quarantined_result"]
+    assert quarantined.is_file(), "the original result must be retained as evidence"
+    assert json.loads(quarantined.read_text(encoding="utf-8"))["process_id"] == spec.process_id
+
+
+def test_launch_failure_without_a_result_records_no_quarantine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = ProcessSpec("03-numerical-validation", "numerical", "INT4_DEQUANT_F16_VALIDATE")
+    plan = (spec,)
+    plan_sha = _plan_sha256(plan)
+    config_sha = sha256_file(CONFIG)
+    state = _initial_state(
+        plan,
+        release_identity=RELEASE,
+        config_sha256=config_sha,
+        process_plan_sha256=plan_sha,
+    )
+
+    def fail_worker(_command: list[str], log: object) -> int:
+        log.write("DGKVBackendError: synthetic compatibility failure\n")
+        log.flush()
+        return 17
+
+    monkeypatch.setattr("dgkv.int4_runtime.experiment._run_logged_command", fail_worker)
+
+    with pytest.raises(ExperimentOrchestrationError):
+        _run_process(
+            spec,
+            config_path=CONFIG,
+            artifact_root=tmp_path,
+            state=state,
+            release_identity=RELEASE,
+            config_sha256=config_sha,
+            process_plan_sha256=plan_sha,
+        )
+
+    persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert "quarantined_result" not in persisted["processes"][spec.process_id]["latest_failure"]
