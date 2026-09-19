@@ -12,6 +12,11 @@ picture that takes several files to assemble.
 Its own rule: when a durable change lands (a structural change, an invariant, a canonical command,
 an artifact contract, a repeated correction), update `AGENTS.md` in the same change.
 
+Then read [`docs/h100-fp8-int4-run-status.md`](docs/h100-fp8-int4-run-status.md) for where the
+experiment actually stands: which stages have ever run, the current image digest and pod, the
+measured stage timings, what is still unproven, and which earlier audit claims turned out to be
+wrong. Update it when the state changes.
+
 ## Commands
 
 ```bash

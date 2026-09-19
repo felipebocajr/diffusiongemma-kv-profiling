@@ -18,7 +18,7 @@
   2. Remove obsolete guidance;
   3. Keep the rule concise and specific;
   4. Mention the update in the final summary.
-- Keep transient run status, logs, blockers, and chat history in the relevant project documentation or artifact README. Do not put transient session logs in this file.
+- Keep transient run status, logs, blockers, and chat history in the relevant project documentation or artifact README. Do not put transient session logs in this file. Operational state — which stages have run, the current image digest and pod, measured timings, open questions — lives in `docs/h100-fp8-int4-run-status.md`; read it at the start of a session and update it when the state changes.
 - When running shell commands, use `rtk` (e.g. `rtk git status`, `rtk pytest`, `rtk uv run ...`) to optimize CLI token usage.
 
 ## Terminology precision
