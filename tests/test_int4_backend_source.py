@@ -4,6 +4,9 @@ import ast
 import re
 from pathlib import Path
 
+import numpy as np
+import pytest
+
 ROOT = Path(__file__).parents[1]
 BACKEND = ROOT / "src" / "dgkv" / "int4_runtime" / "vllm_backend.py"
 KERNELS = ROOT / "src" / "dgkv" / "int4_runtime" / "triton_kernels.py"
@@ -208,3 +211,40 @@ def test_materialize_kernel_casts_to_f16_before_rope() -> None:
     assert "k = (signed_k.to(tl.float32) * scale_k).to(tl.float16).to(tl.float32)" in source
     assert "v = (signed_v.to(tl.float32) * scale_v).to(tl.float16).to(tl.float32)" in source
     assert "paired = (signed_pair.to(tl.float32) * pair_scale).to(tl.float16).to(tl.float32)" in source
+
+
+@pytest.mark.parametrize("query_len", [1, 17, 256])
+@pytest.mark.parametrize("prefix_len", [1, 300, 1023, 1024, 1300, 4096, 4864])
+def test_validation_prefix_window_matches_absolute_positions(
+    prefix_len: int, query_len: int
+) -> None:
+    """The first stage-03 run passed the unadjusted window, 256 keys too wide."""
+    from dgkv.int4_runtime.layout import validation_prefix_window
+
+    sliding_window = 1024
+    left, right = validation_prefix_window(sliding_window, query_len)
+    query = np.arange(query_len)[:, None]
+    key = np.arange(prefix_len)[None, :]
+    # FlashAttention's documented bottom-right window for seqlen_k=prefix_len.
+    anchor = query + prefix_len - query_len
+    flash = (key >= anchor - left) & (key <= anchor + right)
+    # The reference and the direct reader use absolute positions.
+    query_position = prefix_len + query
+    reference = (key >= query_position - (sliding_window - 1)) & (
+        key <= query_position + (sliding_window - 1)
+    )
+
+    assert np.array_equal(flash, reference)
+
+
+def test_validation_prefix_window_is_unbounded_without_a_sliding_window() -> None:
+    from dgkv.int4_runtime.layout import validation_prefix_window
+
+    assert validation_prefix_window(None, 256) == [-1, -1]
+
+
+def test_validation_prefix_window_rejects_a_query_wider_than_the_window() -> None:
+    from dgkv.int4_runtime.layout import LayoutError, validation_prefix_window
+
+    with pytest.raises(LayoutError, match="does not fit"):
+        validation_prefix_window(256, 256)

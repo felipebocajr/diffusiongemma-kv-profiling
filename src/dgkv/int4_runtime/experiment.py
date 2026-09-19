@@ -7,11 +7,13 @@ provenance, result completion, and final artifact checksums.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import fcntl
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -896,14 +898,28 @@ def _worker_silence_timeout() -> float | None:
     return value or None
 
 
+def _signal_worker_group(process: subprocess.Popen[str], signum: int) -> None:
+    # The worker leads its own session, so its pid is the group id.  The group
+    # outlives the worker while any vLLM EngineCore child is still alive.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signum)
+
+
 def _stop_worker(process: subprocess.Popen[str]) -> None:
+    """Stop the worker and every process it spawned, including EngineCore.
+
+    Signalling only the worker used to leave an orphaned EngineCore holding the
+    GPU and the inherited stdout pipe, so the next stage could not allocate and
+    the log reader never reached EOF.
+    """
     if process.poll() is None:
-        process.terminate()
+        _signal_worker_group(process, signal.SIGTERM)
         try:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            process.kill()
+            _signal_worker_group(process, signal.SIGKILL)
             process.wait()
+    _signal_worker_group(process, signal.SIGKILL)
 
 
 def _run_logged_command(command: list[str], log: TextIO) -> int:
@@ -926,6 +942,7 @@ def _run_logged_command(command: list[str], log: TextIO) -> int:
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        start_new_session=True,
     )
     if process.stdout is None:  # pragma: no cover - guaranteed by stdout=PIPE
         process.terminate()
@@ -957,6 +974,8 @@ def _run_logged_command(command: list[str], log: TextIO) -> int:
         while True:
             try:
                 returncode = process.wait(timeout=poll_seconds)
+                # A worker that exited can still leave an EngineCore behind.
+                _stop_worker(process)
                 break
             except subprocess.TimeoutExpired:
                 if timeout is None:

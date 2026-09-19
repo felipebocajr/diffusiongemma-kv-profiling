@@ -34,7 +34,11 @@ from vllm.v1.attention.backends.fa_utils import (
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 
-from dgkv.int4_runtime.layout import CACHE_MODE_DIRECT, CACHE_MODE_VALIDATE
+from dgkv.int4_runtime.layout import (
+    CACHE_MODE_DIRECT,
+    CACHE_MODE_VALIDATE,
+    validation_prefix_window,
+)
 from dgkv.int4_runtime.profiling import profile_component, profile_components_enabled
 
 _CACHE_DTYPE = "dgkv_int4_canvas256"
@@ -397,9 +401,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         prefix_start = torch.tensor(
             [0, metadata.prefix_len_cpu], dtype=torch.int32, device=query.device
         )
-        window = [-1, -1]
-        if self.sliding_window is not None:
-            window = [self.sliding_window - 1, self.sliding_window - 1]
+        window = validation_prefix_window(self.sliding_window, metadata.max_query_len)
         prefix_causal = torch.zeros(
             metadata.query_start_loc.shape[0] - 1, dtype=torch.bool, device=query.device
         )

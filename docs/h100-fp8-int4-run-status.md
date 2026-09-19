@@ -4,20 +4,73 @@ Operational state of the experiment. `AGENTS.md` holds the invariants and
 `CLAUDE.md` the commands and architecture; this file holds what is true *right
 now* and what to do next. Update it when the state changes.
 
-Last updated: 2026-09-19, after the `0b9986aa` image build.
+Last updated: 2026-09-19, after the first stage-03 proving run.
 
 ## Where the experiment stands
 
-**26 of the 29 processes have never run on the GPU.** The run of 2026-09-18
-(`artifacts/h100-fp8-int4-20260918T210542222407Z` on the volume) completed
-`00-data-stage`, `01-preflight` and `02-kernel-validation`, then aborted at the
-start of `03-numerical-validation` with
-`RuntimeError: dgkv telemetry prefix reconstruction mismatch`. Everything from
-stage 03 onward — every measurement, every quality benchmark — is unproven on
-real hardware. **No execution has ever produced a generated token.**
+**No process from stage 03 onward has ever passed on the GPU.** The run of 2026-09-18
+(`artifacts/h100-fp8-int4-20260918T210542222407Z`) aborted at the start of
+stage 03 with `dgkv telemetry prefix reconstruction mismatch`. The 2026-09-19
+proving run below cleared that, generated the project's first tokens (INT4
+validation only), and failed on `request_valid`. Every measurement and quality
+benchmark is still unproven on real hardware.
 
 Stage 02 passing is meaningful: the Triton kernels compile and validate on the
 H100, and the INT4 cache allocated 766,613 tokens, 4× the F16 baseline.
+
+### Proving run of 2026-09-19 (`h100-fp8-int4-20260919T040153868978Z`)
+
+Stages 00–02 passed again. Stage 03 got past the old telemetry error and
+**produced the first generated tokens of the project**, then failed. Pod time
+04:00:10–04:25:02 UTC, about USD 1.45.
+
+- Stage 03 runs only `INT4_DEQUANT_F16_VALIDATE`. The F16 engine seen at 04:04
+  was stage 01 preflight, which builds an engine and generates nothing. **No
+  `KV_F16` generation has ever run**; the first one is process 13.
+- INT4 validation: 1,024 finalized tokens, 4 canvases, 192 denoising forwards
+  (48/canvas, the step cap), 4 causal appends. It ran to the length limit, never
+  EOS. `request_wall_seconds` 28.24. Counters: 0 fallbacks, 0 rewrites,
+  0 denoiser writes, 0 invalid nibbles.
+- Then `ExperimentWorkerError: INT4 metadata or packed payload was invalidated`
+  (`request_valid` read back `False`).
+- **The worker hung after raising** (72 GB, 0% GPU); the pod was stopped by hand.
+  `state.json` still says `03 running` and no failure report exists. Do not
+  resume this root. Evidence: `processes/03-numerical-validation/` on the volume.
+
+#### Analysis after the run
+
+- **Where `request_valid` dropped.** `causal_group_layer_writes = 480` is exactly
+  the prefill (16 groups × 30 layers); none of the 4 canvas appends reserved a
+  group. The flag therefore fell between prefill layer 0 and the first canvas
+  append's reservation, not at the end of the request. The telemetry cannot
+  narrow it further.
+- **The kernels are not at fault in isolation.** Running the real Triton kernels
+  under `TRITON_INTERPRET=1` with the real geometry (sliding 8×256, full 8×512,
+  30 layers, `max_model_len` 5120) through prefill → denoise → append keeps the
+  flag valid. Injecting one non-finite K value in the prefill reproduces the
+  production signature exactly.
+- **Leading, unproven hypothesis: FP16 overflow.** The checkpoint is bfloat16;
+  vLLM casts it to float16 (`dtype` is pinned to float16 for `KV_F16`). vLLM
+  refuses float16 for `gemma2`/`gemma3`/`gemma3_text` ("Numerical
+  instability"); `diffusion_gemma` is not on that list, so the cast passed
+  silently. A NaN/Inf in normalized K/V trips the writer's non-finite check,
+  and would also explain a request that never emitted EOS. If confirmed, AGENTS
+  requires documenting the evidence and renaming the control, not a silent BF16
+  swap.
+- **Separate defect fixed: validation-prefix window.** `INT4_DEQUANT_F16_VALIDATE`
+  admitted 256 out-of-window keys per query on every sliding layer (FA aligns
+  windows bottom-right). It would have broken stage 04 parity. Fixed via
+  `layout.validation_prefix_window`.
+- **Teardown hang fixed** (worker `os._exit`, orchestrator kills the process
+  group), and the worker now writes `generation_attempt_NN.json` before any
+  contract check, so the next failure shows the tokens themselves.
+
+#### Next run
+
+The fixes need a new image. Decoding `generation_attempt_01.json` from the next
+stage-03 attempt tells whether the output is coherent text, which separates the
+FP16 hypothesis from a metadata fault. A first-invalidation-site code in the
+kernels would pin it directly, but needs a patch-0003 counter change.
 
 ## Current release
 

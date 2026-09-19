@@ -235,3 +235,26 @@ def f16_cache_capacity_bytes(
             * 2
         )
     return {"payload_f16_bytes": payload, "total_bytes": payload}
+
+
+def validation_prefix_window(sliding_window: int | None, query_len: int) -> list[int]:
+    """Return the FA window that matches absolute positions for a prefix-only K.
+
+    FlashAttention aligns windows bottom-right: query ``i`` sees keys in
+    ``[i + seqlen_k - seqlen_q - left, i + seqlen_k - seqlen_q + right]``.  With
+    only the committed prefix as K, query ``i`` is placed at key index
+    ``i + prefix_len - query_len`` although its real position is
+    ``prefix_len + i``.  An unadjusted ``sliding_window - 1`` left edge would
+    therefore admit ``query_len`` keys that lie outside the window.
+    """
+    if sliding_window is None:
+        return [-1, -1]
+    left = sliding_window - 1 - query_len
+    if left < 0 or query_len <= 0:
+        raise LayoutError(
+            f"query length {query_len} does not fit the sliding window {sliding_window}"
+        )
+    # Every prefix key precedes every query, so the right edge only has to
+    # reach the last prefix key; ``sliding_window - 1 >= query_len - 1`` does.
+    return [left, sliding_window - 1]
+

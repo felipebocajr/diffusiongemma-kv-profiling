@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import sys
 import time
+import traceback
 from collections import Counter
 from collections.abc import Mapping
 from hashlib import sha256
@@ -597,6 +598,13 @@ def _run_generation_stage(
         min_output_tokens=config.min_output_tokens,
     )
     generation = _one_generation(initialized, config, telemetry_path)
+    # Persist what was generated before any contract check can raise.  The
+    # first stage-03 run failed after 1,024 tokens and kept only counters, so
+    # nothing showed whether the output itself was sound.
+    atomic_write_json(
+        process_root / f"generation_attempt_{attempt:02d}.json",
+        {"schema_version": 1, "stage": stage, "mode": mode, "generation": generation},
+    )
     _assert_int4_runtime_contract(mode, generation["telemetry"])
     payload: dict[str, Any] = {
         "schema_version": 1,
@@ -2884,7 +2892,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
-    path = run_worker(build_parser().parse_args(argv))
+    try:
+        path = run_worker(build_parser().parse_args(argv))
+    except Exception:
+        # The traceback pins the live ``LLM`` in its frames, so a normal exit
+        # tears the engine down during interpreter finalization.  On the H100
+        # that hung the stage-03 worker with 72 GB still allocated.  Report the
+        # failure, then leave without finalization; the orchestrator reaps the
+        # EngineCore through the worker's process group.
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
     print(path)
 
 
