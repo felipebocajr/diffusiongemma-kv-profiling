@@ -1,0 +1,140 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Read AGENTS.md first
+
+[`AGENTS.md`](AGENTS.md) is the authoritative source for this project's scientific invariants,
+runtime invariants, measurement protocol, and infrastructure-safety rules. It is short and it is
+binding — read it before changing anything. This file covers only commands and the architectural
+picture that takes several files to assemble.
+
+Its own rule: when a durable change lands (a structural change, an invariant, a canonical command,
+an artifact contract, a repeated correction), update `AGENTS.md` in the same change.
+
+## Commands
+
+```bash
+uv sync --locked --extra dev --extra notebook --extra h100
+uv run ruff check .
+uv run pytest
+uv run pytest tests/test_int4_runtime_reference.py::test_paged_read_handles_noncontiguous_physical_blocks
+```
+
+The suite is CPU-only and has no GPU-gated tests — GPU behaviour is covered by source/AST
+assertions, fake `torch`/`vllm`/`triton` module injection, and NumPy re-implementations of the
+Triton kernel arithmetic. `--strict-markers` is on, so register any new marker in
+[`tests/conftest.py`](tests/conftest.py).
+
+Two suites need a patched vLLM checkout and skip without one:
+
+```bash
+# Build the tree the image builds, then point the audit at it.
+git clone --filter=blob:none https://github.com/vllm-project/vllm.git /tmp/vllm
+git -C /tmp/vllm fetch --depth=1 origin ee0da84ab9e04ac7610e28580af62c365e898389
+git -C /tmp/vllm checkout --detach ee0da84ab9e04ac7610e28580af62c365e898389
+# Absolute paths: `git -C` would resolve a relative one inside /tmp/vllm.
+for p in "$PWD"/patches/vllm/000*.patch; do git -C /tmp/vllm apply "$p"; done
+
+DGKV_PATCHED_VLLM_ROOT=/tmp/vllm uv run pytest tests/test_dgkv_v1_lifecycle.py
+```
+
+CPU diagnostics that need neither GPU nor model:
+
+```bash
+python3 -m dgkv.int4_runtime.release_audit --config configs/h100_fp8_int4.yaml
+python3 -m dgkv.int4_runtime.failure_inspection --artifact-root <artifact-root>
+```
+
+## Architecture
+
+### The vLLM runtime lives in patches, not in the tree
+
+The INT4 cache path is implemented partly in `src/dgkv/int4_runtime/` and partly as five ordered
+overlays in `patches/vllm/`, applied at image build to vLLM `0.24.0` pinned at commit
+`ee0da84ab9e04ac7610e28580af62c365e898389`. `0001` telemetry, `0002` cache contract, `0003` EOS and
+scheduler metadata, `0004` minimum-output contract, `0005` profile breakdown.
+
+**To change patched code, do not hand-edit the `.patch` files.** Apply the series to a pinned
+checkout as git commits, edit the relevant layer, `cherry-pick` the later layers so their context
+rebases, then regenerate each file with
+`git diff --src-prefix=i/ --dst-prefix=w/ <prev> <cur>`. Patch `0002` carries a hand-written header
+comment block above its first `diff --git` line that `git diff` will not reproduce — re-prepend it.
+A past commit had to repair malformed hunk headers from hand-editing.
+
+The patches inject strict `raise RuntimeError` invariants into vLLM's hot request lifecycle. vLLM
+drives those same hooks with synthetic batches — `warmup_kernels` issues `_warmup_`-prefixed
+requests, and the memory profiler's `_dummy_run` invents `req_<n>_<uuid>` ids that never reach
+`add_request`. Any new assertion must be checked against both shapes; see the synthetic-request
+invariants in `AGENTS.md`.
+
+### Three layers of execution
+
+1. `scripts/run_h100_fp8_int4_experiment.sh` — pure gating, no orchestration. Enforces the
+   persistent-mount, image-digest, and offline environment, then execs the orchestrator.
+2. `src/dgkv/int4_runtime/experiment.py` — the CPU parent. Builds the canonical 29-process plan,
+   owns `run_manifest.json`, `state.json`, the flock, and `SHA256SUMS`.
+3. `src/dgkv/int4_runtime/experiment_worker.py` — one fresh OS subprocess, CUDA context, and vLLM
+   engine **per stage**, never reused.
+
+Stages depend on each other through `result.json` envelopes that are hash-bound to the image digest,
+source commit, config hash, and process-plan hash. `_ensure_predecessors_complete` re-validates
+predecessors recursively, so a late stage re-verifies every earlier artifact. The run stops on first
+failure, never retries, and each failed attempt keeps an immutable redacted report under
+`processes/<id>/failures/`.
+
+### Testing orchestration without a GPU
+
+`_run_logged_command` in `experiment.py` is the single seam where a worker subprocess is created.
+[`tests/test_experiment_dry_run.py`](tests/test_experiment_dry_run.py) substitutes it and drives the
+real `run_experiment` over the real 29-process plan on CPU — full run, mid-plan failure, resume,
+finalization. Use it before spending GPU time on any inter-stage contract change. It proves
+orchestration, not numerics.
+
+[`tests/test_dgkv_v1_lifecycle.py`](tests/test_dgkv_v1_lifecycle.py) is the equivalent for the
+patched telemetry: it extracts the telemetry class and the model-state hooks from a patched checkout
+and replays vLLM's real lifecycle sequences against list-backed stand-ins for the GPU tensors.
+Patch-text assertions and `compileall` cannot catch a lifecycle defect; this can.
+
+### CPU importability is a maintained property
+
+`dgkv.int4_runtime.vllm_backend` must stay importable with no GPU, driver, or Triton, so the release
+audit can call the real `DGKVInt4Impl.forward` on a CPU runner. FlashAttention's varlen entrypoint
+and the project's Triton kernels are therefore imported lazily inside `DGKVInt4Impl.__init__`, after
+the CUDA and `sm_90` checks. `triton_kernels.py` evaluates `tl.constexpr` at module scope and cannot
+be imported when vLLM exposes `tl` as `None`.
+
+### The configuration cannot be shrunk
+
+[`src/dgkv/int4_runtime/config.py`](src/dgkv/int4_runtime/config.py) validates the pinned YAML by
+exact equality: GSM8K must be 1,319 examples, HumanEval 164, `max_num_seqs` 1, the four memory
+capacities and the six-element throughput order fixed, `enable_prefix_caching` and
+`enable_chunked_prefill` both `False`, `enforce_eager` `True`. There is no dry-run, mock, smoke, or
+reduced-scale mode; lowering any value raises `INT4ConfigError` before the plan is built. Several
+runtime assertions are only valid under those settings.
+
+### Numerical ground truth is CPU NumPy
+
+`src/dgkv/int4_runtime/reference.py` and `src/dgkv/quantization.py` are the executable oracle the
+Triton kernels are diffed against on the H100. They run fine locally and are the right place to
+reason about the INT4 contract.
+
+## Operating rules that bite
+
+- **Never create, start, stop, or terminate a RunPod Pod** from tests, notebooks, image entrypoints,
+  or scripts. Any billable action needs a fresh live price/availability check and explicit user
+  authorization. GPU fixes belong in this repository and require a new image — never leave a manual
+  patch on a Pod.
+- The H100 image is **offline-only**: `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`, and it refuses
+  staging downloads. Inputs are prepared beforehand from a separately authorized CPU staging
+  checkout with `DGKV_INPUT_STAGING_AUTHORIZED=1 scripts/stage_h100_fp8_int4_inputs.sh`.
+- Changing any patch invalidates the published image digest in
+  `configs/h100-fp8-int4-pod.example.json`; a new build is required before the next run.
+- Everything persistent lives under `/workspace/dgkv-data`, never container storage.
+
+## Other agent configs
+
+A `.codex/` directory exists in this repository, and user-level OpenAI Codex and Gemini CLI configs
+exist on this machine. To bring over MCP servers, slash commands, subagents, skills, or instructions,
+reply `/import` to scan and list what is importable, then `/import --yes=<digest>` with the digest
+that scan prints. If `/import` is unavailable on this surface, run `claude import` from a terminal.
