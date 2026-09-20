@@ -169,6 +169,8 @@ reason about the INT4 contract.
 - Changing any patch invalidates the published image digest in
   `configs/h100-fp8-int4-pod.example.json`; a new build is required before the next run.
 - Everything persistent lives under `/workspace/dgkv-data`, never container storage.
+- Artifacts live only on the volume until `scripts/fetch_h100_artifacts.sh --pod-id <id>`
+  copies them here. Retrieve before stopping a Pod for the last time.
 
 ## Other agent configs
 
