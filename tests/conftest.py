@@ -125,7 +125,10 @@ def staged_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     _stage_model(root)
     _stage_datasets(root, config)
     monkeypatch.setattr("dgkv.int4_runtime.input_stage._mount_record", lambda _: (root, "ext4"))
+    # `input_stage` imports the constant by value, so both references must
+    # move or the stat-only path still demands 25 GiB free under /tmp.
     monkeypatch.setattr("dgkv.v1_test_benchmark.MIN_VOLUME_FREE_BYTES", 1)
+    monkeypatch.setattr("dgkv.int4_runtime.input_stage.MIN_VOLUME_FREE_BYTES", 1)
     monkeypatch.setenv("DGKV_PERSISTENT_ROOT", str(root))
     monkeypatch.setenv("HF_HOME", str(root / "hf"))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")

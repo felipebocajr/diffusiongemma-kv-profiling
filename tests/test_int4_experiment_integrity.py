@@ -955,3 +955,50 @@ def test_the_real_data_stage_payload_passes_the_real_reference_walker(
     ]
     # No exception: every reference stage 00 emits resolves to a real file.
     _validate_result_references(artifacts, {"stage": "data", **payload})
+
+
+def test_later_stages_accept_the_fingerprint_stage_00_wrote_as_json(
+    staged_volume: Path,
+) -> None:
+    """The stat-only handoff must survive a JSON round trip through result.json.
+
+    Stage 00 hashes the ~27 GB model once and records a size/mtime
+    fingerprint; every stage after it compares that fingerprint instead of
+    re-hashing, which is where 30-80 minutes of pod time per run went. The
+    expected value reaches those stages as parsed JSON, not as the dict stage
+    00 built, so the comparison has to hold across that boundary.
+    """
+    from dgkv.int4_runtime.config import load_h100_int4_config
+    from dgkv.int4_runtime.input_stage import (
+        InputStageError,
+        _inputs_manifest_payload,
+        validate_gsm8k_lock,
+        validate_humaneval_lock,
+        validate_offline_h100_inputs,
+    )
+
+    config = load_h100_int4_config(CONFIG)
+    atomic_write_json(
+        staged_volume / "inputs_manifest.json",
+        _inputs_manifest_payload(
+            staged_volume,
+            config,
+            validate_gsm8k_lock(staged_volume, config),
+            validate_humaneval_lock(staged_volume, config),
+        ),
+    )
+    artifacts = staged_volume / "artifacts"
+    sealed = validate_offline_h100_inputs(config, artifacts)
+    round_tripped = json.loads(json.dumps(sealed["model"]["fingerprint"]))
+
+    checked = validate_offline_h100_inputs(config, artifacts, model_fingerprint=round_tripped)
+
+    assert checked["model"]["fingerprint"] == sealed["model"]["fingerprint"]
+    # Stage 00 hashed the content; a stat-only check must not claim it did.
+    assert sealed["model"]["content_verified"] is True
+    assert checked["model"]["content_verified"] is False
+
+    weights = next((staged_volume / "hf").rglob("model.safetensors"))
+    weights.write_bytes(b"tampered-fp8-weigh")
+    with pytest.raises(InputStageError):
+        validate_offline_h100_inputs(config, artifacts, model_fingerprint=round_tripped)
