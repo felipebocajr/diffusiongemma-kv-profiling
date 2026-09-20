@@ -114,8 +114,9 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 | | |
 |---|---|
 | Branch | `experiment/h100-fp8-int4` |
-| Source commit | pending: the bf16, RoPE, prefix, reader, and orchestration changes are not yet built |
-| Last built image | `sha256:289eb17b21d9e675ccd081897a94fe4d482a3922ab08f2653572de323ee48b89` (commit `ef8dd68`), superseded |
+| Source commit | `efc0aa7e9076070bc5470a3875e1146ad6a6d3af` |
+| Image digest | `sha256:dbc0fcca37cd1e9dc3b42b02ccb8d9145b3be763b7fc378bec1d3b6d0024b204` |
+| Previous image | `sha256:289eb17b21d9e675ccd081897a94fe4d482a3922ab08f2653572de323ee48b89` (commit `ef8dd68`), superseded |
 | Pod | `d9okfzw1czn6cz`, **stopped** |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |
 
