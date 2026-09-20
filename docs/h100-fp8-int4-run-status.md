@@ -114,8 +114,8 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 | | |
 |---|---|
 | Branch | `experiment/h100-fp8-int4` |
-| Source commit | `cf3c61777488d479f26e4f20556f359174a46151` |
-| Image digest | `sha256:7d87c9fd9af8bff9799a7e24c4efc02c5a03ba197ae89c5bb1cf166bd8c90132` |
+| Source commit | `0a6d6b354be6a5719bda60f014d04d4f54f0664e` |
+| Image digest | `sha256:b909d6e6a3d748bd58030ba51ec712197fe936f5f0aa7d18f6a78817c3a69dbe` |
 | Previous image | `sha256:289eb17b21d9e675ccd081897a94fe4d482a3922ab08f2653572de323ee48b89` (commit `ef8dd68`), the last one that ever ran |
 | Pod | `d9okfzw1czn6cz`, **stopped** |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |
