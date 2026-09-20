@@ -49,6 +49,11 @@ CONFIG_SNAPSHOT_NAME = "h100_fp8_int4.config.yaml"
 # budget is generous because staging re-hashes the ~27 GB model in silence
 # before every stage; it exists to bound a deadlocked engine, not to pace work.
 DEFAULT_WORKER_SILENCE_TIMEOUT_SECONDS = 1800.0
+# The driver keeps reporting a finished worker's context for a moment after
+# the process is gone; 60s is far beyond the sub-second teardown observed and
+# still bounded, so a genuinely shared Pod fails promptly at the worker's own
+# isolation check rather than hanging here.
+GPU_RELEASE_TIMEOUT_SECONDS = 60.0
 WORKER_SILENCE_TIMEOUT_ENV = "DGKV_WORKER_SILENCE_TIMEOUT_SECONDS"
 WORKER_POLL_INTERVAL_SECONDS = 5.0
 
@@ -935,6 +940,51 @@ def _stop_worker(process: subprocess.Popen[str]) -> None:
     _signal_worker_group(process, signal.SIGKILL)
 
 
+def _gpu_compute_process_count() -> int | None:
+    """How many compute processes the driver still reports, or None if unknown."""
+    try:
+        import pynvml
+    except ImportError:  # pragma: no cover - the H100 image always has pynvml
+        return None
+    try:
+        pynvml.nvmlInit()
+    except Exception:  # noqa: BLE001 - absent or unusable driver is not fatal here
+        return None
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        getter = getattr(pynvml, "nvmlDeviceGetComputeRunningProcesses_v3", None)
+        if getter is None:
+            getter = pynvml.nvmlDeviceGetComputeRunningProcesses
+        return len(getter(handle))
+    except Exception:  # noqa: BLE001 - treat a driver hiccup as "unknown"
+        return None
+    finally:
+        with contextlib.suppress(Exception):
+            pynvml.nvmlShutdown()
+
+
+def _await_gpu_release(timeout: float = GPU_RELEASE_TIMEOUT_SECONDS) -> None:
+    """Wait for the finished worker's CUDA context to leave the driver.
+
+    A worker that has exited still holds the GPU for a moment while the driver
+    tears its context down, and the next stage opens by asserting that nothing
+    else is computing on the card.  That made stage handoff a race: in the
+    smoke run of 2026-09-20 `07-memory-1024-int4_canvas256` failed with "the
+    H100 already has compute processes" while the stages on either side of it
+    passed.
+
+    Waiting here makes the handoff deterministic without weakening anything:
+    the worker's own isolation check stays the authority, so a genuinely
+    shared Pod still fails once this bounded wait gives up.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        count = _gpu_compute_process_count()
+        if count is None or count == 0:
+            return
+        time.sleep(0.5)
+
+
 def _run_logged_command(command: list[str], log: TextIO) -> int:
     """Run one worker while mirroring its output to the SSH-visible console.
 
@@ -1013,6 +1063,8 @@ def _run_logged_command(command: list[str], log: TextIO) -> int:
         process.stdout.close()
         log.flush()
         os.fsync(log.fileno())
+        # Hand the GPU to the next stage clean, not mid-teardown.
+        _await_gpu_release()
 
 
 def _record_attempt_failure(

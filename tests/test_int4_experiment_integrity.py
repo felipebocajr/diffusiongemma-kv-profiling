@@ -1002,3 +1002,51 @@ def test_later_stages_accept_the_fingerprint_stage_00_wrote_as_json(
     weights.write_bytes(b"tampered-fp8-weigh")
     with pytest.raises(InputStageError):
         validate_offline_h100_inputs(config, artifacts, model_fingerprint=round_tripped)
+
+
+def test_the_gpu_is_handed_to_the_next_stage_clean(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stage handoff must not race the driver's context teardown.
+
+    A worker that has exited still holds the GPU while the driver tears its
+    context down, and the next stage opens by asserting nothing else is
+    computing. That made handoff a coin flip: in the smoke run of 2026-09-20
+    `07-memory-1024-int4_canvas256` failed with "the H100 already has compute
+    processes" while the stages either side of it passed.
+    """
+    from dgkv.int4_runtime import experiment as experiment_module
+
+    counts = iter([2, 1, 0])
+    monkeypatch.setattr(experiment_module, "_gpu_compute_process_count", lambda: next(counts))
+    monkeypatch.setattr(experiment_module.time, "sleep", lambda _: None)
+
+    experiment_module._await_gpu_release(timeout=5.0)
+
+    # The generator is drained exactly to the zero reading, never past it.
+    assert next(counts, "drained") == "drained"
+
+
+def test_waiting_for_the_gpu_is_bounded_so_a_shared_pod_fails_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A foreign workload must not hang the run; the worker's check is authority."""
+    from dgkv.int4_runtime import experiment as experiment_module
+
+    clock = iter([0.0, 1.0, 2.0, 3.0, 99.0])
+    monkeypatch.setattr(experiment_module, "_gpu_compute_process_count", lambda: 1)
+    monkeypatch.setattr(experiment_module.time, "sleep", lambda _: None)
+    monkeypatch.setattr(experiment_module.time, "monotonic", lambda: next(clock))
+
+    experiment_module._await_gpu_release(timeout=5.0)  # returns rather than hanging
+
+
+def test_a_host_without_a_gpu_driver_does_not_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dgkv.int4_runtime import experiment as experiment_module
+
+    monkeypatch.setattr(experiment_module, "_gpu_compute_process_count", lambda: None)
+
+    def _fail(_: float) -> None:
+        raise AssertionError("must not sleep when the driver cannot be read")
+
+    monkeypatch.setattr(experiment_module.time, "sleep", _fail)
+
+    experiment_module._await_gpu_release(timeout=5.0)
