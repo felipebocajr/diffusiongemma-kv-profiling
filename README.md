@@ -119,7 +119,7 @@ export DGKV_PERSISTENT_ROOT=/workspace/dgkv-data
 /opt/dgkv/scripts/run_h100_fp8_int4_experiment.sh --all
 ```
 
-The canonical runner executes preflight, kernel/numerical parity gates, 8 capacity memory processes,
+The canonical runner executes preflight, a KV_BF16 baseline generation, kernel/numerical gates, 8 capacity memory processes,
 warmups, 6 timed throughput processes with the 4,096-token instruct prompt, CUDA-event profiling,
 and GSM8K + HumanEval quality benchmarks.
 
