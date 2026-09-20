@@ -2112,6 +2112,19 @@ def _write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> Non
     atomic_write_text(path, _csv_content(rows, fields))
 
 
+def _read_csv_text(path: Path) -> str:
+    """Read a CSV back exactly as written, without newline translation.
+
+    ``csv.DictWriter`` terminates rows with CRLF, and ``Path.read_text`` opens
+    in universal-newline mode, which silently rewrites CRLF to LF. Comparing
+    the two therefore always differed, which is how the aggregate stage
+    rejected a profile report byte-identical to its own telemetry. A ``newline``
+    argument only reached ``Path.read_text`` in Python 3.13, so decode the
+    bytes instead.
+    """
+    return path.read_bytes().decode("utf-8")
+
+
 def _manifest_context(
     artifact_root: Path,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
@@ -3041,7 +3054,7 @@ def _aggregate(
         (profile_summary_csv, summarize_profile_components(profile_component_rows)),
     )
     for path, rows in expected_profile_csvs:
-        if path.read_text(encoding="utf-8") != _csv_content(rows, list(rows[0])):
+        if _read_csv_text(path) != _csv_content(rows, list(rows[0])):
             raise ExperimentWorkerError(
                 f"profile report CSV differs from raw schema-2 telemetry: {path.name}"
             )

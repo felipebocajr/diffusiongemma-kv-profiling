@@ -259,3 +259,27 @@ def test_profile_component_ignores_engine_warmups_without_an_active_step(
     monkeypatch.setenv("DGKV_PROFILE_COMPONENTS", "1")
     with profile_component("kv_attention_total", 0):
         pass
+
+
+def test_a_csv_reads_back_exactly_as_written(tmp_path: Path) -> None:
+    """Aggregation compares the profile report against its own telemetry.
+
+    `csv.DictWriter` terminates rows with CRLF, and `Path.read_text` opens in
+    universal-newline mode, which rewrites CRLF to LF on the way in. The
+    comparison therefore always failed, and stage 29 of the smoke run of
+    2026-09-20 rejected a profile report that was byte-identical to the
+    telemetry it came from. Every formal run would have died the same way, at
+    the last stage, after hours of GPU time.
+    """
+    from dgkv.int4_runtime.experiment_worker import _csv_content, _read_csv_text, _write_csv
+
+    rows = [{"layer": 0, "seconds": 0.5}, {"layer": 1, "seconds": 0.25}]
+    fields = ["layer", "seconds"]
+    path = tmp_path / "profile.csv"
+    _write_csv(path, rows, fields)
+
+    written = _csv_content(rows, fields)
+    assert "\r\n" in written, "csv.DictWriter is expected to emit CRLF"
+    assert _read_csv_text(path) == written
+    # The trap itself, so nobody reintroduces it.
+    assert path.read_text(encoding="utf-8") != written
