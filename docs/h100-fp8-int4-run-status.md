@@ -4,8 +4,8 @@ Operational state of the experiment. `AGENTS.md` holds the invariants and
 `CLAUDE.md` the commands and architecture; this file holds what is true *right
 now* and what to do next. Update it when the state changes.
 
-Last updated: 2026-09-19, after the pod diagnostics that closed the stage-03
-failure and the code changes they justified.
+Last updated: 2026-09-20, after adding the offline inputs-manifest reseal that
+the first smoke attempt required.
 
 ## Where the experiment stands
 
@@ -124,16 +124,34 @@ The pod's own host had no free GPU for about eight minutes on 2026-09-19;
 `runpodctl pod start` returns a 500 with `not enough free GPUs` until it does.
 Retry rather than creating a second pod.
 
+## Resealing the inputs manifest
+
+`inputs_manifest.json` binds the staged bytes to the configuration that
+consumes them, so the move to bfloat16 invalidated it although not one staged
+byte changed. The first smoke attempt failed in stage 00 for exactly that
+reason. Staging is refused in the image and on any GPU runtime, and the volume
+is mounted only there, so the fix is a reseal, run once on the pod after an
+image that changes the config:
+
+```bash
+DGKV_INPUT_RESEAL_AUTHORIZED=1 python3 -m dgkv.int4_runtime.input_stage \
+  --reseal --persistent-root /workspace/dgkv-data
+```
+
+It re-verifies the model snapshot and both dataset locks offline and rewrites
+the manifest only when `config_contract_sha256` is the single differing field.
+
 ## Next actions
 
 1. Build the image from the current tree and update the digest here and in
    `configs/h100-fp8-int4-pod.example.json`.
-2. `--all --smoke` (about 45–60 min): the first execution of stages 21 through
+2. Reseal the inputs manifest on the pod, once, for the bfloat16 contract.
+3. `--all --smoke` (about 45–60 min): the first execution of stages 21 through
    29 anywhere, plus the first run of the rewritten reader, the reader-parity
    gate, the chat-template quality prompts, and the aggregate statistics.
    Inspect the baseline and INT4 texts, `results/reader_parity.csv`, and
    `summary.json` before going further.
-3. `--all` for the formal run, then retrieve the artifacts, verify
+4. `--all` for the formal run, then retrieve the artifacts, verify
    `SHA256SUMS` locally, and stop the pod.
 
 ## Measured timings
@@ -157,7 +175,7 @@ run. The full-run estimate stays a projection until the smoke run lands.
 
 ## Verified offline
 
-- `uv run pytest`: 398 tests, including the patched-vLLM modules when
+- `uv run pytest`: 409 tests, including the patched-vLLM modules when
   `DGKV_PATCHED_VLLM_ROOT` is set.
 - `tests/test_experiment_dry_run.py` drives the real orchestrator over the real
   30-process plan, including `--keep-going` and a sealed smoke root.

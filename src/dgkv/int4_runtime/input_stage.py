@@ -565,6 +565,57 @@ def stage_h100_inputs(config_path: Path, persistent_root: Path) -> Path:
     return destination
 
 
+INPUT_RESEAL_AUTHORIZED_ENV = "DGKV_INPUT_RESEAL_AUTHORIZED"
+
+
+def reseal_inputs_manifest(config_path: Path, persistent_root: Path) -> Path:
+    """Rebind the already-staged inputs to a changed configuration contract.
+
+    ``inputs_manifest.json`` binds the staged bytes to the exact configuration
+    that will consume them, so any edit to the pinned config invalidates it,
+    including edits that do not touch the inputs at all — the activation dtype,
+    for instance.  Staging is prohibited in the H100 image and on any GPU
+    runtime, and the network volume is mounted only there, so re-staging is not
+    an option for that case.
+
+    This re-verifies every staged byte offline, exactly as stage 00 does, and
+    rewrites the manifest only when the configuration identity is the single
+    field that differs.  A different model, dataset, lock, or v1 contract is
+    refused: that is a re-stage, not a reseal.
+    """
+    if os.environ.get(INPUT_RESEAL_AUTHORIZED_ENV) != "1":
+        raise InputStageError(
+            f"rebinding the inputs manifest requires {INPUT_RESEAL_AUTHORIZED_ENV}=1"
+        )
+    if os.environ.get("HF_HUB_OFFLINE") != "1" or os.environ.get("TRANSFORMERS_OFFLINE") != "1":
+        raise InputStageError("HF_HUB_OFFLINE and TRANSFORMERS_OFFLINE must both be 1")
+    config = load_h100_int4_config(Path(config_path))
+    root = validate_persistent_root(Path(persistent_root))
+    v1_config = _validate_model_alignment(config)
+    try:
+        validate_offline_model_stage(root / "artifacts", v1_config)
+    except V1TestBenchmarkError as error:
+        raise InputStageError(str(error)) from error
+    gsm8k = validate_gsm8k_lock(root, config)
+    humaneval = validate_humaneval_lock(root, config)
+    destination = root / INPUTS_MANIFEST
+    payload = _inputs_manifest_payload(root, config, gsm8k, humaneval)
+    if destination.is_file():
+        previous = _load_json_mapping(destination, "inputs manifest")
+        changed = sorted(
+            key
+            for key in set(previous) | set(payload)
+            if previous.get(key) != payload.get(key)
+        )
+        if changed != ["config_contract_sha256"]:
+            raise InputStageError(
+                "resealing may only rebind the configuration contract; "
+                f"these fields differ instead: {changed}"
+            )
+    atomic_write_json(destination, payload)
+    return destination
+
+
 def _runtime_root() -> Path:
     raw = os.environ.get("DGKV_PERSISTENT_ROOT", "")
     if not raw:
@@ -809,11 +860,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     parser.add_argument("--persistent-root", required=True)
+    parser.add_argument(
+        "--reseal",
+        action="store_true",
+        help=(
+            "rebind already-staged inputs to a changed configuration contract "
+            "without downloading anything; needs "
+            f"{INPUT_RESEAL_AUTHORIZED_ENV}=1"
+        ),
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    if args.reseal:
+        print(reseal_inputs_manifest(Path(args.config), Path(args.persistent_root)))
+        return
     print(stage_h100_inputs(Path(args.config), Path(args.persistent_root)))
 
 

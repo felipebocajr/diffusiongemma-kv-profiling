@@ -162,6 +162,10 @@ reason about the INT4 contract.
 - The H100 image is **offline-only**: `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`, and it refuses
   staging downloads. Inputs are prepared beforehand from a separately authorized CPU staging
   checkout with `DGKV_INPUT_STAGING_AUTHORIZED=1 scripts/stage_h100_fp8_int4_inputs.sh`.
+  A config edit invalidates `inputs_manifest.json` even when it cannot touch an input;
+  rebind it in place with `DGKV_INPUT_RESEAL_AUTHORIZED=1 python3 -m dgkv.int4_runtime.input_stage
+  --reseal --persistent-root /workspace/dgkv-data`, which downloads nothing and refuses any
+  difference beyond the configuration contract.
 - Changing any patch invalidates the published image digest in
   `configs/h100-fp8-int4-pod.example.json`; a new build is required before the next run.
 - Everything persistent lives under `/workspace/dgkv-data`, never container storage.
