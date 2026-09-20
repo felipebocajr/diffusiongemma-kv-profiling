@@ -1,7 +1,7 @@
 """Extended offline unit and property tests for INT4 KV-cache hardening.
 
 These tests validate:
-1. Zero-prefix launch guard in materialize_prefix_f16.
+1. Zero-prefix launch guard in materialize_prefix_dense.
 2. Dual-track sequence length & committed prefix tracking (dgkv_committed_tokens).
 3. Multi-canvas transitions across 20 groups (16 prompt + 4 canvas) with boundary checks.
 4. Dynamic causal masking and negative offset protection.
@@ -37,6 +37,7 @@ def _get_triton_kernels():
         torch_mock = types.ModuleType("torch")
         torch_mock.Tensor = object
         torch_mock.float16 = "float16"
+        torch_mock.bfloat16 = "bfloat16"
         torch_mock.float32 = "float32"
         torch_mock.uint8 = "uint8"
         torch_mock.empty_like = MagicMock()
@@ -69,15 +70,15 @@ def _get_triton_kernels():
 
 
 # ---------------------------------------------------------------------------
-# Test 1: Zero-Prefix Launch Guard in materialize_prefix_f16
+# Test 1: Zero-Prefix Launch Guard in materialize_prefix_dense
 # ---------------------------------------------------------------------------
 
 
 def test_materialize_prefix_zero_prefix_returns_cleanly() -> None:
-    """materialize_prefix_f16 must return immediately when prefix_len == 0 without calling kernel."""
+    """materialize_prefix_dense must return immediately when prefix_len == 0 without calling kernel."""
     tk = _get_triton_kernels()
     with patch.object(tk, "_materialize_prefix_kernel") as mock_kernel:
-        result = tk.materialize_prefix_f16(
+        result = tk.materialize_prefix_dense(
             layer=None,
             metadata=None,
             payload=None,
@@ -90,11 +91,11 @@ def test_materialize_prefix_zero_prefix_returns_cleanly() -> None:
 
 
 def test_materialize_prefix_negative_prefix_returns_cleanly() -> None:
-    """materialize_prefix_f16 must return immediately when prefix_len < 0 without error."""
+    """materialize_prefix_dense must return immediately when prefix_len < 0 without error."""
     tk = _get_triton_kernels()
     with patch.object(tk, "_materialize_prefix_kernel") as mock_kernel:
         for negative_len in (-1, -16, -1024):
-            result = tk.materialize_prefix_f16(
+            result = tk.materialize_prefix_dense(
                 layer=None,
                 metadata=None,
                 payload=None,
@@ -107,7 +108,7 @@ def test_materialize_prefix_negative_prefix_returns_cleanly() -> None:
 
 
 def test_materialize_prefix_positive_prefix_invokes_kernel_with_stride_bt_row() -> None:
-    """materialize_prefix_f16 invokes _materialize_prefix_kernel with stride_bt_row when prefix_len > 0."""
+    """materialize_prefix_dense invokes _materialize_prefix_kernel with stride_bt_row when prefix_len > 0."""
     tk = _get_triton_kernels()
     with patch.object(tk, "_materialize_prefix_kernel") as mock_kernel:
         mock_layer = MagicMock()
@@ -124,7 +125,7 @@ def test_materialize_prefix_positive_prefix_invokes_kernel_with_stride_bt_row() 
         mock_key_out.stride.side_effect = lambda dim: 1
         mock_val_out = MagicMock()
 
-        tk.materialize_prefix_f16(
+        tk.materialize_prefix_dense(
             layer=mock_layer,
             metadata=mock_metadata,
             payload=mock_payload,
@@ -169,7 +170,6 @@ def test_quantize_store_groups_zero_tokens_returns_cleanly() -> None:
             key=mock_key,
             value=MagicMock(),
             payload=MagicMock(),
-            keep_shadow=False,
         )
         mock_kernel.__getitem__.assert_not_called()
 
@@ -223,7 +223,7 @@ def test_gpu_resident_committed_prefix_tracks_only_finalized_groups() -> None:
         encoding="utf-8"
     )
     assert "_dgkv_committed_tokens_cpu" not in backend_source
-    assert "prefix_len = layer.dgkv_committed_tokens[slot]" in backend_source
+    assert "committed_len = layer.dgkv_committed_tokens[slot]" in backend_source
 
 
 def test_eos_token_truncation_detection_boundary() -> None:
@@ -544,9 +544,8 @@ def test_triton_kernels_source_contains_all_seven_hardening_fixes() -> None:
     # Fix 1: group_id >= 0 in _write_group_headers_kernel
     assert "in_range = causal & valid & (length > 0) & (group_id >= 0) & (group_id < max_groups)" in source
 
-    # Fix 2: Masked load of group_start_ptr with group_id >= 0
+    # Fix 2: Masked group-state loads with group_id >= 0
     assert "mask=(group_id >= 0) & (group_id < max_groups)" in source
-    assert "logical_group_start = tl.load(\n            group_start_ptr + state_offset,\n            mask=(group_id >= 0) & (group_id < max_groups),\n            other=0,\n        )" in source
 
     # Fix 3: token_in_bounds check in _quantize_store_kernel
     assert "token_in_bounds = (source_token < num_tokens) & token_mask[:, None]" in source
@@ -557,18 +556,18 @@ def test_triton_kernels_source_contains_all_seven_hardening_fixes() -> None:
     assert "position_valid = (position >= 0) & (position < max_position)" in source
     assert "mask=valid & position_valid" in source
 
-    # Fix 5: Early return in materialize_prefix_f16
+    # Fix 5: Early return in materialize_prefix_dense
     assert "if prefix_len <= 0:\n        return" in source
 
     # Fix 6: Multi-slot stride in block_table lookup
-    assert "block_table_ptr + slot * stride_bt_row + logical_block * stride_bt_block" in source
+    assert "block_table_ptr + slot * stride_bt_row + (logical // block_size) * stride_bt_block" in source
     assert "block_table_ptr + slot * stride_bt_row + (token // block_size) * stride_bt_block" in source
     assert "stride_bt_row=metadata.block_table.stride(0)" in source
 
-    # Fix 7: Intermediate F16 cast in _direct_prefix_attention_kernel
-    assert "key_value = (signed_k.to(tl.float32) * scale_k).to(tl.float16).to(tl.float32)" in source
-    assert "key_pair = (signed_pair.to(tl.float32) * scale_pair).to(tl.float16).to(tl.float32)" in source
-    assert "values = (signed_v.to(tl.float32) * scale_v).to(tl.float16).to(tl.float32)" in source
+    # Fix 7: Dequantized values rounded to the activation dtype in the direct reader
+    assert "key_value = (signed_k.to(tl.float32) * scale_k).to(activation).to(tl.float32)" in source
+    assert "key_pair = (signed_pair.to(tl.float32) * scale_pair).to(activation).to(tl.float32)" in source
+    assert "values = (signed_v.to(tl.float32) * scale_v).to(activation)" in source
 
 
 # ---------------------------------------------------------------------------
@@ -599,6 +598,7 @@ def test_prefix_length_extraction_rules() -> None:
         torch_mock = types.ModuleType("torch")
         torch_mock.Tensor = MockTensor
         torch_mock.float16 = "float16"
+        torch_mock.bfloat16 = "bfloat16"
         torch_mock.float32 = "float32"
         torch_mock.uint8 = "uint8"
         torch_mock.empty_like = MagicMock()

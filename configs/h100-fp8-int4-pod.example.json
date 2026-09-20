@@ -1,6 +1,6 @@
 {
   "name": "diffusiongemma-h100-fp8-int4",
-  "experiment_scope": "H100 FP8 KV_F16 versus INT4_CANVAS256",
+  "experiment_scope": "H100 FP8 KV_BF16 versus INT4_CANVAS256",
   "gpuTypeId": "NVIDIA H100 80GB HBM3",
   "gpuCount": 1,
   "containerDiskInGb": 50,

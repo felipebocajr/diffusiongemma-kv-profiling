@@ -193,10 +193,10 @@ index 4707a38b8..6013fbee3 100644
              0,
              slots,
 diff --git i/vllm/model_executor/models/gemma4.py w/vllm/model_executor/models/gemma4.py
-index 8e21a3bbe..b29feb6b7 100644
+index c3a71c436..0663a462c 100644
 --- i/vllm/model_executor/models/gemma4.py
 +++ w/vllm/model_executor/models/gemma4.py
-@@ -26,6 +26,8 @@ import regex as re
+@@ -27,6 +27,8 @@ import regex as re
  import torch
  from torch import nn
  
@@ -205,15 +205,15 @@ index 8e21a3bbe..b29feb6b7 100644
  from vllm.compilation.decorators import support_torch_compile
  from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
  from vllm.distributed import (
-@@ -85,6 +87,7 @@ from .utils import (
- logger = init_logger(__name__)
- 
- _DGKV_INT4_CACHE_DTYPE = "dgkv_int4_canvas256"
+@@ -89,6 +91,7 @@ _DGKV_INT4_CACHE_DTYPE = "dgkv_int4_canvas256"
+ # Must equal dgkv.int4_runtime.layout.CACHE_MODE_VALIDATE; the release audit
+ # and the patched-lifecycle tests assert the two strings agree.
+ _DGKV_INT4_VALIDATE_MODE = "INT4_DEQUANT_BF16_VALIDATE"
 +_DGKV_PROFILE_COMPONENTS = profile_components_enabled()
  
  
  def _remap_gemma4_expert_weight_name(name: str) -> str:
-@@ -503,6 +506,7 @@ class Gemma4Attention(nn.Module):
+@@ -507,6 +510,7 @@ class Gemma4Attention(nn.Module):
              kv_sharing_target_layer_name=kv_sharing_target_layer_name,
              prefix=f"{prefix}.attn",
          )
@@ -221,7 +221,7 @@ index 8e21a3bbe..b29feb6b7 100644
          if (
              cache_config is not None
              and cache_config.cache_dtype == _DGKV_INT4_CACHE_DTYPE
-@@ -569,7 +573,13 @@ class Gemma4Attention(nn.Module):
+@@ -587,7 +591,13 @@ class Gemma4Attention(nn.Module):
              # Shared: only apply RoPE to Q
              q = self.rotary_emb(positions, q, k)[0]
  

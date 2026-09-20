@@ -1,7 +1,7 @@
 """Empirical adversarial challenge and stress-test suite for INT4 Triton kernels.
 
 This suite challenges the 7 hardening fixes and boundary conditions:
-1. Zero, negative, and extreme prefix lengths in materialize_prefix_f16.
+1. Zero, negative, and extreme prefix lengths in materialize_prefix_dense.
 2. Negative group_id, negative offset underflow, and uncommitted/reset pending state
    in _write_group_headers_kernel and _quantize_store_kernel.
 3. Position bounds and memory safety in _rope_current_kernel.
@@ -68,7 +68,7 @@ def _get_triton_kernels():
 
 
 # ===========================================================================
-# CHALLENGE 1: Zero, Negative, and Extreme Prefix Lengths in materialize_prefix_f16
+# CHALLENGE 1: Zero, Negative, and Extreme Prefix Lengths in materialize_prefix_dense
 # ===========================================================================
 
 
@@ -77,7 +77,7 @@ def test_adversarial_materialize_prefix_zero_and_negative_lengths(prefix_len) ->
     """Stress-test that non-positive prefix lengths return cleanly without launching kernel."""
     tk = _get_triton_kernels()
     with patch.object(tk, "_materialize_prefix_kernel") as mock_kernel:
-        result = tk.materialize_prefix_f16(
+        result = tk.materialize_prefix_dense(
             layer=MagicMock(),
             metadata=MagicMock(),
             payload=MagicMock(),
@@ -90,9 +90,9 @@ def test_adversarial_materialize_prefix_zero_and_negative_lengths(prefix_len) ->
 
 
 def test_adversarial_materialize_prefix_extreme_length_contract() -> None:
-    """Challenge materialize_prefix_f16 with prefix_len > max_model_len.
+    """Challenge materialize_prefix_dense with prefix_len > max_model_len.
 
-    In materialize_prefix_f16, max_model_len is derived from
+    In materialize_prefix_dense, max_model_len is derived from
     layer.dgkv_token_to_group.shape[1]. If prefix_len exceeds max_model_len,
     _materialize_prefix_kernel would attempt to process tokens >= max_model_len.
     Verify whether the kernel's token_mask or launch bounds guard against this.
@@ -115,7 +115,7 @@ def test_adversarial_materialize_prefix_extreme_length_contract() -> None:
         # Extreme prefix length exceeding 5120 must fail on the host before
         # any GPU kernel is launched.
         with pytest.raises(ValueError, match="exceeds max_model_len"):
-            tk.materialize_prefix_f16(
+            tk.materialize_prefix_dense(
                 layer=mock_layer,
                 metadata=mock_metadata,
                 payload=mock_payload,
@@ -355,7 +355,7 @@ def test_adversarial_ast_multi_slot_stride_in_both_kernels() -> None:
 
     assert "_direct_prefix_attention_kernel" in functions
     assert "_materialize_prefix_kernel" in functions
-    assert "materialize_prefix_f16" in functions
+    assert "materialize_prefix_dense" in functions
 
     # Check _materialize_prefix_kernel has stride_bt_row in arguments
     mat_kernel = functions["_materialize_prefix_kernel"]
@@ -363,8 +363,8 @@ def test_adversarial_ast_multi_slot_stride_in_both_kernels() -> None:
     assert "stride_bt_row" in arg_names
     assert "stride_bt_block" in arg_names
 
-    # Check materialize_prefix_f16 passes stride_bt_row to _materialize_prefix_kernel
-    mat_caller = functions["materialize_prefix_f16"]
+    # Check materialize_prefix_dense passes stride_bt_row to _materialize_prefix_kernel
+    mat_caller = functions["materialize_prefix_dense"]
     caller_source = ast.unparse(mat_caller)
     assert "stride_bt_row=metadata.block_table.stride(0)" in caller_source
 

@@ -90,39 +90,25 @@ def test_one_generation_reports_terminal_scope_not_telemetry_finalize_time(
     assert result["timing_scope"] == "request_terminal_excludes_post_request_telemetry"
 
 
-def test_main_generation_rejects_early_eos(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    class _Completion:
-        token_ids = [1, 2, 3]
-        finish_reason = "stop"
-        stop_reason = "eos"
+def test_main_generation_rejects_early_eos_after_keeping_its_evidence() -> None:
+    """An early stop is a contract failure, but only after the tokens are saved.
 
-    class _Request:
-        request_id = "request-early"
-        outputs = [_Completion()]
-
-    class _LLM:
-        @staticmethod
-        def generate(*_args: object, **_kwargs: object) -> list[_Request]:
-            return [_Request()]
-
-    monkeypatch.setattr(worker.time, "perf_counter", lambda: 1.0)
+    ``_run_generation_stage`` writes ``generation_attempt_NN.json`` and only
+    then calls ``_assert_minimum_output``; the check used to live inside
+    ``_one_generation`` and raised before any evidence reached the disk.
+    """
+    config = SimpleNamespace(min_output_tokens=512)
     with pytest.raises(worker.ExperimentWorkerError, match="min_output_tokens"):
-        worker._one_generation(
-            {
-                "llm": _LLM(),
-                "prompt_ids": [1],
-                "sampling": object(),
-                "v1_config": object(),
-            },
-            SimpleNamespace(
-                eos_token_ids=(1, 106, 50),
-                min_output_tokens=512,
-                max_output_tokens=1024,
-            ),
-            tmp_path / "telemetry.jsonl",
-        )
+        worker._assert_minimum_output(config, {"generated_token_ids": [1, 2, 3]})
+    worker._assert_minimum_output(config, {"generated_token_ids": list(range(512))})
+
+    source = (ROOT / "src" / "dgkv" / "int4_runtime" / "experiment_worker.py").read_text(
+        encoding="utf-8"
+    )
+    stage = source.split("def _run_generation_stage(", maxsplit=1)[1].split("\ndef ", maxsplit=1)[0]
+    assert stage.index("generation_attempt_") < stage.index("_assert_minimum_output(")
+    one_generation = source.split("def _one_generation(", maxsplit=1)[1].split("\ndef ", maxsplit=1)[0]
+    assert "min_output_tokens" not in one_generation
 
 
 def test_patches_mark_the_terminal_before_counter_readback_and_serialization() -> None:

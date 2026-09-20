@@ -10,11 +10,16 @@ import numpy as np
 
 from dgkv.int4_runtime.config import H100INT4Config
 from dgkv.int4_runtime.layout import diffusion_gemma_layer_geometry
-from dgkv.int4_runtime.reference import apply_neox_rope, dense_attention, quantize_kv_group
+from dgkv.int4_runtime.reference import (
+    apply_neox_rope,
+    dense_attention,
+    quantize_kv_group,
+    round_to_bfloat16,
+)
 from dgkv.int4_runtime.triton_kernels import (
     begin_causal_groups,
     direct_prefix_attention,
-    materialize_prefix_f16,
+    materialize_prefix_dense,
     quantize_store_groups,
 )
 from dgkv.quantization import unpack_int4
@@ -28,6 +33,20 @@ VALIDATION_LAYERS = (14, 29)
 
 class GPUValidationError(RuntimeError):
     """Raised when an H100 kernel differs from the Python reference."""
+
+
+def _bf16_normal(rng: np.random.Generator, shape: tuple[int, ...]) -> np.ndarray:
+    """Draw activations the way the model presents them: bf16-representable values."""
+    return round_to_bfloat16(rng.normal(size=shape).astype(np.float32))
+
+
+def _to_bf16(torch: Any, values: np.ndarray) -> Any:
+    """Move bf16-representable float32 values to the GPU without a rounding step."""
+    return torch.from_numpy(np.ascontiguousarray(values, dtype=np.float32)).cuda().to(torch.bfloat16)
+
+
+def _from_gpu(tensor: Any) -> np.ndarray:
+    return tensor.float().cpu().numpy()
 
 
 def _rope_cache(max_position: int, head_dim: int) -> np.ndarray:
@@ -48,7 +67,6 @@ def _layer_state(
     length: int,
     num_kv_heads: int,
     head_dim: int,
-    include_shadow: bool = True,
 ) -> SimpleNamespace:
     max_groups = (length + 255) // 256
     state: dict[str, Any] = {
@@ -93,16 +111,6 @@ def _layer_state(
         ),
         "dgkv_runtime_counters": torch.zeros(12, dtype=torch.int64, device="cuda"),
     }
-    if include_shadow:
-        state["dgkv_f16_shadow"] = torch.empty(
-            2,
-            1,
-            length,
-            num_kv_heads,
-            head_dim,
-            dtype=torch.float16,
-            device="cuda",
-        )
     return SimpleNamespace(**state)
 
 
@@ -122,16 +130,16 @@ def _extract_dequantized(
         logical_block, offset = divmod(token, block_size)
         physical_block = int(block_table[0, logical_block])
         packed[:, token] = payload[:, physical_block, offset]
-    k = np.empty((length, payload.shape[3], head_dim), dtype=np.float16)
+    k = np.empty((length, payload.shape[3], head_dim), dtype=np.float32)
     v = np.empty_like(k)
     for group_id, start in enumerate(range(0, length, 256)):
         stop = min(start + 256, length)
         for kind, destination in ((0, k), (1, v)):
             quantized = unpack_int4(packed[kind, start:stop], channels=head_dim)
-            destination[start:stop] = (
+            destination[start:stop] = round_to_bfloat16(
                 quantized.astype(np.float32)
                 * scales[kind, group_id].astype(np.float32)[None, :, :]
-            ).astype(np.float16)
+            )
     return k, v
 
 
@@ -144,12 +152,10 @@ def _validate_case(
 ) -> dict[str, Any]:
     geometry = diffusion_gemma_layer_geometry(layer_index)
     rng = np.random.default_rng(config.seed + layer_index * 10_000 + length)
-    key = rng.normal(
-        size=(length, geometry.num_kv_heads, geometry.head_dim)
-    ).astype(np.float16)
-    value = rng.normal(size=key.shape).astype(np.float16)
-    key_gpu = torch.from_numpy(key).cuda()
-    value_gpu = torch.from_numpy(value).cuda()
+    key = _bf16_normal(rng, (length, geometry.num_kv_heads, geometry.head_dim))
+    value = _bf16_normal(rng, key.shape)
+    key_gpu = _to_bf16(torch, key)
+    value_gpu = _to_bf16(torch, value)
     num_blocks = (length + config.block_size - 1) // config.block_size
     logical_blocks = np.arange(num_blocks, dtype=np.int32)
     physical_blocks = (
@@ -203,7 +209,6 @@ def _validate_case(
         key_gpu,
         value_gpu,
         payload_gpu,
-        keep_shadow=True,
     )
     if layer_index != 29:
         layer.dgkv_layer_index = 29
@@ -213,7 +218,6 @@ def _validate_case(
             key_gpu,
             value_gpu,
             payload_gpu,
-            keep_shadow=True,
         )
     torch.cuda.synchronize()
     if not bool(layer.dgkv_request_valid.item()):
@@ -246,12 +250,6 @@ def _validate_case(
         )[0]
         np.testing.assert_array_equal(actual_payload, reference.payload)
         np.testing.assert_array_equal(scales[:, group_id], reference.scales)
-    np.testing.assert_array_equal(
-        layer.dgkv_f16_shadow[0, 0].cpu().numpy(), key
-    )
-    np.testing.assert_array_equal(
-        layer.dgkv_f16_shadow[1, 0].cpu().numpy(), value
-    )
 
     key_dequant, value_dequant = _extract_dequantized(
         payload,
@@ -261,14 +259,16 @@ def _validate_case(
         head_dim=geometry.head_dim,
         block_table=block_table,
     )
-    key_post = apply_neox_rope(
-        key_dequant,
-        np.arange(length, dtype=np.int32),
-        rope,
-    ).astype(np.float16)
+    key_post = round_to_bfloat16(
+        apply_neox_rope(
+            key_dequant,
+            np.arange(length, dtype=np.int32),
+            rope,
+        )
+    )
     key_materialized = torch.empty_like(key_gpu)
     value_materialized = torch.empty_like(value_gpu)
-    materialize_prefix_f16(
+    materialize_prefix_dense(
         layer,
         metadata,
         payload_gpu,
@@ -277,34 +277,27 @@ def _validate_case(
         prefix_len=length,
     )
     torch.cuda.synchronize()
+    key_materialized_cpu = _from_gpu(key_materialized)
+    value_materialized_cpu = _from_gpu(value_materialized)
+    # The rotated key may differ from NumPy by one bf16 ulp where the GPU fuses
+    # a multiply-add before rounding; the unrotated value must match exactly.
     np.testing.assert_allclose(
-        key_materialized.cpu().numpy(),
+        key_materialized_cpu,
         key_post,
         rtol=config.dequant_rtol,
         atol=config.dequant_atol,
     )
-    np.testing.assert_allclose(
-        value_materialized.cpu().numpy(),
-        value_dequant,
-        rtol=config.dequant_rtol,
-        atol=config.dequant_atol,
-    )
-    key_materialized_cpu = key_materialized.cpu().numpy().astype(np.float32)
-    value_materialized_cpu = value_materialized.cpu().numpy().astype(np.float32)
-    key_post_f32 = key_post.astype(np.float32)
-    value_dequant_f32 = value_dequant.astype(np.float32)
-    key_reconstruction_error = key_dequant.astype(np.float32) - key.astype(np.float32)
-    value_reconstruction_error = value_dequant_f32 - value.astype(np.float32)
+    np.testing.assert_array_equal(value_materialized_cpu, value_dequant)
+    key_reconstruction_error = key_dequant - key
+    value_reconstruction_error = value_dequant - value
 
     query_count = min(3, length)
-    query = rng.normal(
-        size=(query_count, geometry.num_query_heads, geometry.head_dim)
-    ).astype(np.float16)
+    query = _bf16_normal(rng, (query_count, geometry.num_query_heads, geometry.head_dim))
     query_positions = np.arange(length, length + query_count, dtype=np.int32)
     metadata.positions = torch.from_numpy(query_positions).cuda()
     metadata.seq_lens = torch.tensor([length + query_count], dtype=torch.int32, device="cuda")
     metadata.query_start_loc = torch.tensor([0, query_count], dtype=torch.int32, device="cuda")
-    query_gpu = torch.from_numpy(query).cuda()
+    query_gpu = _to_bf16(torch, query)
     direct_output = torch.empty_like(query_gpu)
     direct_lse = torch.empty(
         geometry.num_query_heads,
@@ -334,7 +327,7 @@ def _validate_case(
         sliding_window=geometry.sliding_window,
     )
     torch.cuda.synchronize()
-    actual_output = direct_output.cpu().numpy().astype(np.float32)
+    actual_output = _from_gpu(direct_output)
     actual_lse = direct_lse.cpu().numpy().T
     np.testing.assert_allclose(
         actual_output,
@@ -369,13 +362,13 @@ def _validate_case(
             np.mean(np.abs(value_reconstruction_error), dtype=np.float64)
         ),
         "materialized_key_max_abs_error": float(
-            np.max(np.abs(key_materialized_cpu - key_post_f32))
+            np.max(np.abs(key_materialized_cpu - key_post))
         ),
         "materialized_value_max_abs_error": float(
-            np.max(np.abs(value_materialized_cpu - value_dequant_f32))
+            np.max(np.abs(value_materialized_cpu - value_dequant))
         ),
         "payload_and_scales_bit_identical": True,
-        "complete_cache_f16_materialization_checked": True,
+        "complete_cache_dense_materialization_checked": True,
         "direct_packed_attention_checked": True,
         "noncontiguous_physical_blocks_checked": num_blocks > 1,
     }
@@ -445,12 +438,12 @@ def _validate_eos_intra_canvas_case(torch: Any, config: H100INT4Config) -> dict[
         block_table=torch.from_numpy(block_table).cuda(),
     )
     key = torch.zeros(
-        eos_valid_tokens, geometry.num_kv_heads, geometry.head_dim, dtype=torch.float16, device="cuda"
+        eos_valid_tokens, geometry.num_kv_heads, geometry.head_dim, dtype=torch.bfloat16, device="cuda"
     )
     value = torch.zeros_like(key)
     begin_causal_groups(layer, metadata, eos_valid_tokens)
     layer.dgkv_layer_write_mask.fill_((1 << 29) - 1)
-    quantize_store_groups(layer, metadata, key, value, payload, keep_shadow=False)
+    quantize_store_groups(layer, metadata, key, value, payload)
     torch.cuda.synchronize()
     group = prompt_tokens // 256
     if not bool(layer.dgkv_request_valid.item()):
@@ -531,11 +524,11 @@ def _validate_slot_reuse_case(torch: Any, config: H100INT4Config) -> dict[str, A
         )
         layer.dgkv_pending_valid_tokens.fill_(count)
         key = torch.zeros(
-            count, geometry.num_kv_heads, geometry.head_dim, dtype=torch.float16, device="cuda"
+            count, geometry.num_kv_heads, geometry.head_dim, dtype=torch.bfloat16, device="cuda"
         )
         begin_causal_groups(layer, metadata, count)
         layer.dgkv_layer_write_mask.fill_((1 << 29) - 1)
-        quantize_store_groups(layer, metadata, key, torch.zeros_like(key), payload, keep_shadow=False)
+        quantize_store_groups(layer, metadata, key, torch.zeros_like(key), payload)
 
     commit(256)
     torch.cuda.synchronize()
@@ -576,7 +569,6 @@ def _direct_fixture_without_shadow(
         length=allocation_capacity,
         num_kv_heads=geometry.num_kv_heads,
         head_dim=geometry.head_dim,
-        include_shadow=False,
     )
     layer.dgkv_rope_cos_sin_cache = torch.from_numpy(
         _rope_cache(length + 8, geometry.head_dim)
@@ -606,17 +598,17 @@ def _direct_fixture_without_shadow(
         block_table=torch.from_numpy(block_table).cuda(),
     )
     key = torch.zeros(
-        length, geometry.num_kv_heads, geometry.head_dim, dtype=torch.float16, device="cuda"
+        length, geometry.num_kv_heads, geometry.head_dim, dtype=torch.bfloat16, device="cuda"
     )
     layer.dgkv_pending_valid_tokens.fill_(length)
     begin_causal_groups(layer, metadata, length)
     layer.dgkv_layer_write_mask.fill_((1 << 29) - 1)
-    quantize_store_groups(layer, metadata, key, torch.zeros_like(key), payload, keep_shadow=False)
+    quantize_store_groups(layer, metadata, key, torch.zeros_like(key), payload)
     torch.cuda.synchronize()
     if not bool(layer.dgkv_request_valid.item()) or int(layer.dgkv_committed_tokens.item()) != length:
         raise GPUValidationError("direct no-shadow fixture did not commit")
     query = torch.zeros(
-        1, geometry.num_query_heads, geometry.head_dim, dtype=torch.float16, device="cuda"
+        1, geometry.num_query_heads, geometry.head_dim, dtype=torch.bfloat16, device="cuda"
     )
     metadata.positions = torch.tensor([length], dtype=torch.int32, device="cuda")
     metadata.seq_lens = torch.tensor([length + 1], dtype=torch.int32, device="cuda")
@@ -715,7 +707,6 @@ def _validate_direct_mechanism_cases(torch: Any, config: H100INT4Config) -> list
         length=1,
         num_kv_heads=geometry.num_kv_heads,
         head_dim=geometry.head_dim,
-        include_shadow=False,
     )
     noncausal_layer.dgkv_pending_group_start.zero_()
     noncausal_layer.dgkv_pending_group_count.fill_(1)
@@ -738,7 +729,7 @@ def _validate_direct_mechanism_cases(torch: Any, config: H100INT4Config) -> list
     )
     before_payload = noncausal_payload.clone()
     key = torch.zeros(
-        1, geometry.num_kv_heads, geometry.head_dim, dtype=torch.float16, device="cuda"
+        1, geometry.num_kv_heads, geometry.head_dim, dtype=torch.bfloat16, device="cuda"
     )
     quantize_store_groups(
         noncausal_layer,
@@ -746,7 +737,6 @@ def _validate_direct_mechanism_cases(torch: Any, config: H100INT4Config) -> list
         key,
         torch.zeros_like(key),
         noncausal_payload,
-        keep_shadow=False,
     )
     torch.cuda.synchronize()
     if (

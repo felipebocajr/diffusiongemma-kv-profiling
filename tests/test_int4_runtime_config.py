@@ -7,8 +7,8 @@ import yaml
 
 from dgkv.int4_runtime.config import INT4ConfigError, load_h100_int4_config
 from dgkv.int4_runtime.layout import (
+    CACHE_MODE_BF16,
     CACHE_MODE_DIRECT,
-    CACHE_MODE_F16,
     CACHE_MODE_VALIDATE,
 )
 
@@ -18,7 +18,7 @@ CONFIG_PATH = Path(__file__).parents[1] / "configs" / "h100_fp8_int4.yaml"
 def test_h100_int4_config_loads_all_three_execution_modes() -> None:
     config = load_h100_int4_config(CONFIG_PATH)
 
-    assert config.formal_comparison_modes == (CACHE_MODE_F16, CACHE_MODE_DIRECT)
+    assert config.formal_comparison_modes == (CACHE_MODE_BF16, CACHE_MODE_DIRECT)
     assert config.validation_mode == CACHE_MODE_VALIDATE
     assert config.max_groups == 20
     assert config.torch_version == "2.11.0+cu130"
@@ -29,13 +29,15 @@ def test_h100_int4_config_loads_all_three_execution_modes() -> None:
 
 def test_engine_kwargs_keep_model_fp8_separate_from_kv_cache_format() -> None:
     config = load_h100_int4_config(CONFIG_PATH)
-    baseline = config.engine_kwargs(CACHE_MODE_F16)
+    baseline = config.engine_kwargs(CACHE_MODE_BF16)
     direct = config.engine_kwargs(CACHE_MODE_DIRECT)
     validation = config.engine_kwargs(CACHE_MODE_VALIDATE)
 
     assert baseline["model"] == direct["model"] == validation["model"]
-    assert baseline["dtype"] == direct["dtype"] == "float16"
-    assert baseline["kv_cache_dtype"] == "float16"
+    # The model runs at its native bfloat16 precision in every mode; only the
+    # persistent KV-cache format differs between the two formal modes.
+    assert baseline["dtype"] == direct["dtype"] == validation["dtype"] == "bfloat16"
+    assert baseline["kv_cache_dtype"] == "bfloat16"
     assert direct["kv_cache_dtype"] == validation["kv_cache_dtype"] == (
         "dgkv_int4_canvas256"
     )

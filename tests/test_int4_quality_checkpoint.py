@@ -10,7 +10,9 @@ import pytest
 from dgkv.capture_io import atomic_write_json, sha256_file
 from dgkv.int4_runtime.config import load_h100_int4_config
 from dgkv.int4_runtime.experiment_worker import (
+    QUALITY_CHECKPOINT_SCHEMA_VERSION,
     ExperimentWorkerError,
+    _extract_gsm8k_answer,
     _next_quality_telemetry_path,
     _quality_checkpoint_manifest,
     _quality_expected_answer,
@@ -21,7 +23,7 @@ from dgkv.int4_runtime.experiment_worker import (
     _validate_data_stage_snapshot,
     _validate_quality_record,
 )
-from dgkv.int4_runtime.layout import CACHE_MODE_DIRECT, CACHE_MODE_F16
+from dgkv.int4_runtime.layout import CACHE_MODE_BF16, CACHE_MODE_DIRECT
 from dgkv.v1_test_benchmark import token_ids_sha256
 
 ROOT = Path(__file__).parents[1]
@@ -52,17 +54,19 @@ def _valid_checkpoint_record(
     telemetry_path: Path,
 ) -> dict[str, object]:
     token_ids = [101, 202]
-    predicted_answer = "2"
+    generated_text = "One plus one is two.\n#### 2"
+    predicted_answer, method = _extract_gsm8k_answer(generated_text)
     return {
-        "schema_version": 2,
+        "schema_version": QUALITY_CHECKPOINT_SCHEMA_VERSION,
         "index": row["index"],
-        "mode": CACHE_MODE_F16,
+        "mode": CACHE_MODE_BF16,
         "checkpoint_identity_sha256": identity_sha256,
         "question_sha256": _quality_question_sha256(row),
         "expected_answer": _quality_expected_answer(row),
         "predicted_answer": predicted_answer,
+        "extraction_method": method,
         "exact_match": predicted_answer == _quality_expected_answer(row),
-        "generated_text": "The answer is 2.",
+        "generated_text": generated_text,
         "generated_token_ids": token_ids,
         "generated_token_ids_sha256": token_ids_sha256(token_ids),
         "finalized_output_tokens": len(token_ids),
@@ -72,7 +76,15 @@ def _valid_checkpoint_record(
         "telemetry_request_id": "quality-request-1",
         "telemetry_path": str(telemetry_path),
         "int4_runtime": None,
+        "int4_contract_violation": None,
     }
+
+
+FINGERPRINT = {"stage_manifest_sha256": "e" * 64, "files": [{"path": "model.safetensors", "size_bytes": 1, "mtime_ns": 1}]}
+
+
+def _live_inputs(digest: str) -> dict[str, object]:
+    return {"inputs_manifest_sha256": digest, "model": {"fingerprint": FINGERPRINT}}
 
 
 def _write_stage_zero_snapshot(artifact_root: Path) -> tuple[Path, str]:
@@ -87,6 +99,7 @@ def _write_stage_zero_snapshot(artifact_root: Path) -> tuple[Path, str]:
             "inputs_manifest": str(snapshot),
             "inputs_manifest_sha256": digest,
             "inputs_manifest_source_sha256": digest,
+            "model": {"content_verified": True, "fingerprint": FINGERPRINT},
         },
     )
     return snapshot, digest
@@ -122,20 +135,20 @@ def test_quality_checkpoint_manifest_rejects_legacy_partial_jsonl(tmp_path: Path
 
 def test_quality_jsonl_rejects_partial_and_duplicate_indices(tmp_path: Path) -> None:
     path = tmp_path / "per_example.jsonl"
-    path.write_text(json.dumps(_record(0, CACHE_MODE_F16)) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(_record(0, CACHE_MODE_BF16)) + "\n", encoding="utf-8")
     with pytest.raises(ExperimentWorkerError, match="exactly the canonical"):
-        _quality_records(path, mode=CACHE_MODE_F16, expected_examples=2)
+        _quality_records(path, mode=CACHE_MODE_BF16, expected_examples=2)
 
     path.write_text(
         "\n".join(
             json.dumps(record)
-            for record in (_record(0, CACHE_MODE_F16), _record(0, CACHE_MODE_F16))
+            for record in (_record(0, CACHE_MODE_BF16), _record(0, CACHE_MODE_BF16))
         )
         + "\n",
         encoding="utf-8",
     )
     with pytest.raises(ExperimentWorkerError, match="duplicate"):
-        _quality_records(path, mode=CACHE_MODE_F16, expected_examples=1)
+        _quality_records(path, mode=CACHE_MODE_BF16, expected_examples=1)
 
 
 def test_quality_jsonl_rejects_noncanonical_per_example_indices(tmp_path: Path) -> None:
@@ -143,21 +156,21 @@ def test_quality_jsonl_rejects_noncanonical_per_example_indices(tmp_path: Path) 
     path.write_text(
         "\n".join(
             json.dumps(record)
-            for record in (_record(0, CACHE_MODE_F16), _record(2, CACHE_MODE_F16))
+            for record in (_record(0, CACHE_MODE_BF16), _record(2, CACHE_MODE_BF16))
         )
         + "\n",
         encoding="utf-8",
     )
 
     with pytest.raises(ExperimentWorkerError, match="exactly the canonical"):
-        _quality_records(path, mode=CACHE_MODE_F16, expected_examples=2)
+        _quality_records(path, mode=CACHE_MODE_BF16, expected_examples=2)
 
 
 def test_quality_checkpoint_binds_each_index_to_a_fresh_telemetry_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     artifact_root = tmp_path / "artifact"
-    process_root = artifact_root / "processes" / "25-quality-kv_f16"
+    process_root = artifact_root / "processes" / "25-quality-kv_bf16"
     records_root = process_root / "per_example"
     telemetry_path = process_root / "quality_telemetry_attempt_01.jsonl"
     telemetry_path.parent.mkdir(parents=True)
@@ -174,14 +187,14 @@ def test_quality_checkpoint_binds_each_index_to_a_fresh_telemetry_attempt(
     )
     monkeypatch.setattr(
         "dgkv.int4_runtime.experiment_worker._quality_telemetry",
-        lambda mode, path, request_id: {},
+        lambda mode, path, request_id: ({}, None),
     )
 
     assert _quality_record_path(records_root, 1).name == "0001.json"
     assert _validate_quality_record(
         record,
         row,
-        mode=CACHE_MODE_F16,
+        mode=CACHE_MODE_BF16,
         config=QUALITY_CONFIG,
         identity_sha256="a" * 64,
         artifact_root=artifact_root,
@@ -192,7 +205,7 @@ def test_quality_checkpoint_binds_each_index_to_a_fresh_telemetry_attempt(
         _validate_quality_record(
             wrong_index,
             row,
-            mode=CACHE_MODE_F16,
+            mode=CACHE_MODE_BF16,
             config=QUALITY_CONFIG,
             identity_sha256="a" * 64,
             artifact_root=artifact_root,
@@ -205,7 +218,7 @@ def test_quality_checkpoint_binds_each_index_to_a_fresh_telemetry_attempt(
         _validate_quality_record(
             legacy_record,
             row,
-            mode=CACHE_MODE_F16,
+            mode=CACHE_MODE_BF16,
             config=QUALITY_CONFIG,
             identity_sha256="a" * 64,
             artifact_root=artifact_root,
@@ -230,12 +243,19 @@ def test_later_stage_rejects_stage_zero_snapshot_or_live_input_mutation(
 ) -> None:
     artifact_root = tmp_path / "artifact"
     snapshot, digest = _write_stage_zero_snapshot(artifact_root)
-    monkeypatch.setattr(
-        "dgkv.int4_runtime.experiment_worker.validate_offline_h100_inputs",
-        lambda config, output_root: {"inputs_manifest_sha256": digest},
-    )
+    seen: list[object] = []
+
+    def live(config: object, output_root: Path, *, model_fingerprint: object = None) -> dict[str, object]:
+        seen.append(model_fingerprint)
+        return _live_inputs(digest)
+
+    monkeypatch.setattr("dgkv.int4_runtime.experiment_worker.validate_offline_h100_inputs", live)
 
     _validate_data_stage_snapshot(object(), artifact_root)  # type: ignore[arg-type]
+    # Later stages compare the stage-00 fingerprint instead of re-hashing the model.
+    assert seen == [FINGERPRINT]
+    _validate_data_stage_snapshot(object(), artifact_root, full_content=True)  # type: ignore[arg-type]
+    assert seen[-1] is None
 
     atomic_write_json(snapshot, {"schema_version": 1, "inputs": "mutated"})
     with pytest.raises(ExperimentWorkerError, match="snapshot checksum is invalid"):
@@ -249,7 +269,7 @@ def test_later_stage_rejects_a_restaged_live_input_manifest(
     _, digest = _write_stage_zero_snapshot(artifact_root)
     monkeypatch.setattr(
         "dgkv.int4_runtime.experiment_worker.validate_offline_h100_inputs",
-        lambda config, output_root: {"inputs_manifest_sha256": "f" * 64},
+        lambda config, output_root, *, model_fingerprint=None: _live_inputs("f" * 64),
     )
 
     with pytest.raises(ExperimentWorkerError, match="no longer match"):
@@ -267,7 +287,7 @@ def test_later_stage_rejects_stage_zero_source_provenance_drift(
     atomic_write_json(result_path, result)
     monkeypatch.setattr(
         "dgkv.int4_runtime.experiment_worker.validate_offline_h100_inputs",
-        lambda config, output_root: {"inputs_manifest_sha256": digest},
+        lambda config, output_root, *, model_fingerprint=None: _live_inputs(digest),
     )
 
     with pytest.raises(ExperimentWorkerError, match="provenance is inconsistent"):
@@ -283,7 +303,7 @@ def test_different_termination_classes_are_recorded_rather_than_fatal() -> None:
     """
     classes, diverged = _termination_classes(
         {
-            CACHE_MODE_F16: [_record(0, CACHE_MODE_F16, "eos")],
+            CACHE_MODE_BF16: [_record(0, CACHE_MODE_BF16, "eos")],
             CACHE_MODE_DIRECT: [_record(0, CACHE_MODE_DIRECT, "max_output_tokens")],
         },
         label="quality",
@@ -291,7 +311,7 @@ def test_different_termination_classes_are_recorded_rather_than_fatal() -> None:
 
     assert diverged is True
     assert classes == {
-        CACHE_MODE_F16: ["eos"],
+        CACHE_MODE_BF16: ["eos"],
         CACHE_MODE_DIRECT: ["max_output_tokens"],
     }
 
@@ -299,22 +319,40 @@ def test_different_termination_classes_are_recorded_rather_than_fatal() -> None:
 def test_matching_termination_classes_are_not_flagged() -> None:
     classes, diverged = _termination_classes(
         {
-            CACHE_MODE_F16: [_record(0, CACHE_MODE_F16, "eos")],
+            CACHE_MODE_BF16: [_record(0, CACHE_MODE_BF16, "eos")],
             CACHE_MODE_DIRECT: [_record(0, CACHE_MODE_DIRECT, "eos")],
         },
         label="quality",
     )
 
     assert diverged is False
-    assert classes == {CACHE_MODE_F16: ["eos"], CACHE_MODE_DIRECT: ["eos"]}
+    assert classes == {CACHE_MODE_BF16: ["eos"], CACHE_MODE_DIRECT: ["eos"]}
 
 
 def test_a_mode_without_termination_evidence_is_still_fatal() -> None:
     with pytest.raises(ExperimentWorkerError, match="missing termination evidence"):
         _termination_classes(
             {
-                CACHE_MODE_F16: [_record(0, CACHE_MODE_F16, "eos")],
+                CACHE_MODE_BF16: [_record(0, CACHE_MODE_BF16, "eos")],
                 CACHE_MODE_DIRECT: [],
             },
             label="quality",
         )
+
+
+def test_seal_rejects_a_model_rewritten_after_stage_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    artifact_root = tmp_path / "artifact"
+    _, digest = _write_stage_zero_snapshot(artifact_root)
+    rewritten = {**FINGERPRINT, "files": [{"path": "model.safetensors", "size_bytes": 1, "mtime_ns": 2}]}
+    monkeypatch.setattr(
+        "dgkv.int4_runtime.experiment_worker.validate_offline_h100_inputs",
+        lambda config, output_root, *, model_fingerprint=None: {
+            "inputs_manifest_sha256": digest,
+            "model": {"fingerprint": rewritten},
+        },
+    )
+
+    with pytest.raises(ExperimentWorkerError, match="changed after stage 00"):
+        _validate_data_stage_snapshot(object(), artifact_root, full_content=True)  # type: ignore[arg-type]

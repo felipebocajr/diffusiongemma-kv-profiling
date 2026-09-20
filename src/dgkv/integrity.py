@@ -156,6 +156,7 @@ def _h100_process_payload(spec: object) -> dict[str, object]:
         "capacity": spec.capacity,
         "profile_cuda": bool(spec.profile_cuda),
         "depends_on": list(spec.depends_on),
+        "run_kind": str(spec.run_kind),
     }
     if getattr(spec, "benchmark", None) is not None:
         payload["benchmark"] = spec.benchmark
@@ -216,7 +217,12 @@ def verify_finalized_h100_int4_artifact(output_root: Path) -> list[Path]:
     # optional H100 runtime until the caller explicitly asks for this format.
     from dgkv.int4_runtime.experiment import build_process_plan
 
-    expected_plan = [_h100_process_payload(spec) for spec in build_process_plan(snapshot)]
+    run_kind = manifest.get("run_kind")
+    if run_kind not in ("formal", "smoke"):
+        raise IntegrityError("H100 run manifest has no valid run kind")
+    expected_plan = [
+        _h100_process_payload(spec) for spec in build_process_plan(snapshot, str(run_kind))
+    ]
     plan = manifest.get("process_plan")
     if plan != expected_plan:
         raise IntegrityError("H100 run manifest does not contain the canonical process plan")

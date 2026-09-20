@@ -8,9 +8,10 @@ mechanism.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, TextIO
 
 import torch
 from vllm.config import get_current_vllm_config
@@ -37,12 +38,17 @@ from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from dgkv.int4_runtime.layout import (
     CACHE_MODE_DIRECT,
     CACHE_MODE_VALIDATE,
+    READER_PARITY_ATOL_ENV,
+    READER_PARITY_PATH_ENV,
+    READER_PARITY_RTOL_ENV,
+    validation_prefix_length,
     validation_prefix_window,
 )
 from dgkv.int4_runtime.profiling import profile_component, profile_components_enabled
 
 _CACHE_DTYPE = "dgkv_int4_canvas256"
 _RUNTIME_MODE_ENV = "DGKV_INT4_RUNTIME_MODE"
+_ACTIVATION_DTYPE = torch.bfloat16
 _PROFILE_COMPONENTS = profile_components_enabled()
 _PACKED_ATTENTION_CALLS = 0
 _PACKED_PAYLOAD_LOGICAL_BYTES = 1
@@ -130,7 +136,7 @@ class DGKVInt4Backend(AttentionBackend):
 
     accept_output_buffer: bool = True
     forward_includes_kv_cache_update: bool = True
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = [_ACTIVATION_DTYPE]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [_CACHE_DTYPE]
 
     @staticmethod
@@ -187,7 +193,7 @@ class DGKVInt4Backend(AttentionBackend):
     ) -> str | None:
         checks = (
             (head_size not in (256, 512), "head size must be 256 or 512"),
-            (dtype != torch.float16, "model dtype must be float16"),
+            (dtype != _ACTIVATION_DTYPE, "model dtype must be bfloat16"),
             (kv_cache_dtype != _CACHE_DTYPE, "cache dtype must be dgkv_int4_canvas256"),
             (block_size != 16, "block size must be 16"),
             (use_mla, "MLA is not supported"),
@@ -282,22 +288,22 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             apply_current_rope,
             begin_causal_groups,
             direct_prefix_attention,
-            materialize_prefix_f16,
+            materialize_prefix_dense,
             quantize_store_groups,
         )
 
         self.apply_current_rope = apply_current_rope
         self.begin_causal_groups = begin_causal_groups
         self.direct_prefix_attention = direct_prefix_attention
-        self.materialize_prefix_f16 = materialize_prefix_f16
+        self.materialize_prefix_dense = materialize_prefix_dense
         self.quantize_store_groups = quantize_store_groups
         config = get_current_vllm_config()
         if config.scheduler_config.max_num_seqs != 1:
             raise DGKVBackendError("DGKV backend requires max_num_seqs=1")
         if config.cache_config.block_size != 16:
             raise DGKVBackendError("DGKV backend requires block_size=16")
-        if config.model_config.dtype != torch.float16:
-            raise DGKVBackendError("DGKV backend requires float16 model activations")
+        if config.model_config.dtype != _ACTIVATION_DTYPE:
+            raise DGKVBackendError("DGKV backend requires bfloat16 model activations")
 
         self.num_heads = num_heads
         self.head_size = head_size
@@ -308,23 +314,24 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         self.logits_soft_cap = float(logits_soft_cap or 0.0)
         self.mode = mode
         self.fa_version = 4
-
-    def _ensure_validation_shadow(self, layer: AttentionLayer) -> None:
-        if self.mode != CACHE_MODE_VALIDATE or hasattr(layer, "dgkv_f16_shadow"):
-            return
-        layer.register_buffer(
-            "dgkv_f16_shadow",
-            torch.empty(
-                2,
-                layer.dgkv_scale_bank.shape[1],
-                layer.dgkv_token_to_group.shape[1],
-                self.num_kv_heads,
-                self.head_size,
-                dtype=torch.float16,
-                device=layer.dgkv_scale_bank.device,
-            ),
-            persistent=False,
-        )
+        self._parity_path: str | None = None
+        self._parity_handle: TextIO | None = None
+        self._parity_forward = 0
+        if mode == CACHE_MODE_VALIDATE:
+            path = os.environ.get(READER_PARITY_PATH_ENV, "")
+            if not path:
+                raise DGKVBackendError(
+                    f"{CACHE_MODE_VALIDATE} requires {READER_PARITY_PATH_ENV} for its parity evidence"
+                )
+            try:
+                self._parity_atol = float(os.environ[READER_PARITY_ATOL_ENV])
+                self._parity_rtol = float(os.environ[READER_PARITY_RTOL_ENV])
+            except (KeyError, ValueError) as error:
+                raise DGKVBackendError(
+                    f"{CACHE_MODE_VALIDATE} requires numeric {READER_PARITY_ATOL_ENV} "
+                    f"and {READER_PARITY_RTOL_ENV}"
+                ) from error
+            self._parity_path = path
 
     @staticmethod
     def _fail_attention(layer: AttentionLayer, message: str, error: Exception | None = None) -> None:
@@ -370,6 +377,19 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             output.copy_(result)
         return lse
 
+    @staticmethod
+    def _validation_prefix_len(layer: AttentionLayer, metadata: DGKVInt4Metadata) -> int:
+        """Read the exact committed prefix; the scheduler value is only a bound.
+
+        The host readback is acceptable because the validation mode is never
+        timed.  ``metadata.prefix_len_cpu`` comes from vLLM's optimistic
+        ``seq_lens_cpu_upper_bound`` and runs one canvas ahead while a canvas
+        is being denoised.
+        """
+        slot = int(layer.dgkv_request_slots[0].item())
+        committed = int(layer.dgkv_committed_tokens[slot].item())
+        return validation_prefix_length(committed, metadata.prefix_len_cpu)
+
     def _validation_prefix(
         self,
         layer: AttentionLayer,
@@ -377,30 +397,29 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         payload: torch.Tensor,
         metadata: DGKVInt4Metadata,
         prefix_output: torch.Tensor,
+        prefix_len: int,
     ) -> torch.Tensor:
         layer.dgkv_runtime_counters[_WHOLE_CACHE_F16_MATERIALIZATIONS].add_(1)
         layer.dgkv_runtime_counters[_WHOLE_CACHE_F16_BYTES].add_(
-            metadata.prefix_len_cpu * self.num_kv_heads * self.head_size * 2 * 2
+            prefix_len * self.num_kv_heads * self.head_size * 2 * query.element_size()
         )
-        key_f16 = torch.empty(
-            metadata.prefix_len_cpu,
+        key_dense = torch.empty(
+            prefix_len,
             self.num_kv_heads,
             self.head_size,
-            dtype=torch.float16,
+            dtype=query.dtype,
             device=query.device,
         )
-        value_f16 = torch.empty_like(key_f16)
-        self.materialize_prefix_f16(
+        value_dense = torch.empty_like(key_dense)
+        self.materialize_prefix_dense(
             layer,
             metadata,
             payload,
-            key_f16,
-            value_f16,
-            prefix_len=metadata.prefix_len_cpu,
+            key_dense,
+            value_dense,
+            prefix_len=prefix_len,
         )
-        prefix_start = torch.tensor(
-            [0, metadata.prefix_len_cpu], dtype=torch.int32, device=query.device
-        )
+        prefix_start = torch.tensor([0, prefix_len], dtype=torch.int32, device=query.device)
         window = validation_prefix_window(self.sliding_window, metadata.max_query_len)
         prefix_causal = torch.zeros(
             metadata.query_start_loc.shape[0] - 1, dtype=torch.bool, device=query.device
@@ -408,13 +427,13 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         try:
             result, lse = self.flash_attn_varlen_func(
                 q=query,
-                k=key_f16,
-                v=value_f16,
+                k=key_dense,
+                v=value_dense,
                 out=prefix_output,
                 cu_seqlens_q=metadata.query_start_loc,
                 cu_seqlens_k=prefix_start,
                 max_seqlen_q=metadata.max_query_len,
-                max_seqlen_k=metadata.prefix_len_cpu,
+                max_seqlen_k=prefix_len,
                 softmax_scale=self.scale,
                 causal=False,
                 dynamic_causal=prefix_causal,
@@ -432,6 +451,74 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         if result.data_ptr() != prefix_output.data_ptr():
             prefix_output.copy_(result)
         return lse
+
+    def _rope_parity(
+        self,
+        layer: AttentionLayer,
+        current_key: torch.Tensor,
+        count: int,
+    ) -> dict[str, float]:
+        """Compare the backend's current-token RoPE with vLLM's own rotation."""
+        reference = getattr(layer, "dgkv_rope_reference", None)
+        if not isinstance(reference, torch.Tensor):
+            raise DGKVBackendError(
+                "validation mode requires the patched model to publish dgkv_rope_reference"
+            )
+        reference = reference.reshape(-1, self.num_kv_heads, self.head_size)[:count].float()
+        error = (current_key.float() - reference).abs().max()
+        scale = reference.abs().max()
+        return {
+            "rope_max_abs_error": float(error.item()),
+            "rope_reference_max_abs": float(scale.item()),
+        }
+
+    def _reader_parity(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        payload: torch.Tensor,
+        metadata: DGKVInt4Metadata,
+        prefix_output: torch.Tensor,
+        prefix_lse: torch.Tensor,
+    ) -> dict[str, float | int]:
+        """Run the packed direct reader beside the materialized reference."""
+        direct_output = torch.empty_like(query)
+        direct_lse = torch.empty_like(prefix_lse)
+        self.direct_prefix_attention(
+            layer,
+            metadata,
+            query,
+            payload,
+            direct_output,
+            direct_lse,
+            scale=self.scale,
+            sliding_window=self.sliding_window,
+            logits_soft_cap=self.logits_soft_cap,
+            prefix_len_cpu=metadata.prefix_len_cpu,
+        )
+        reference = prefix_output.float()
+        error = (direct_output.float() - reference).abs()
+        tolerance = self._parity_atol + self._parity_rtol * reference.abs()
+        both_finite = torch.isfinite(prefix_lse) & torch.isfinite(direct_lse)
+        lse_error = torch.where(
+            both_finite, (direct_lse - prefix_lse).abs(), torch.zeros_like(prefix_lse)
+        )
+        return {
+            "output_max_abs_error": float(error.max().item()),
+            "output_max_tolerance_ratio": float((error / tolerance).max().item()),
+            "output_violations": int((error > tolerance).sum().item()),
+            "output_nonfinite": int((~torch.isfinite(direct_output)).sum().item()),
+            "lse_max_abs_error": float(lse_error.max().item()),
+            "lse_finiteness_mismatches": int(
+                (torch.isfinite(prefix_lse) != torch.isfinite(direct_lse)).sum().item()
+            ),
+        }
+
+    def _write_parity(self, record: dict[str, object]) -> None:
+        if self._parity_handle is None:
+            assert self._parity_path is not None
+            self._parity_handle = open(self._parity_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+        self._parity_handle.write(json.dumps(record, sort_keys=True) + "\n")
 
     def forward(
         self,
@@ -459,16 +546,17 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         key = key[:count]
         value = value[:count]
         output_view = output[:count]
-        if query.dtype != torch.float16 or key.dtype != torch.float16 or value.dtype != torch.float16:
-            self._fail_attention(layer, "Q, K, and V must all be float16")
+        if (
+            query.dtype != _ACTIVATION_DTYPE
+            or key.dtype != _ACTIVATION_DTYPE
+            or value.dtype != _ACTIVATION_DTYPE
+        ):
+            self._fail_attention(layer, "Q, K, and V must all be bfloat16")
         if kv_cache.dtype != torch.uint8 or kv_cache.ndim != 5:
             self._fail_attention(layer, "paged payload must be a five-dimensional uint8 tensor")
-        self._ensure_validation_shadow(layer)
         layer.dgkv_runtime_counters[_CURRENT_FA4_CALLS].add_(1)
-        if self.mode == CACHE_MODE_VALIDATE:
-            layer.dgkv_runtime_counters[_F16_SHADOW_ALLOCATED_BYTES].fill_(
-                layer.dgkv_f16_shadow.numel() * layer.dgkv_f16_shadow.element_size()
-            )
+        validating = self.mode == CACHE_MODE_VALIDATE
+        parity: dict[str, object] = {}
 
         if layer.dgkv_layer_index == 0:
             self.begin_causal_groups(layer, attn_metadata, count)
@@ -489,6 +577,8 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                 layer.dgkv_rope_cos_sin_cache,
                 current_key,
             )
+        if validating:
+            parity.update(self._rope_parity(layer, current_key, count))
         current_output = torch.empty_like(query)
         if _PROFILE_COMPONENTS:
             with profile_component("current_fa4", layer.dgkv_layer_index):
@@ -510,7 +600,11 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                 current_output,
             )
 
-        if self.mode == CACHE_MODE_DIRECT or attn_metadata.prefix_len_cpu > 0:
+        # DIRECT always launches the packed reader: it reads the committed
+        # length from the GPU and a zero prefix costs no loop iterations.
+        # VALIDATE sizes its explicit materialization from the same GPU count.
+        prefix_len = self._validation_prefix_len(layer, attn_metadata) if validating else -1
+        if not validating or prefix_len > 0:
             prefix_output = torch.empty_like(query)
             prefix_lse = torch.empty(
                 self.num_heads,
@@ -518,13 +612,19 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                 dtype=torch.float32,
                 device=query.device,
             )
-            if self.mode == CACHE_MODE_VALIDATE:
+            if validating:
                 prefix_lse = self._validation_prefix(
                     layer,
                     query,
                     kv_cache,
                     attn_metadata,
                     prefix_output,
+                    prefix_len,
+                )
+                parity.update(
+                    self._reader_parity(
+                        layer, query, kv_cache, attn_metadata, prefix_output, prefix_lse
+                    )
                 )
             else:
                 # The packed reader owns its prefix length.  Do not derive it
@@ -532,15 +632,15 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                 # updated by the GPU commit kernel and is the sole direct-read
                 # source of truth.
                 slot = layer.dgkv_request_slots[0]
-                prefix_len = layer.dgkv_committed_tokens[slot]
-                has_prefix = (prefix_len > 0).to(torch.int64)
+                committed_len = layer.dgkv_committed_tokens[slot]
+                has_prefix = (committed_len > 0).to(torch.int64)
                 committed_groups = layer.dgkv_group_count[slot].to(torch.int64)
                 layer.dgkv_runtime_counters[_PACKED_ATTENTION_CALLS].add_(
                     has_prefix
                 )
                 layer.dgkv_runtime_counters[_PACKED_PAYLOAD_LOGICAL_BYTES].add_(
                     has_prefix
-                    * prefix_len.to(torch.int64)
+                    * committed_len.to(torch.int64)
                     * self.num_kv_heads
                     * self.head_size
                 )
@@ -626,7 +726,6 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                     key,
                     value,
                     kv_cache,
-                    keep_shadow=self.mode == CACHE_MODE_VALIDATE,
                 )
         else:
             self.quantize_store_groups(
@@ -635,6 +734,18 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                 key,
                 value,
                 kv_cache,
-                keep_shadow=self.mode == CACHE_MODE_VALIDATE,
             )
+        if validating:
+            self._write_parity(
+                {
+                    "layer": int(layer.dgkv_layer_index),
+                    "forward": self._parity_forward,
+                    "causal": bool(attn_metadata.causal[0].item()),
+                    "query_tokens": int(count),
+                    "prefix_tokens": max(prefix_len, 0),
+                    "scheduler_prefix_upper_bound": int(attn_metadata.prefix_len_cpu),
+                    **parity,
+                }
+            )
+            self._parity_forward += 1
         return output

@@ -31,7 +31,9 @@ assertions, fake `torch`/`vllm`/`triton` module injection, and NumPy re-implemen
 Triton kernel arithmetic. `--strict-markers` is on, so register any new marker in
 [`tests/conftest.py`](tests/conftest.py).
 
-Two suites need a patched vLLM checkout and skip without one:
+Two modules need a patched vLLM checkout and skip without one —
+`tests/test_dgkv_v1_lifecycle.py` for the telemetry lifecycle and
+`tests/test_gemma4_int4_rope_contract.py` for the pre-RoPE K contract:
 
 ```bash
 # Build the tree the image builds, then point the audit at it.
@@ -41,8 +43,23 @@ git -C /tmp/vllm checkout --detach ee0da84ab9e04ac7610e28580af62c365e898389
 # Absolute paths: `git -C` would resolve a relative one inside /tmp/vllm.
 for p in "$PWD"/patches/vllm/000*.patch; do git -C /tmp/vllm apply "$p"; done
 
-DGKV_PATCHED_VLLM_ROOT=/tmp/vllm uv run pytest tests/test_dgkv_v1_lifecycle.py
+DGKV_PATCHED_VLLM_ROOT=/tmp/vllm uv run pytest -m patched_vllm
 ```
+
+The Triton kernels also run on CPU through Triton's interpreter, against the
+NumPy oracle, before any pod time is spent. It needs torch and triton, which
+the dev environment does not install:
+
+```bash
+uv venv .venv-kernels
+VIRTUAL_ENV=.venv-kernels uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+VIRTUAL_ENV=.venv-kernels uv pip install triton numpy
+./.venv-kernels/bin/python scripts/check_triton_kernels_cpu.py
+```
+
+Two interpreter quirks are load-bearing and documented in that script: `tl.dot`
+returns garbage for bfloat16, so the tiled reader is checked in float16, and
+float32-to-bfloat16 conversion truncates instead of rounding to nearest even.
 
 CPU diagnostics that need neither GPU nor model:
 
@@ -77,10 +94,17 @@ invariants in `AGENTS.md`.
 
 1. `scripts/run_h100_fp8_int4_experiment.sh` — pure gating, no orchestration. Enforces the
    persistent-mount, image-digest, and offline environment, then execs the orchestrator.
-2. `src/dgkv/int4_runtime/experiment.py` — the CPU parent. Builds the canonical 29-process plan,
+2. `src/dgkv/int4_runtime/experiment.py` — the CPU parent. Builds the canonical 30-process plan,
    owns `run_manifest.json`, `state.json`, the flock, and `SHA256SUMS`.
 3. `src/dgkv/int4_runtime/experiment_worker.py` — one fresh OS subprocess, CUDA context, and vLLM
    engine **per stage**, never reused.
+
+The plan is a DAG of 30 processes, not a chain: `KV_BF16`-only work depends on
+the stage-02 baseline generation, INT4-only work on the `03`–`05` INT4 gates,
+and only throughput, profiling, and aggregation need both. `--keep-going`
+finishes every unblocked branch after a failure; `--smoke` runs all 30
+processes over 8 GSM8K and 4 HumanEval examples in an `h100-fp8-int4-smoke-*`
+root whose results can never be read as formal.
 
 Stages depend on each other through `result.json` envelopes that are hash-bound to the image digest,
 source commit, config hash, and process-plan hash. `_ensure_predecessors_complete` re-validates
@@ -92,7 +116,7 @@ failure, never retries, and each failed attempt keeps an immutable redacted repo
 
 `_run_logged_command` in `experiment.py` is the single seam where a worker subprocess is created.
 [`tests/test_experiment_dry_run.py`](tests/test_experiment_dry_run.py) substitutes it and drives the
-real `run_experiment` over the real 29-process plan on CPU — full run, mid-plan failure, resume,
+real `run_experiment` over the real 30-process plan on CPU — full run, mid-plan failure, resume,
 finalization. Use it before spending GPU time on any inter-stage contract change. It proves
 orchestration, not numerics.
 
@@ -114,9 +138,14 @@ be imported when vLLM exposes `tl` as `None`.
 [`src/dgkv/int4_runtime/config.py`](src/dgkv/int4_runtime/config.py) validates the pinned YAML by
 exact equality: GSM8K must be 1,319 examples, HumanEval 164, `max_num_seqs` 1, the four memory
 capacities and the six-element throughput order fixed, `enable_prefix_caching` and
-`enable_chunked_prefill` both `False`, `enforce_eager` `True`. There is no dry-run, mock, smoke, or
-reduced-scale mode; lowering any value raises `INT4ConfigError` before the plan is built. Several
-runtime assertions are only valid under those settings.
+`enable_chunked_prefill` both `False`, `enforce_eager` `True`, `model_dtype` `bfloat16`. Lowering
+any value raises `INT4ConfigError` before the plan is built. Several runtime assertions are only
+valid under those settings.
+
+The one reduced-scale path is `--smoke`, and it is orchestration-level, not
+configuration-level: the same pinned config runs, only the head of each quality
+set is generated, and the run kind is bound into every process spec, the plan
+hash, the artifact-root name, and `summary.json`.
 
 ### Numerical ground truth is CPU NumPy
 

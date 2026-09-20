@@ -16,6 +16,22 @@ class ReferenceRuntimeError(RuntimeError):
     """Raised when the reference cache or attention inputs violate the contract."""
 
 
+def round_to_bfloat16(values: np.ndarray) -> np.ndarray:
+    """Round to the nearest bfloat16, ties to even, and return float32.
+
+    NumPy has no bfloat16 dtype.  Rounding the upper 16 bits of the float32
+    encoding reproduces the conversion Triton and PyTorch perform when a
+    float32 value is stored into a bfloat16 activation buffer.
+    """
+    source = np.ascontiguousarray(values, dtype=np.float32)
+    bits = source.view(np.uint32).astype(np.uint64)
+    rounded = (bits + np.uint64(0x7FFF) + ((bits >> np.uint64(16)) & np.uint64(1))) & np.uint64(
+        0xFFFF0000
+    )
+    result = rounded.astype(np.uint32).view(np.float32)
+    return np.where(np.isnan(source), source, result).astype(np.float32)
+
+
 @dataclass(frozen=True)
 class QuantizedKVGroup:
     """One immutable group with K/V payloads and independent F16 scales."""
@@ -36,12 +52,13 @@ class QuantizedKVGroup:
         if self.payload.flags.writeable or self.scales.flags.writeable:
             raise ReferenceRuntimeError("quantized group arrays must be immutable")
 
-    def dequantize(self, kind: int, *, dtype: np.dtype = np.float16) -> np.ndarray:
+    def dequantize(self, kind: int) -> np.ndarray:
+        """Return one kind's dequantized values rounded to the bf16 activation dtype."""
         if kind not in (0, 1):
             raise ReferenceRuntimeError("kind must be 0 for K or 1 for V")
         quantized = unpack_int4(self.payload[kind], channels=self.head_dim).astype(np.float32)
         values = quantized * self.scales[kind].astype(np.float32)[None, :, :]
-        return values.astype(dtype)
+        return round_to_bfloat16(values)
 
 
 def _round_away_from_zero(values: np.ndarray) -> np.ndarray:
@@ -97,7 +114,6 @@ class DGKVReferenceLayerCache:
         request_slots: int,
         max_groups: int,
         max_model_len: int,
-        keep_f16_shadow: bool = False,
     ) -> None:
         geometry.validate()
         if min(num_blocks, block_size, request_slots, max_groups, max_model_len) <= 0:
@@ -123,20 +139,6 @@ class DGKVReferenceLayerCache:
             dtype=np.float16,
         )
         self._scale_written = np.zeros((request_slots, max_groups), dtype=np.bool_)
-        self.f16_shadow = (
-            np.zeros(
-                (
-                    2,
-                    request_slots,
-                    max_model_len,
-                    geometry.num_kv_heads,
-                    geometry.head_dim,
-                ),
-                dtype=np.float16,
-            )
-            if keep_f16_shadow
-            else None
-        )
 
     def write_group(
         self,
@@ -169,11 +171,6 @@ class DGKVReferenceLayerCache:
             self.payload[:, physical_block, block_offset] = quantized.payload[:, local_token]
         self.scales[:, slot, group_id] = quantized.scales
         self._scale_written[slot, group_id] = True
-        if self.f16_shadow is not None:
-            start = int(metadata.group_start[slot, group_id])
-            stop = start + expected_length
-            self.f16_shadow[0, slot, start:stop] = np.asarray(k_pre_rope, dtype=np.float16)
-            self.f16_shadow[1, slot, start:stop] = np.asarray(value, dtype=np.float16)
         metadata.record_layer_write(slot, group_id, self.geometry.layer_index)
 
     def _read_group(
@@ -211,11 +208,11 @@ class DGKVReferenceLayerCache:
         scales = self.scales[:, slot, group_id]
         k_quantized = unpack_int4(packed[0], channels=self.geometry.head_dim).astype(np.float32)
         v_quantized = unpack_int4(packed[1], channels=self.geometry.head_dim).astype(np.float32)
-        k = (k_quantized * scales[0].astype(np.float32)[None, :, :]).astype(np.float16)
-        v = (v_quantized * scales[1].astype(np.float32)[None, :, :]).astype(np.float16)
+        k = round_to_bfloat16(k_quantized * scales[0].astype(np.float32)[None, :, :])
+        v = round_to_bfloat16(v_quantized * scales[1].astype(np.float32)[None, :, :])
         return k, v, original_positions, packed.nbytes, scales.nbytes
 
-    def materialize_committed_f16(
+    def materialize_committed_dense(
         self,
         *,
         slot: int,
@@ -223,7 +220,11 @@ class DGKVReferenceLayerCache:
         metadata: DGKVRequestMetadata,
         telemetry: INT4Telemetry,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Dequantize the complete committed prefix to contiguous F16 tensors."""
+        """Dequantize the complete committed prefix to contiguous bf16 tensors.
+
+        Values are returned as float32 arrays holding bf16-representable values
+        and are counted at two bytes per element, as the GPU buffers are.
+        """
         groups = metadata.committed_group_ids(slot)
         if not groups:
             raise ReferenceRuntimeError("the request has no committed groups")
@@ -242,12 +243,7 @@ class DGKVReferenceLayerCache:
             positions.append(group_positions)
         k_all = np.concatenate(k_parts, axis=0)
         v_all = np.concatenate(v_parts, axis=0)
-        telemetry.record_whole_cache_materialization(k_all.nbytes + v_all.nbytes)
-        if self.f16_shadow is not None:
-            committed_tokens = metadata.committed_token_count(slot)
-            telemetry.f16_shadow_bytes = int(
-                self.f16_shadow[:, slot, :committed_tokens].nbytes
-            )
+        telemetry.record_whole_cache_materialization((k_all.size + v_all.size) * 2)
         return k_all, v_all, np.concatenate(positions, axis=0)
 
 
@@ -400,14 +396,14 @@ def full_dequant_prefix_attention(
     scale: float = 1.0,
     logits_soft_cap: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Materialize every committed K/V token in F16 before attention."""
-    k_pre, value, key_positions = cache.materialize_committed_f16(
+    """Materialize every committed K/V token in bf16 before attention."""
+    k_pre, value, key_positions = cache.materialize_committed_dense(
         slot=slot,
         block_table=block_table,
         metadata=metadata,
         telemetry=telemetry,
     )
-    key_post = apply_neox_rope(k_pre, key_positions, cos_sin_cache).astype(np.float16)
+    key_post = round_to_bfloat16(apply_neox_rope(k_pre, key_positions, cos_sin_cache))
     return _attention(
         query_post_rope,
         key_post,
@@ -434,7 +430,7 @@ def direct_packed_prefix_attention(
     scale: float = 1.0,
     logits_soft_cap: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Read one packed group at a time without creating a whole-cache F16 tensor."""
+    """Read one packed group at a time without creating a whole-cache dense tensor."""
     merged_output: np.ndarray | None = None
     merged_lse: np.ndarray | None = None
     for group_id in metadata.committed_group_ids(slot):
@@ -445,7 +441,7 @@ def direct_packed_prefix_attention(
             metadata=metadata,
         )
         telemetry.record_packed_read(payload_bytes, scale_bytes)
-        key_post = apply_neox_rope(k_pre, key_positions, cos_sin_cache).astype(np.float16)
+        key_post = round_to_bfloat16(apply_neox_rope(k_pre, key_positions, cos_sin_cache))
         group_output, group_lse = _attention(
             query_post_rope,
             key_post,

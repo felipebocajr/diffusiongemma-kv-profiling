@@ -25,7 +25,7 @@ class INT4Telemetry:
 
     def record_whole_cache_materialization(self, byte_count: int) -> None:
         if byte_count <= 0:
-            raise TelemetryContractError("materialized F16 byte count must be positive")
+            raise TelemetryContractError("materialized dense byte count must be positive")
         self.whole_cache_f16_materializations += 1
         self.whole_cache_f16_bytes += byte_count
 
@@ -40,14 +40,14 @@ class INT4Telemetry:
 
     def assert_mode_contract(self, mode: str) -> None:
         if mode == CACHE_MODE_VALIDATE:
-            if self.whole_cache_f16_materializations <= 0:
+            if self.whole_cache_f16_materializations <= 0 or self.whole_cache_f16_bytes <= 0:
                 raise TelemetryContractError(
-                    "validation mode must record complete committed-cache F16 materialization"
+                    "validation mode must record complete committed-cache dense materialization"
                 )
-            if self.whole_cache_f16_bytes <= 0 or self.f16_shadow_bytes <= 0:
-                raise TelemetryContractError(
-                    "validation mode must record both materialized and shadow F16 bytes"
-                )
+            # The validation path keeps no copy of the original K/V: readers
+            # are compared with each other in-engine instead.
+            if self.f16_shadow_bytes != 0:
+                raise TelemetryContractError("validation mode must not allocate an F16 shadow")
             return
         if mode != CACHE_MODE_DIRECT:
             raise TelemetryContractError(f"unsupported INT4 telemetry mode: {mode}")

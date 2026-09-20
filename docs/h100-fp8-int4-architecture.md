@@ -1,8 +1,8 @@
 # H100/FP8 persistent KV-cache architecture
 
 This document defines the data path that will be measured for
-`KV_F16` and `INT4_CANVAS256`, plus the separate
-`INT4_DEQUANT_F16_VALIDATE` numerical-validation run. The FP8 model artifact is
+`KV_BF16` and `INT4_CANVAS256`, plus the separate
+`INT4_DEQUANT_BF16_VALIDATE` numerical-validation run. The FP8 model artifact is
 independent from the persistent KV-cache format: model weights and linear-layer
 activations use the pinned compressed-tensors artifact, while K/V storage is
 selected by the cache mode.
@@ -67,14 +67,20 @@ flowchart LR
     F --> R
     R --> A[FA4 attention]
     F --> A
-    SH[Validation-only original F16 shadow] --> E[K/V and attention error report]
-    F --> E
+    D2[Packed direct reader on the same inputs] --> E[Reader-parity report]
     A --> E
 ```
 
-`INT4_DEQUANT_F16_VALIDATE` records complete committed-cache F16
-materialization and the validation-only original F16 shadow. Its latency and
-throughput are never included in the formal performance comparison.
+`INT4_DEQUANT_BF16_VALIDATE` records complete committed-cache dense
+materialization. It keeps no copy of the original K/V: instead it runs the
+packed direct reader beside its own materialized reference at every forward and
+layer, and compares attention outputs, LSE, and its current-token RoPE against
+vLLM's own rotation of the same K, writing `reader_parity_attempt_NN.jsonl`.
+That is the numerical gate for the direct reader; the end-to-end token traces
+of the two modes are recorded but never compared as a gate, because the two
+readers accumulate in different orders and one flipped sampling decision
+changes every later canvas. Its latency and throughput are never included in
+the formal performance comparison.
 
 During engine construction, pinned vLLM's memory profiler invokes the model
 with `skip_attn=True` and no attention metadata. The DGKV backend handles only
@@ -169,18 +175,18 @@ flowchart TD
     RA --> PF[Preflight: H100 sm90, image digest, source commit, exact config and offline inputs]
     DS --> PF
     PF --> KU[Compile/load Triton kernels and run GPU unit cases]
-    KU --> VD[INT4_DEQUANT_F16_VALIDATE]
+    KU --> VD[INT4_DEQUANT_BF16_VALIDATE]
     VD --> DP[Direct packed-attention parity gate]
     DP --> MM[Eight processes: F16 and INT4 capacity at 1K, 16K, 64K, 128K]
-    MM --> WF[Excluded KV_F16 warmup]
+    MM --> WF[Excluded KV_BF16 warmup]
     WF --> WI[Excluded INT4_CANVAS256 warmup]
-    WI --> T1[Independent timed process: KV_F16]
+    WI --> T1[Independent timed process: KV_BF16]
     T1 --> T2[INT4_CANVAS256]
     T2 --> T3[INT4_CANVAS256]
-    T3 --> T4[KV_F16]
-    T4 --> T5[KV_F16]
+    T3 --> T4[KV_BF16]
+    T4 --> T5[KV_BF16]
     T5 --> T6[INT4_CANVAS256]
-    T6 --> PF16[Separate CUDA-event profile: KV_F16]
+    T6 --> PF16[Separate CUDA-event profile: KV_BF16]
     PF16 --> PI4[Separate CUDA-event profile: INT4_CANVAS256]
     PI4 --> PR[CPU-only profile report: CSVs and plots]
     PR --> GF[Full GSM8K test: one process per mode]
@@ -206,7 +212,7 @@ DGKV_INPUT_STAGING_AUTHORIZED=1 \
     --persistent-root /workspace/dgkv-data
 ```
 
-`KV_F16`, `INT4_DEQUANT_F16_VALIDATE`, and `INT4_CANVAS256` all use eager
+`KV_BF16`, `INT4_DEQUANT_BF16_VALIDATE`, and `INT4_CANVAS256` all use eager
 execution in this formal experiment. The direct reader consumes GPU-resident
 `dgkv_committed_tokens`; it has no CPU commit-state mirror. A fresh artifact
 root uses schema-v2 and records image digest, source commit, config hash, plan

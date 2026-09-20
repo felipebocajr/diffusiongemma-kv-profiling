@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 from collections.abc import Mapping
 from dataclasses import asdict
 from hashlib import sha256
@@ -20,8 +21,11 @@ from typing import Any
 from dgkv.capture_io import atomic_write_json, atomic_write_text, sha256_file
 from dgkv.int4_runtime.config import H100INT4Config, load_h100_int4_config
 from dgkv.v1_test_benchmark import (
+    MIN_VOLUME_FREE_BYTES,
     MODEL_STAGE_MANIFEST,
     V1TestBenchmarkError,
+    _is_safe_hf_snapshot_file,
+    _snapshot_relative_path,
     load_v1_test_config,
     validate_offline_model_stage,
 )
@@ -658,20 +662,114 @@ def _validate_inputs_manifest(
     return {"path": str(path), "sha256": sha256_file(path), "payload": manifest}
 
 
+def model_stage_fingerprint(root: Path, v1_config: Any) -> dict[str, Any]:
+    """Return size and modification time of every staged model file.
+
+    The full SHA-256 of the ~27 GB model runs once in stage 00 and again in
+    the aggregate seal.  Every stage in between compares this stat-only
+    fingerprint, which catches any rewrite of the staged files without paying
+    one or two complete re-hashes per stage.
+    """
+    hf_home = root / "hf"
+    manifest_path = hf_home / MODEL_STAGE_MANIFEST
+    manifest = _load_json_mapping(manifest_path, "model-stage manifest")
+    snapshot = hf_home / _snapshot_relative_path(v1_config)
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise InputStageError("model-stage manifest.files must be a non-empty list")
+    stats: list[dict[str, Any]] = []
+    for entry in files:
+        if not isinstance(entry, Mapping):
+            raise InputStageError("model-stage manifest contains a non-object file entry")
+        relative = Path(str(entry.get("path", "")))
+        if not _is_safe_hf_snapshot_file(snapshot, relative):
+            raise InputStageError("offline model-stage file is missing or escapes its snapshot")
+        status = (snapshot / relative).stat()
+        if status.st_size != int(entry.get("size_bytes", -1)):
+            raise InputStageError(f"offline model-stage size mismatch: {relative}")
+        stats.append(
+            {
+                "path": str(relative),
+                "size_bytes": int(status.st_size),
+                "mtime_ns": int(status.st_mtime_ns),
+            }
+        )
+    return {
+        "stage_manifest_sha256": sha256_file(manifest_path),
+        "files": sorted(stats, key=lambda item: item["path"]),
+    }
+
+
+def _fingerprinted_model_stage(
+    root: Path,
+    v1_config: Any,
+    expected_fingerprint: Mapping[str, Any],
+) -> dict[str, Any]:
+    fingerprint = model_stage_fingerprint(root, v1_config)
+    if fingerprint != dict(expected_fingerprint):
+        raise InputStageError(
+            "staged model files changed since stage 00 hashed them (size, mtime, or manifest)"
+        )
+    hf_home = root / "hf"
+    free_bytes = shutil.disk_usage(root).free
+    if free_bytes < MIN_VOLUME_FREE_BYTES:
+        raise InputStageError("persistent volume has less than 25 GiB free after model staging")
+    manifest_path = hf_home / MODEL_STAGE_MANIFEST
+    return {
+        "persistent_root": str(root),
+        "hf_home": str(hf_home),
+        "stage_manifest": str(manifest_path),
+        "stage_manifest_sha256": fingerprint["stage_manifest_sha256"],
+        "snapshot": str(hf_home / _snapshot_relative_path(v1_config)),
+        "model_bytes": sum(int(item["size_bytes"]) for item in fingerprint["files"]),
+        "free_bytes": free_bytes,
+        "content_verified": False,
+        "fingerprint": fingerprint,
+    }
+
+
+def offline_model_stage_summary(config: H100INT4Config) -> dict[str, Any]:
+    """Describe the staged model for engine provenance without hashing it.
+
+    Callers run after ``_validate_data_stage_snapshot`` proved the model files
+    still match stage 00, so this only re-reads the manifest and file sizes.
+    """
+    root = _runtime_root()
+    _runtime_hf_home(root)
+    v1_config = _validate_model_alignment(config)
+    fingerprint = model_stage_fingerprint(root, v1_config)
+    return _fingerprinted_model_stage(root, v1_config, fingerprint)
+
+
 def validate_offline_h100_inputs(
     config: H100INT4Config,
     output_root: Path,
+    *,
+    model_fingerprint: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate every H100 input while network access is explicitly disabled."""
+    """Validate every H100 input while network access is explicitly disabled.
+
+    Without ``model_fingerprint`` the model is fully hashed and a fingerprint
+    is returned for later stages; with one, the model is checked by stat only.
+    Locks and manifests are always fully hashed; they are small.
+    """
     if os.environ.get("HF_HUB_OFFLINE") != "1" or os.environ.get("TRANSFORMERS_OFFLINE") != "1":
         raise InputStageError("HF_HUB_OFFLINE and TRANSFORMERS_OFFLINE must both be 1")
     root = _runtime_root()
     _runtime_hf_home(root)
     v1_config = _validate_model_alignment(config)
-    try:
-        model = validate_offline_model_stage(Path(output_root), v1_config)
-    except V1TestBenchmarkError as error:
-        raise InputStageError(str(error)) from error
+    if model_fingerprint is None:
+        try:
+            model = validate_offline_model_stage(Path(output_root), v1_config)
+        except V1TestBenchmarkError as error:
+            raise InputStageError(str(error)) from error
+        model = {
+            **model,
+            "content_verified": True,
+            "fingerprint": model_stage_fingerprint(root, v1_config),
+        }
+    else:
+        model = _fingerprinted_model_stage(root, v1_config, model_fingerprint)
     gsm8k = validate_gsm8k_lock(root, config)
     humaneval = validate_humaneval_lock(root, config)
     inputs = _validate_inputs_manifest(root, config, gsm8k, humaneval)

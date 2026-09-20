@@ -84,7 +84,7 @@ def test_failure_report_is_hash_bound_and_inspectable(tmp_path: Path) -> None:
     report = build_failure_report(
         process_id=process_id,
         stage="numerical",
-        mode="INT4_DEQUANT_F16_VALIDATE",
+        mode="INT4_DEQUANT_BF16_VALIDATE",
         attempt=1,
         phase="worker_exit",
         log_path=log,
@@ -100,7 +100,7 @@ def test_failure_report_is_hash_bound_and_inspectable(tmp_path: Path) -> None:
             process_id: {
                 "status": "failed",
                 "stage": "numerical",
-                "mode": "INT4_DEQUANT_F16_VALIDATE",
+                "mode": "INT4_DEQUANT_BF16_VALIDATE",
                 "failures": [
                     {
                         "attempt": 1,
@@ -162,7 +162,7 @@ def test_failure_inspection_rejects_a_legacy_log_escaping_through_parent_symlink
                 process_id: {
                     "status": "running",
                     "stage": "numerical",
-                    "mode": "INT4_DEQUANT_F16_VALIDATE",
+                    "mode": "INT4_DEQUANT_BF16_VALIDATE",
                 }
             }
         },
@@ -176,7 +176,7 @@ def test_orchestrator_persists_failed_attempt_and_actionable_summary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    spec = ProcessSpec("03-numerical-validation", "numerical", "INT4_DEQUANT_F16_VALIDATE")
+    spec = ProcessSpec("03-numerical-validation", "numerical", "INT4_DEQUANT_BF16_VALIDATE")
     plan = (spec,)
     plan_sha = _plan_sha256(plan)
     config_sha = sha256_file(CONFIG)
@@ -228,7 +228,7 @@ def test_failed_attempt_quarantines_its_result_so_resume_is_not_dead_ended(
     place made the artifact root permanently unresumable.  The file is retained
     under ``failures/`` instead: evidence preserved, stage re-runnable.
     """
-    spec = ProcessSpec("03-numerical-validation", "numerical", "INT4_DEQUANT_F16_VALIDATE")
+    spec = ProcessSpec("03-numerical-validation", "numerical", "INT4_DEQUANT_BF16_VALIDATE")
     plan = (spec,)
     plan_sha = _plan_sha256(plan)
     config_sha = sha256_file(CONFIG)
@@ -275,7 +275,7 @@ def test_launch_failure_without_a_result_records_no_quarantine(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    spec = ProcessSpec("03-numerical-validation", "numerical", "INT4_DEQUANT_F16_VALIDATE")
+    spec = ProcessSpec("03-numerical-validation", "numerical", "INT4_DEQUANT_BF16_VALIDATE")
     plan = (spec,)
     plan_sha = _plan_sha256(plan)
     config_sha = sha256_file(CONFIG)

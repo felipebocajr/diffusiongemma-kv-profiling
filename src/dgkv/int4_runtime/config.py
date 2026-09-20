@@ -9,8 +9,8 @@ from typing import Any
 import yaml
 
 from dgkv.int4_runtime.layout import (
+    CACHE_MODE_BF16,
     CACHE_MODE_DIRECT,
-    CACHE_MODE_F16,
     CACHE_MODE_VALIDATE,
 )
 from dgkv.v1_test_benchmark import (
@@ -33,11 +33,11 @@ GSM8K_REVISION = "a8402b897b382048aed4a75738da3c83e908a7f9"
 HUMANEVAL_REPOSITORY = "openai/openai_humaneval"
 HUMANEVAL_REVISION = "7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544"
 THROUGHPUT_PROCESS_ORDER = (
-    CACHE_MODE_F16,
+    CACHE_MODE_BF16,
     CACHE_MODE_DIRECT,
     CACHE_MODE_DIRECT,
-    CACHE_MODE_F16,
-    CACHE_MODE_F16,
+    CACHE_MODE_BF16,
+    CACHE_MODE_BF16,
     CACHE_MODE_DIRECT,
 )
 
@@ -121,7 +121,7 @@ class H100INT4Config:
                 "backend": self.int4_backend if direct_or_validation else "FLASH_ATTN",
                 "flash_attn_version": 4,
             },
-            "kv_cache_dtype": self.int4_cache_dtype if direct_or_validation else "float16",
+            "kv_cache_dtype": self.int4_cache_dtype if direct_or_validation else "bfloat16",
             "diffusion_config": {
                 "canvas_length": self.canvas_length,
                 "max_denoising_steps": self.max_denoising_steps,
@@ -139,7 +139,7 @@ class H100INT4Config:
                 },
             },
         }
-        # The formal F16/INT4 comparison must use one graph policy.  The
+        # The formal BF16/INT4 comparison must use one graph policy.  The
         # packed runtime cannot be CUDA-graph captured, so force all three
         # modes eagerly instead of attributing graph replay to the cache type.
         kwargs["enforce_eager"] = True
@@ -192,7 +192,7 @@ def load_h100_int4_config(path: Path) -> H100INT4Config:
         (runtime.get("max_num_batched_tokens"), 5120, "runtime.max_num_batched_tokens"),
         (runtime.get("max_model_len"), 5120, "runtime.max_model_len"),
         (runtime.get("block_size"), 16, "runtime.block_size"),
-        (runtime.get("model_dtype"), "float16", "runtime.model_dtype"),
+        (runtime.get("model_dtype"), "bfloat16", "runtime.model_dtype"),
         (runtime.get("cpu_offload_gb"), 0, "runtime.cpu_offload_gb"),
         (runtime.get("enable_prefix_caching"), False, "runtime.enable_prefix_caching"),
         (runtime.get("enable_chunked_prefill"), False, "runtime.enable_chunked_prefill"),
@@ -264,7 +264,7 @@ def load_h100_int4_config(path: Path) -> H100INT4Config:
     if utilization != 0.85:
         raise INT4ConfigError("runtime.gpu_memory_utilization must be 0.85")
     formal_modes = tuple(str(mode) for mode in cache.get("formal_comparison_modes", ()))
-    _exact(formal_modes, (CACHE_MODE_F16, CACHE_MODE_DIRECT), "cache.formal_comparison_modes")
+    _exact(formal_modes, (CACHE_MODE_BF16, CACHE_MODE_DIRECT), "cache.formal_comparison_modes")
     _exact(cache.get("validation_mode"), CACHE_MODE_VALIDATE, "cache.validation_mode")
     order = tuple(str(mode) for mode in measurement.get("throughput_process_order", ()))
     _exact(order, THROUGHPUT_PROCESS_ORDER, "measurement.throughput_process_order")

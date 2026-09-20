@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from dgkv.int4_runtime.experiment import DEFAULT_CONFIG, build_parser, build_process_plan
-from dgkv.int4_runtime.layout import CACHE_MODE_DIRECT, CACHE_MODE_F16
+from dgkv.int4_runtime.layout import CACHE_MODE_BF16, CACHE_MODE_DIRECT
 
 ROOT = Path(__file__).parents[1]
 CONFIG = ROOT / "configs" / "h100_fp8_int4.yaml"
@@ -24,31 +24,31 @@ def test_complete_plan_has_isolated_memory_throughput_profile_and_quality_proces
     assert {(item.capacity, item.mode) for item in memory} == {
         (capacity, mode)
         for capacity in (1024, 16384, 65536, 131072)
-        for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT)
+        for mode in (CACHE_MODE_BF16, CACHE_MODE_DIRECT)
     }
     assert [item.mode for item in throughput] == [
-        CACHE_MODE_F16,
+        CACHE_MODE_BF16,
         CACHE_MODE_DIRECT,
         CACHE_MODE_DIRECT,
-        CACHE_MODE_F16,
-        CACHE_MODE_F16,
+        CACHE_MODE_BF16,
+        CACHE_MODE_BF16,
         CACHE_MODE_DIRECT,
     ]
     assert len({item.process_id for item in throughput}) == 6
-    assert {item.mode for item in profiles} == {CACHE_MODE_F16, CACHE_MODE_DIRECT}
+    assert {item.mode for item in profiles} == {CACHE_MODE_BF16, CACHE_MODE_DIRECT}
     assert all(item.profile_cuda for item in profiles)
     assert len(profile_reports) == 1
     assert profile_reports[0].depends_on == tuple(item.process_id for item in profiles)
-    assert {item.mode for item in quality} == {CACHE_MODE_F16, CACHE_MODE_DIRECT}
+    assert {item.mode for item in quality} == {CACHE_MODE_BF16, CACHE_MODE_DIRECT}
     assert len(quality) == 4
     assert {item.benchmark for item in quality} == {"gsm8k", "humaneval"}
     assert [item.process_id for item in quality] == [
-        "24-quality-gsm8k-kv_f16",
-        "25-quality-gsm8k-int4_canvas256",
-        "26-quality-humaneval-kv_f16",
-        "27-quality-humaneval-int4_canvas256",
+        "25-quality-gsm8k-kv_bf16",
+        "26-quality-gsm8k-int4_canvas256",
+        "27-quality-humaneval-kv_bf16",
+        "28-quality-humaneval-int4_canvas256",
     ]
-    assert len(plan) == 29
+    assert len(plan) == 30
 
 
 def test_plan_never_contains_a_runpod_lifecycle_stage() -> None:

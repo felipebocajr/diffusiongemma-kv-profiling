@@ -26,13 +26,13 @@ runtime:
   max_model_len: 5120
   block_size: 16
   gpu_memory_utilization: 0.85
-  model_dtype: float16
+  model_dtype: bfloat16
   cpu_offload_gb: 0
   enable_prefix_caching: false
   enable_chunked_prefill: false
   allow_preemption: false
   enforce_eager: true
-  # The formal F16/INT4 comparison uses the same eager policy.  CUDA Graph
+  # The formal BF16/INT4 comparison uses the same eager policy.  CUDA Graph
   # experiments are separate operational measurements, never mixed here.
   denoise_cuda_graph_replay: false
 
@@ -51,9 +51,9 @@ attention:
 
 cache:
   formal_comparison_modes:
-    - KV_F16
+    - KV_BF16
     - INT4_CANVAS256
-  validation_mode: INT4_DEQUANT_F16_VALIDATE
+  validation_mode: INT4_DEQUANT_BF16_VALIDATE
   group_size: 256
   quantized_min: -7
   quantized_max: 7
@@ -116,7 +116,9 @@ humaneval:
 
 validation:
   payload_and_scales_match_python_reference: bit_identical
-  dequant_rtol: 0.001
+  # One bf16 ulp is 2^-8 relative (up to 2^-7 at a binade's low end); the
+  # GPU may fuse the RoPE multiply-add before rounding, so allow one ulp.
+  dequant_rtol: 0.008
   dequant_atol: 0.001
   direct_attention_rtol: 0.02
   direct_attention_atol: 0.02
@@ -134,14 +136,14 @@ measurement:
     - 65536
     - 131072
   excluded_warmups:
-    - KV_F16
+    - KV_BF16
     - INT4_CANVAS256
   throughput_process_order:
-    - KV_F16
+    - KV_BF16
     - INT4_CANVAS256
     - INT4_CANVAS256
-    - KV_F16
-    - KV_F16
+    - KV_BF16
+    - KV_BF16
     - INT4_CANVAS256
 
 image:

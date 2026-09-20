@@ -28,7 +28,7 @@ def test_direct_backend_has_no_sdpa_or_alternate_cache_reader() -> None:
     assert 'return "DGKV_INT4_CANVAS256"' not in source
     assert "forward_includes_kv_cache_update: bool = True" in source
     assert "direct_prefix_attention(" in source
-    assert "materialize_prefix_f16(" in source
+    assert "materialize_prefix_dense(" in source
     assert "current_output = torch.empty_like(query)" in source
     assert re.search(
         r"merge_attn_states\(\s*output_view,\s*prefix_output,\s*prefix_lse,\s*current_output,",
@@ -90,7 +90,7 @@ def test_backend_resolves_triton_kernels_only_after_gpu_availability_checks() ->
 
     assert "dgkv.int4_runtime.triton_kernels" not in top_level_modules
     constructor = source.split("    def __init__(\n", maxsplit=1)[1].split(
-        "    def _ensure_validation_shadow", maxsplit=1
+        "    def _fail_attention", maxsplit=1
     )[0]
     assert "if not current_platform.is_cuda():" in constructor
     assert "from dgkv.int4_runtime.triton_kernels import (" in constructor
@@ -101,7 +101,7 @@ def test_backend_resolves_triton_kernels_only_after_gpu_availability_checks() ->
         "apply_current_rope",
         "begin_causal_groups",
         "direct_prefix_attention",
-        "materialize_prefix_f16",
+        "materialize_prefix_dense",
         "quantize_store_groups",
     ):
         assert f"self.{entrypoint} = {entrypoint}" in constructor
@@ -168,7 +168,7 @@ def test_direct_reader_uses_only_gpu_committed_prefix_state() -> None:
         line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")
     )
 
-    assert "prefix_len = layer.dgkv_committed_tokens[slot]" in backend
+    assert "committed_len = layer.dgkv_committed_tokens[slot]" in backend
     assert "_dgkv_committed_tokens_cpu" not in backend
     assert "_dgkv_committed_tokens_cpu" not in added_lines
     assert ".cpu().numpy()" not in added_lines
@@ -205,12 +205,61 @@ def test_triton_kernels_avoid_missing_tl_any() -> None:
     assert "COUNTER_DENOISER_PERSISTENT_WRITES" in source
 
 
-def test_materialize_kernel_casts_to_f16_before_rope() -> None:
+def test_dequantized_values_round_to_the_activation_dtype_before_rope() -> None:
+    """Both readers round dequantized K/V to the bf16 activation dtype first.
+
+    The rounding target is taken from the output buffer, so the materialized
+    reference and the direct reader see identical K/V before RoPE.
+    """
     source = KERNELS.read_text(encoding="utf-8")
 
-    assert "k = (signed_k.to(tl.float32) * scale_k).to(tl.float16).to(tl.float32)" in source
-    assert "v = (signed_v.to(tl.float32) * scale_v).to(tl.float16).to(tl.float32)" in source
-    assert "paired = (signed_pair.to(tl.float32) * pair_scale).to(tl.float16).to(tl.float32)" in source
+    assert "activation = key_output_ptr.dtype.element_ty" in source
+    assert "activation = output_ptr.dtype.element_ty" in source
+    assert "k = (signed_k.to(tl.float32) * scale_k).to(activation).to(tl.float32)" in source
+    assert "v = (signed_v.to(tl.float32) * scale_v).to(activation).to(tl.float32)" in source
+    assert "paired = (signed_pair.to(tl.float32) * pair_scale).to(activation).to(tl.float32)" in source
+    assert "key_value = (signed_k.to(tl.float32) * scale_k).to(activation).to(tl.float32)" in source
+    assert ".to(tl.float16).to(tl.float32)" not in source
+
+
+def test_backend_contract_is_bfloat16_with_f16_scales() -> None:
+    backend = BACKEND.read_text(encoding="utf-8")
+    kernels = KERNELS.read_text(encoding="utf-8")
+
+    assert "_ACTIVATION_DTYPE = torch.bfloat16" in backend
+    assert "torch.float16" not in backend
+    assert "scale0_f16 = (tl.max(tl.abs(x0), axis=0) / 7.0).to(tl.float16)" in kernels
+    assert "MAX_SCALED_MAGNITUDE = tl.constexpr(7.0 * 65504.0)" in kernels
+    assert "shadow" not in kernels
+
+
+def test_validation_prefix_comes_from_the_gpu_commit_count() -> None:
+    """The scheduler bound is optimistic under async spec decoding.
+
+    Sizing the materialization from ``prefix_len_cpu`` read one canvas of
+    uncommitted positions, invalidated the request, and fed uninitialized K/V
+    to FlashAttention: the stage-03 failure of both 2026-09-19 proving runs.
+    """
+    backend = BACKEND.read_text(encoding="utf-8")
+    validation = backend.split("    def _validation_prefix_len(", maxsplit=1)[1].split(
+        "    def _rope_parity(", maxsplit=1
+    )[0]
+
+    assert "committed = int(layer.dgkv_committed_tokens[slot].item())" in validation
+    assert "validation_prefix_length(committed, metadata.prefix_len_cpu)" in validation
+    assert "metadata.prefix_len_cpu *" not in validation
+    assert "max_seqlen_k=prefix_len," in validation
+    assert "prefix_len=prefix_len," in validation
+
+
+def test_validation_mode_checks_both_readers_and_rope_every_forward() -> None:
+    backend = BACKEND.read_text(encoding="utf-8")
+    forward = backend.split("    def forward(\n", maxsplit=1)[1]
+
+    assert "parity.update(self._rope_parity(layer, current_key, count))" in forward
+    assert "self._reader_parity(" in forward
+    assert "self._write_parity(" in forward
+    assert 'getattr(layer, "dgkv_rope_reference", None)' in backend
 
 
 @pytest.mark.parametrize("query_len", [1, 17, 256])

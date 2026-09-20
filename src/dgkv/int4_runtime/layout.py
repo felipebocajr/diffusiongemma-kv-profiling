@@ -6,9 +6,17 @@ from dataclasses import dataclass
 
 from dgkv.constants import QUANT_GROUP_SIZE
 
-CACHE_MODE_F16 = "KV_F16"
-CACHE_MODE_VALIDATE = "INT4_DEQUANT_F16_VALIDATE"
+CACHE_MODE_BF16 = "KV_BF16"
+CACHE_MODE_VALIDATE = "INT4_DEQUANT_BF16_VALIDATE"
 CACHE_MODE_DIRECT = "INT4_CANVAS256"
+
+# Validation-only evidence channel between the in-engine backend and the
+# worker: per layer and forward, the direct packed reader runs beside the
+# materialized reference, and the current-token RoPE is compared with
+# vLLM's own rotation of the same K.
+READER_PARITY_PATH_ENV = "DGKV_READER_PARITY_PATH"
+READER_PARITY_ATOL_ENV = "DGKV_READER_PARITY_ATOL"
+READER_PARITY_RTOL_ENV = "DGKV_READER_PARITY_RTOL"
 
 NUM_TEXT_LAYERS = 30
 GLOBAL_LAYER_INDICES = frozenset({5, 11, 17, 23, 29})
@@ -214,12 +222,12 @@ def cache_capacity_bytes(
     }
 
 
-def f16_cache_capacity_bytes(
+def dense_cache_capacity_bytes(
     token_capacity: int,
     *,
     block_size: int = 16,
 ) -> dict[str, int]:
-    """Return bytes in the paged F16 K/V allocation for all 30 layers."""
+    """Return bytes in the paged BF16 K/V allocation for all 30 layers."""
     if token_capacity <= 0 or block_size <= 0:
         raise LayoutError("capacity arguments must be positive")
     num_blocks = (token_capacity + block_size - 1) // block_size
@@ -234,7 +242,7 @@ def f16_cache_capacity_bytes(
             * geometry.head_dim
             * 2
         )
-    return {"payload_f16_bytes": payload, "total_bytes": payload}
+    return {"payload_bf16_bytes": payload, "total_bytes": payload}
 
 
 def validation_prefix_window(sliding_window: int | None, query_len: int) -> list[int]:
@@ -258,3 +266,22 @@ def validation_prefix_window(sliding_window: int | None, query_len: int) -> list
     # reach the last prefix key; ``sliding_window - 1 >= query_len - 1`` does.
     return [left, sliding_window - 1]
 
+
+
+def validation_prefix_length(committed_tokens: int, scheduler_upper_bound: int) -> int:
+    """Return the committed prefix the validation reader must materialize.
+
+    vLLM's ``seq_lens_cpu_upper_bound`` is optimistic for async spec-decode
+    rows: it assumes every in-flight draft was accepted.  DiffusionGemma
+    schedules each canvas as drafts, so while a canvas is denoised the CPU
+    bound runs one canvas ahead of what the causal writer committed.  Sizing
+    the materialization from it read uncommitted positions, invalidated the
+    request, and fed uninitialized K/V to attention.  The GPU commit count is
+    the only exact length; the CPU bound may only confirm it.
+    """
+    if committed_tokens < 0 or committed_tokens > scheduler_upper_bound:
+        raise LayoutError(
+            f"committed prefix {committed_tokens} is outside the scheduler bound "
+            f"[0, {scheduler_upper_bound}]"
+        )
+    return committed_tokens

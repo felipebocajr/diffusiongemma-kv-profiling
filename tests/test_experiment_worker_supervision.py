@@ -128,8 +128,12 @@ def test_exited_worker_does_not_leave_its_children_running(
         except ProcessLookupError:
             break
         # A killed child stays a zombie until init reaps it; that is not alive.
-        stat = Path(f"/proc/{child_pid}/stat")
-        if stat.exists() and stat.read_text().split(") ", 1)[1].startswith("Z"):
+        # It may also be reaped between the checks, which ends the wait too.
+        try:
+            state = Path(f"/proc/{child_pid}/stat").read_text().split(") ", 1)[1]
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        if state.startswith("Z"):
             break
         time.sleep(0.05)
     else:

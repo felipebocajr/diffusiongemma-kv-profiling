@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from dgkv.int4_runtime.layout import CACHE_MODE_DIRECT, CACHE_MODE_F16
+from dgkv.int4_runtime.layout import CACHE_MODE_BF16, CACHE_MODE_DIRECT
 
 PROFILE_PHASES = ("prefill", "denoise", "causal_append")
 RAW_COMPONENTS = frozenset(
@@ -59,7 +59,7 @@ def build_profile_tables(
     telemetry: Mapping[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Validate one request and return legacy, step, and component rows."""
-    if mode not in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
+    if mode not in (CACHE_MODE_BF16, CACHE_MODE_DIRECT):
         raise ProfileReportError(f"unsupported profile mode: {mode}")
     if telemetry.get("schema_version") != 2:
         raise ProfileReportError("diagnostic profile requires telemetry schema 2")
@@ -164,8 +164,8 @@ def build_profile_tables(
         component = raw.get("component")
         if component not in RAW_COMPONENTS:
             raise ProfileReportError(f"unknown profile component: {component!r}")
-        if mode == CACHE_MODE_F16 and component in INT4_DETAIL_COMPONENTS:
-            raise ProfileReportError("KV_F16 telemetry contains an INT4-only component")
+        if mode == CACHE_MODE_BF16 and component in INT4_DETAIL_COMPONENTS:
+            raise ProfileReportError("KV_BF16 telemetry contains an INT4-only component")
         seconds = _nonnegative(
             raw.get("cuda_seconds"), f"component {record_index}.cuda_seconds"
         )
@@ -282,7 +282,7 @@ def write_profile_plots(
                     int(row["prefix_tokens_before"]),
                 )
             ].append(float(row["cuda_ms"]))
-    for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
+    for mode in (CACHE_MODE_BF16, CACHE_MODE_DIRECT):
         components = sorted(
             component
             for bucket_mode, component, _ in denoise
@@ -330,7 +330,7 @@ def write_profile_plots(
     phase_totals: dict[tuple[str, str], float] = defaultdict(float)
     for row in step_rows:
         phase_totals[(str(row["mode"]), str(row["phase"]))] += float(row["cuda_ms"])
-    modes = [CACHE_MODE_F16, CACHE_MODE_DIRECT]
+    modes = [CACHE_MODE_BF16, CACHE_MODE_DIRECT]
     bottom = [0.0, 0.0]
     for phase in PROFILE_PHASES:
         values = [phase_totals[(mode, phase)] for mode in modes]

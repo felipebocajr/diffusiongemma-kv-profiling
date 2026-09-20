@@ -218,16 +218,16 @@ def test_plan_models_the_full_validated_predecessor_chain() -> None:
     by_id = {spec.process_id: spec for spec in plan}
 
     assert by_id["01-preflight"].depends_on == ("00-data-stage",)
-    assert by_id["02-kernel-validation"].depends_on == ("01-preflight",)
-    assert by_id["03-numerical-validation"].depends_on == ("02-kernel-validation",)
-    assert by_id["04-direct-parity"].depends_on == ("03-numerical-validation",)
-    assert all(
-        by_id[spec.process_id].depends_on == ("04-direct-parity",)
-        for spec in plan
-        if spec.stage == "memory"
-    )
+    assert by_id["02-baseline-kv_bf16"].depends_on == ("01-preflight",)
+    assert by_id["03-kernel-validation"].depends_on == ("01-preflight",)
+    assert by_id["04-numerical-validation"].depends_on == ("03-kernel-validation",)
+    assert by_id["05-direct-generation"].depends_on == ("04-numerical-validation",)
+    for spec in plan:
+        if spec.stage == "memory":
+            expected = "01-preflight" if spec.mode == "KV_BF16" else "03-kernel-validation"
+            assert spec.depends_on == (expected,)
     assert plan[-1].stage == "aggregate"
-    assert len(plan[-1].depends_on) == 4
+    assert set(plan[-1].depends_on) == {spec.process_id for spec in plan[:-1]}
 
 
 def test_manifest_rejects_release_or_plan_identity_drift() -> None:
@@ -260,7 +260,7 @@ def test_manifest_rejects_release_or_plan_identity_drift() -> None:
 
 
 def test_result_envelope_binds_the_full_process_spec() -> None:
-    spec = ProcessSpec("05-profile", "profile", "KV_F16", profile_cuda=True)
+    spec = ProcessSpec("05-profile", "profile", "KV_BF16", profile_cuda=True)
     state = _initial_state(
         (spec,),
         release_identity=RELEASE,
@@ -285,6 +285,7 @@ def test_result_envelope_binds_the_full_process_spec() -> None:
             "capacity": spec.capacity,
             "profile_cuda": True,
             "depends_on": [],
+            "run_kind": "formal",
         },
         "release_identity": RELEASE,
         "config_sha256": CONFIG_SHA,
@@ -312,7 +313,7 @@ def test_result_envelope_binds_the_full_process_spec() -> None:
 
 def test_stage_dependency_validation_walks_the_full_chain(tmp_path: Path) -> None:
     first = ProcessSpec("00-data", "data")
-    second = ProcessSpec("01-preflight", "preflight", "KV_F16", depends_on=(first.process_id,))
+    second = ProcessSpec("01-preflight", "preflight", "KV_BF16", depends_on=(first.process_id,))
     third = ProcessSpec("02-kernels", "kernels", depends_on=(second.process_id,))
     plan = (first, second, third)
     plan_sha = _plan_sha256(plan)
@@ -764,10 +765,10 @@ def test_finalized_canonical_h100_artifact_passes_integrity_and_manifest_validat
     tmp_path: Path,
 ) -> None:
     plan, state = _finalized_h100_root(tmp_path)
-    assert len(plan) == 29
+    assert len(plan) == 30
 
     manifest, state_out, normalized_plan = _manifest_context(tmp_path)
-    assert len(normalized_plan) == 29
+    assert len(normalized_plan) == 30
     assert manifest["schema_version"] == 2
     assert state_out["finalization"]["status"] == "complete"
 
@@ -778,39 +779,39 @@ def test_finalized_canonical_h100_artifact_passes_integrity_and_manifest_validat
 
 
 def test_h100_process_payload_serializes_benchmark() -> None:
-    quality_spec = ProcessSpec("24-quality-gsm8k", "quality", "KV_F16", benchmark="gsm8k")
+    quality_spec = ProcessSpec("24-quality-gsm8k", "quality", "KV_BF16", benchmark="gsm8k")
     payload = _h100_process_payload(quality_spec)
     assert payload["benchmark"] == "gsm8k"
 
-    preflight_spec = ProcessSpec("01-preflight", "preflight", "KV_F16")
+    preflight_spec = ProcessSpec("01-preflight", "preflight", "KV_BF16")
     preflight_payload = _h100_process_payload(preflight_spec)
     assert "benchmark" not in preflight_payload
 
 
 def test_validate_worker_payload_checks_benchmark() -> None:
-    spec = ProcessSpec("24-quality-gsm8k", "quality", "KV_F16", benchmark="gsm8k")
+    spec = ProcessSpec("24-quality-gsm8k", "quality", "KV_BF16", benchmark="gsm8k")
     _validate_worker_payload(
-        {"stage": "quality", "mode": "KV_F16", "benchmark": "gsm8k"},
+        {"stage": "quality", "mode": "KV_BF16", "benchmark": "gsm8k"},
         spec=spec,
     )
 
     with pytest.raises(ExperimentOrchestrationError, match="benchmark"):
         _validate_worker_payload(
-            {"stage": "quality", "mode": "KV_F16", "benchmark": "humaneval"},
+            {"stage": "quality", "mode": "KV_BF16", "benchmark": "humaneval"},
             spec=spec,
         )
 
     with pytest.raises(ExperimentOrchestrationError, match="benchmark"):
         _validate_worker_payload(
-            {"stage": "quality", "mode": "KV_F16"},
+            {"stage": "quality", "mode": "KV_BF16"},
             spec=spec,
         )
 
     # Non-benchmark process must reject unexpected benchmark in payload
-    preflight_spec = ProcessSpec("01-preflight", "preflight", "KV_F16")
+    preflight_spec = ProcessSpec("01-preflight", "preflight", "KV_BF16")
     with pytest.raises(ExperimentOrchestrationError, match="benchmark must be null"):
         _validate_worker_payload(
-            {"stage": "preflight", "mode": "KV_F16", "benchmark": "gsm8k"},
+            {"stage": "preflight", "mode": "KV_BF16", "benchmark": "gsm8k"},
             spec=preflight_spec,
         )
 
@@ -869,10 +870,10 @@ def test_manifest_context_rejects_quality_spec_without_or_with_invalid_benchmark
 
 
 def test_aggregate_filters_quality_entries_with_dict_specs() -> None:
-    spec_gsm8k = {"process_id": "24-quality-gsm8k-kv_f16", "stage": "quality", "benchmark": "gsm8k"}
-    result_gsm8k = {"mode": "KV_F16", "benchmark": "gsm8k"}
-    spec_he = {"process_id": "26-quality-humaneval-kv_f16", "stage": "quality", "benchmark": "humaneval"}
-    result_he = {"mode": "KV_F16", "benchmark": "humaneval"}
+    spec_gsm8k = {"process_id": "24-quality-gsm8k-kv_bf16", "stage": "quality", "benchmark": "gsm8k"}
+    result_gsm8k = {"mode": "KV_BF16", "benchmark": "gsm8k"}
+    spec_he = {"process_id": "26-quality-humaneval-kv_bf16", "stage": "quality", "benchmark": "humaneval"}
+    result_he = {"mode": "KV_BF16", "benchmark": "humaneval"}
 
     quality_entries = [
         (spec_gsm8k, result_gsm8k, Path("p1")),
@@ -893,6 +894,6 @@ def test_aggregate_filters_quality_entries_with_dict_specs() -> None:
     ]
 
     assert len(gsm8k_entries) == 1
-    assert gsm8k_entries[0][0]["process_id"] == "24-quality-gsm8k-kv_f16"
+    assert gsm8k_entries[0][0]["process_id"] == "24-quality-gsm8k-kv_bf16"
     assert len(humaneval_entries) == 1
-    assert humaneval_entries[0][0]["process_id"] == "26-quality-humaneval-kv_f16"
+    assert humaneval_entries[0][0]["process_id"] == "26-quality-humaneval-kv_bf16"

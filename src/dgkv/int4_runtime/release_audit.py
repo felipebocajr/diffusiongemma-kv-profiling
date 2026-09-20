@@ -19,6 +19,7 @@ from typing import Any, get_args
 
 from dgkv.capture_io import atomic_write_json
 from dgkv.int4_runtime.config import H100INT4Config, load_h100_int4_config
+from dgkv.int4_runtime.layout import CACHE_MODE_VALIDATE
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "configs" / "h100_fp8_int4.yaml"
@@ -128,8 +129,16 @@ def run_release_audit(config: H100INT4Config) -> dict[str, Any]:
         raise ReleaseAuditError("installed DiffusionGemma telemetry schema is not 2")
     if not hasattr(diffusion_gemma.DiffusionGemmaRequestStates, "initialize_dgkv_int4_metadata"):
         raise ReleaseAuditError("installed DiffusionGemma request state lacks INT4 metadata")
-    if "dgkv_runtime_counters" not in inspect.getsource(gemma4.Gemma4Attention):
+    attention_source = inspect.getsource(gemma4.Gemma4Attention)
+    if "dgkv_runtime_counters" not in attention_source:
         raise ReleaseAuditError("installed Gemma4 attention lacks DGKV runtime counters")
+    # On CUDA ``ops.rotary_embedding`` rotates its key argument in place.  The
+    # INT4 branch must rotate Q alone, or the backend receives post-RoPE K and
+    # rotates it again; every mechanism counter stays clean when that happens.
+    if "self.rotary_emb(positions, q, None)" not in attention_source:
+        raise ReleaseAuditError("installed Gemma4 INT4 branch may rotate K before the DGKV backend")
+    if getattr(gemma4, "_DGKV_INT4_VALIDATE_MODE", None) != CACHE_MODE_VALIDATE:
+        raise ReleaseAuditError("installed Gemma4 validation-mode name differs from the DGKV layout")
     if config.int4_cache_dtype not in torch_utils.STR_DTYPE_TO_TORCH_DTYPE:
         raise ReleaseAuditError("installed vLLM dtype mapping omits the DGKV cache dtype")
     if kv_cache_interface.get_kv_quant_mode(config.int4_cache_dtype).name != "DGKV_INT4_CANVAS256":
@@ -151,7 +160,7 @@ def run_release_audit(config: H100INT4Config) -> dict[str, Any]:
     # constructor.  Every inference-only argument explodes on access, proving
     # the profiler guard returns before cache state, metadata, or kernels.
     forbidden = _ForbiddenAccess()
-    output = torch.ones((2, 3), dtype=torch.float16, device="cpu")
+    output = torch.ones((2, 3), dtype=torch.bfloat16, device="cpu")
     returned = DGKVInt4Impl.forward(
         object(),
         forbidden,
@@ -177,7 +186,9 @@ def run_release_audit(config: H100INT4Config) -> dict[str, Any]:
         "torch_version": str(torch.__version__),
         "torch_cuda": str(torch.version.cuda),
         "cache_dtype": config.int4_cache_dtype,
+        "activation_dtype": config.model_dtype,
         "attention_backend_path": backend_path,
+        "int4_rope_contract": "query_only_rotation_before_backend",
         "profile_contract": {
             "vllm_dummy_run_uses_skip_attn": True,
             "flash_attention_zero_fills_without_metadata": True,

@@ -34,11 +34,16 @@ def test_direct_mode_rejects_each_prohibited_behavior(field: str) -> None:
         telemetry.assert_mode_contract(CACHE_MODE_DIRECT)
 
 
-def test_validation_mode_requires_materialization_and_f16_shadow() -> None:
+def test_validation_mode_requires_materialization_and_no_shadow_copy() -> None:
     telemetry = INT4Telemetry()
-    telemetry.record_whole_cache_materialization(4096)
-    with pytest.raises(TelemetryContractError, match="shadow"):
+    with pytest.raises(TelemetryContractError, match="materialization"):
         telemetry.assert_mode_contract(CACHE_MODE_VALIDATE)
 
-    telemetry.f16_shadow_bytes = 8192
+    telemetry.record_whole_cache_materialization(4096)
     telemetry.assert_mode_contract(CACHE_MODE_VALIDATE)
+
+    # The validation path compares the two readers in-engine; it keeps no copy
+    # of the original K/V, so a recorded shadow means an unexpected mirror.
+    telemetry.f16_shadow_bytes = 8192
+    with pytest.raises(TelemetryContractError, match="shadow"):
+        telemetry.assert_mode_contract(CACHE_MODE_VALIDATE)

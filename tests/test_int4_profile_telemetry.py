@@ -12,7 +12,7 @@ from dgkv.int4_runtime.experiment_worker import (
     _validate_main_generation_result,
     _write_profile_report,
 )
-from dgkv.int4_runtime.layout import CACHE_MODE_DIRECT, CACHE_MODE_F16
+from dgkv.int4_runtime.layout import CACHE_MODE_BF16, CACHE_MODE_DIRECT
 from dgkv.int4_runtime.profile_report import (
     INT4_DETAIL_COMPONENTS,
     ProfileReportError,
@@ -126,7 +126,7 @@ def _telemetry(mode: str) -> dict[str, object]:
     }
 
 
-@pytest.mark.parametrize("mode", [CACHE_MODE_F16, CACHE_MODE_DIRECT])
+@pytest.mark.parametrize("mode", [CACHE_MODE_BF16, CACHE_MODE_DIRECT])
 def test_schema_two_profile_builds_step_and_component_tables(
     mode: str, tmp_path: Path
 ) -> None:
@@ -155,12 +155,12 @@ def test_schema_two_profile_builds_step_and_component_tables(
 
 
 def test_profile_validation_rejects_negative_or_non_monotonic_steps(tmp_path: Path) -> None:
-    telemetry = _telemetry(CACHE_MODE_F16)
+    telemetry = _telemetry(CACHE_MODE_BF16)
     telemetry["steps"][1]["prefix_tokens_before"] = 4095  # type: ignore[index]
     with pytest.raises(ProfileReportError, match="monotonic"):
         build_profile_tables(
             process_id="profile-f16",
-            mode=CACHE_MODE_F16,
+            mode=CACHE_MODE_BF16,
             telemetry_path=tmp_path / "telemetry.jsonl",
             telemetry=telemetry,
         )
@@ -197,18 +197,22 @@ def test_main_and_quality_sampling_provenance_are_separate() -> None:
     }
     gsm = {"sha256": "1" * 64, "manifest_sha256": "2" * 64}
     humaneval = {"sha256": "3" * 64, "manifest_sha256": "4" * 64}
-    assert _quality_identity(config, CACHE_MODE_F16, initialized, gsm)["sampling"][
-        "min_tokens"
-    ] == 0
-    assert _quality_humaneval_identity(
-        config, CACHE_MODE_F16, initialized, humaneval
-    )["sampling"]["min_tokens"] == 0
+    gsm_identity = _quality_identity(config, CACHE_MODE_BF16, initialized, gsm, examples=1319)
+    he_identity = _quality_humaneval_identity(
+        config, CACHE_MODE_BF16, initialized, humaneval, examples=164
+    )
+    assert gsm_identity["sampling"]["min_tokens"] == 0
+    assert he_identity["sampling"]["min_tokens"] == 0
+    # Quality prompts use the instruction-tuned model's own chat template.
+    assert gsm_identity["prompt"]["format"] == he_identity["prompt"]["format"] == (
+        "chat_template_user_turn"
+    )
 
 
 def test_profile_report_stage_writes_csvs_and_plots_before_quality(tmp_path: Path) -> None:
     config = load_h100_int4_config(CONFIG)
     entries = []
-    for index, mode in enumerate((CACHE_MODE_F16, CACHE_MODE_DIRECT), start=1):
+    for index, mode in enumerate((CACHE_MODE_BF16, CACHE_MODE_DIRECT), start=1):
         telemetry_path = tmp_path / f"{mode}.jsonl"
         telemetry_path.write_text("{}\n", encoding="utf-8")
         spec = {"process_id": f"profile-{index}", "stage": "profile", "mode": mode}

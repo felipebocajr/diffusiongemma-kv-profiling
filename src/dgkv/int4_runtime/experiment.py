@@ -36,7 +36,7 @@ from dgkv.int4_runtime.failure_inspection import (
     write_failure_report,
 )
 from dgkv.int4_runtime.input_stage import InputStageError, validate_persistent_root
-from dgkv.int4_runtime.layout import CACHE_MODE_DIRECT, CACHE_MODE_F16, CACHE_MODE_VALIDATE
+from dgkv.int4_runtime.layout import CACHE_MODE_BF16, CACHE_MODE_DIRECT, CACHE_MODE_VALIDATE
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "h100_fp8_int4.yaml"
@@ -59,6 +59,10 @@ COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
+RUN_KIND_FORMAL = "formal"
+RUN_KIND_SMOKE = "smoke"
+
+
 class ExperimentOrchestrationError(RuntimeError):
     """Raised when process isolation or artifact state is invalid."""
 
@@ -74,6 +78,9 @@ class ProcessSpec:
     profile_cuda: bool = False
     benchmark: str | None = None
     depends_on: tuple[str, ...] = ()
+    # Bound into every spec, and therefore into the plan hash: a smoke root
+    # can never be resumed as, or aggregated into, a formal run.
+    run_kind: str = RUN_KIND_FORMAL
 
 
 def _canonical_json_sha256(value: object) -> str:
@@ -95,6 +102,7 @@ def _process_spec_payload(spec: ProcessSpec) -> dict[str, Any]:
         "capacity": spec.capacity,
         "profile_cuda": spec.profile_cuda,
         "depends_on": list(spec.depends_on),
+        "run_kind": spec.run_kind,
     }
     if spec.benchmark is not None:
         payload["benchmark"] = spec.benchmark
@@ -105,66 +113,88 @@ def _plan_sha256(plan: tuple[ProcessSpec, ...]) -> str:
     return _canonical_json_sha256(_plan_payload(plan))
 
 
-def build_process_plan(config_path: Path) -> tuple[ProcessSpec, ...]:
-    """Return the canonical independent-process sequence and dependencies."""
+def build_process_plan(
+    config_path: Path,
+    run_kind: str = RUN_KIND_FORMAL,
+) -> tuple[ProcessSpec, ...]:
+    """Return the canonical independent-process sequence and its dependency graph.
+
+    The list order is the execution order.  Dependencies name only real
+    prerequisites, so the two tracks stay separable: every KV_BF16-only
+    process depends on the ``02`` baseline generation of the default model,
+    every INT4-only process on the ``03``-``05`` INT4 gates, and only the
+    interleaved throughput, profiles, and aggregate need both.
+    """
+    if run_kind not in (RUN_KIND_FORMAL, RUN_KIND_SMOKE):
+        raise ExperimentOrchestrationError(f"unsupported run kind: {run_kind}")
     config = load_h100_int4_config(config_path)
-    data = ProcessSpec("00-data-stage", "data")
-    preflight = ProcessSpec(
-        "01-preflight", "preflight", CACHE_MODE_F16, depends_on=(data.process_id,)
+
+    def spec(process_id: str, stage: str, mode: str | None = None, **kwargs: Any) -> ProcessSpec:
+        return ProcessSpec(process_id, stage, mode, run_kind=run_kind, **kwargs)
+
+    data = spec("00-data-stage", "data")
+    preflight = spec("01-preflight", "preflight", CACHE_MODE_BF16, depends_on=(data.process_id,))
+    baseline = spec(
+        f"02-baseline-{CACHE_MODE_BF16.lower()}",
+        "baseline",
+        CACHE_MODE_BF16,
+        depends_on=(preflight.process_id,),
     )
-    kernels = ProcessSpec(
-        "02-kernel-validation", "kernels", depends_on=(preflight.process_id,)
-    )
-    numerical = ProcessSpec(
-        "03-numerical-validation",
+    kernels = spec("03-kernel-validation", "kernels", depends_on=(preflight.process_id,))
+    numerical = spec(
+        "04-numerical-validation",
         "numerical",
         CACHE_MODE_VALIDATE,
         depends_on=(kernels.process_id,),
     )
-    direct_parity = ProcessSpec(
-        "04-direct-parity",
+    direct = spec(
+        "05-direct-generation",
         "numerical",
         CACHE_MODE_DIRECT,
         depends_on=(numerical.process_id,),
     )
-    plan: list[ProcessSpec] = [data, preflight, kernels, numerical, direct_parity]
+    plan: list[ProcessSpec] = [data, preflight, baseline, kernels, numerical, direct]
+    # The last gate of each track.
+    track_gate = {CACHE_MODE_BF16: baseline.process_id, CACHE_MODE_DIRECT: direct.process_id}
+    # Capacity-only allocations need a validated platform, not a generation.
+    memory_gate = {CACHE_MODE_BF16: preflight.process_id, CACHE_MODE_DIRECT: kernels.process_id}
 
-    process_number = 5
-    memory: list[ProcessSpec] = []
+    process_number = len(plan)
     for capacity in config.memory_token_capacities:
         for mode in config.formal_comparison_modes:
-            memory.append(
-                ProcessSpec(
+            plan.append(
+                spec(
                     f"{process_number:02d}-memory-{capacity}-{mode.lower()}",
                     "memory",
                     mode,
-                    capacity,
-                    depends_on=(direct_parity.process_id,),
+                    capacity=capacity,
+                    depends_on=(memory_gate[mode],),
                 )
             )
             process_number += 1
-    plan.extend(memory)
-    memory_ids = tuple(spec.process_id for spec in memory)
 
     warmups: list[ProcessSpec] = []
-    for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
+    for mode in (CACHE_MODE_BF16, CACHE_MODE_DIRECT):
         warmups.append(
-            ProcessSpec(
+            spec(
                 f"{process_number:02d}-warmup-{mode.lower()}",
                 "warmup",
                 mode,
-                depends_on=memory_ids,
+                depends_on=(track_gate[mode],),
             )
         )
         process_number += 1
     plan.extend(warmups)
-    warmup_ids = tuple(spec.process_id for spec in warmups)
+    warmup_ids = tuple(item.process_id for item in warmups)
 
+    # The formal comparison interleaves the two modes on one Pod so thermal
+    # and clock drift cannot masquerade as a cache effect; the chain order is
+    # therefore part of the protocol, not a convenience.
     throughput: list[ProcessSpec] = []
     for index, mode in enumerate(config.throughput_process_order, start=1):
         dependencies = warmup_ids if not throughput else (throughput[-1].process_id,)
         throughput.append(
-            ProcessSpec(
+            spec(
                 f"{process_number:02d}-throughput-{index}-{mode.lower()}",
                 "throughput",
                 mode,
@@ -173,66 +203,47 @@ def build_process_plan(config_path: Path) -> tuple[ProcessSpec, ...]:
         )
         process_number += 1
     plan.extend(throughput)
-    throughput_ids = tuple(spec.process_id for spec in throughput)
 
     profiles: list[ProcessSpec] = []
-    for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
+    for mode in (CACHE_MODE_BF16, CACHE_MODE_DIRECT):
         profiles.append(
-            ProcessSpec(
+            spec(
                 f"{process_number:02d}-profile-{mode.lower()}",
                 "profile",
                 mode,
                 profile_cuda=True,
-                depends_on=throughput_ids,
+                depends_on=(throughput[-1].process_id,),
             )
         )
         process_number += 1
     plan.extend(profiles)
-    profile_ids = tuple(spec.process_id for spec in profiles)
 
-    profile_report = ProcessSpec(
+    profile_report = spec(
         f"{process_number:02d}-profile-report",
         "profile-report",
-        depends_on=profile_ids,
+        depends_on=tuple(item.process_id for item in profiles),
     )
     process_number += 1
     plan.append(profile_report)
 
-    quality_gsm8k: list[ProcessSpec] = []
-    for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
-        quality_gsm8k.append(
-            ProcessSpec(
-                f"{process_number:02d}-quality-gsm8k-{mode.lower()}",
-                "quality",
-                mode,
-                benchmark="gsm8k",
-                depends_on=(profile_report.process_id,),
+    for benchmark in ("gsm8k", "humaneval"):
+        for mode in (CACHE_MODE_BF16, CACHE_MODE_DIRECT):
+            plan.append(
+                spec(
+                    f"{process_number:02d}-quality-{benchmark}-{mode.lower()}",
+                    "quality",
+                    mode,
+                    benchmark=benchmark,
+                    depends_on=(track_gate[mode],),
+                )
             )
-        )
-        process_number += 1
-    plan.extend(quality_gsm8k)
-    quality_gsm8k_ids = tuple(spec.process_id for spec in quality_gsm8k)
-
-    quality_humaneval: list[ProcessSpec] = []
-    for mode in (CACHE_MODE_F16, CACHE_MODE_DIRECT):
-        quality_humaneval.append(
-            ProcessSpec(
-                f"{process_number:02d}-quality-humaneval-{mode.lower()}",
-                "quality",
-                mode,
-                benchmark="humaneval",
-                depends_on=quality_gsm8k_ids,
-            )
-        )
-        process_number += 1
-    plan.extend(quality_humaneval)
-    all_quality_ids = quality_gsm8k_ids + tuple(spec.process_id for spec in quality_humaneval)
+            process_number += 1
 
     plan.append(
-        ProcessSpec(
+        spec(
             f"{process_number:02d}-aggregate",
             "aggregate",
-            depends_on=all_quality_ids,
+            depends_on=tuple(item.process_id for item in plan),
         )
     )
     return tuple(plan)
@@ -260,10 +271,11 @@ def _artifact_root(value: str) -> Path:
     return root
 
 
-def _new_artifact_root() -> Path:
+def _new_artifact_root(run_kind: str = RUN_KIND_FORMAL) -> Path:
     persistent = Path(os.environ.get("DGKV_PERSISTENT_ROOT", "")).resolve()
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    return _artifact_root(str(persistent / "artifacts" / f"h100-fp8-int4-{stamp}"))
+    prefix = "h100-fp8-int4" if run_kind == RUN_KIND_FORMAL else "h100-fp8-int4-smoke"
+    return _artifact_root(str(persistent / "artifacts" / f"{prefix}-{stamp}"))
 
 
 def _write_config_snapshot(
@@ -372,6 +384,7 @@ def _validate_manifest(
         manifest.get("process_plan_sha256"), process_plan_sha256, "manifest process_plan_sha256"
     )
     _require_equal(manifest.get("process_plan"), _plan_payload(plan), "manifest process_plan")
+    _require_equal(manifest.get("run_kind"), plan[0].run_kind, "manifest run_kind")
     _require_equal(
         manifest.get("automatic_runpod_actions"), False, "manifest automatic_runpod_actions"
     )
@@ -1122,6 +1135,7 @@ def _run_process(
         command.extend(("--benchmark", spec.benchmark))
     if spec.profile_cuda:
         command.append("--profile-cuda")
+    command.extend(("--run-kind", spec.run_kind))
     _remove_stale_checksums(artifact_root)
     record = state["processes"][spec.process_id]
     attempt = int(record.get("attempts", 0)) + 1
@@ -1347,6 +1361,7 @@ def _new_manifest(
         "config_snapshot_sha256": config_sha256,
         "process_plan_sha256": process_plan_sha256,
         "process_plan": _plan_payload(plan),
+        "run_kind": plan[0].run_kind,
         "automatic_runpod_actions": False,
     }
 
@@ -1357,10 +1372,18 @@ def run_experiment(
     artifact_root: Path | None = None,
     resume: bool = False,
     selected_stages: set[str] | None = None,
+    run_kind: str = RUN_KIND_FORMAL,
+    keep_going: bool = False,
 ) -> Path:
-    """Run selected stages only after immutable provenance checks pass."""
+    """Run selected stages only after immutable provenance checks pass.
+
+    With ``keep_going`` a failed process no longer stops the run: processes
+    that depend on it are skipped, independent ones continue, and every
+    failure is reported together at the end.  A smoke run uses it by default
+    so one pass surfaces every broken stage type.
+    """
     config_path = Path(config_path).resolve()
-    plan = build_process_plan(config_path)
+    plan = build_process_plan(config_path, run_kind)
     plan_by_id = {spec.process_id: spec for spec in plan}
     known_stages = {spec.stage for spec in plan}
     if selected_stages is not None and not selected_stages.issubset(known_stages):
@@ -1370,7 +1393,7 @@ def run_experiment(
     release_identity = _validated_release_identity()
     config_sha256 = sha256_file(config_path)
     process_plan_sha256 = _plan_sha256(plan)
-    root = artifact_root.resolve() if artifact_root is not None else _new_artifact_root()
+    root = artifact_root.resolve() if artifact_root is not None else _new_artifact_root(run_kind)
     root = _artifact_root(str(root))
     manifest_path = root / "run_manifest.json"
     state_path = root / "state.json"
@@ -1438,9 +1461,23 @@ def run_experiment(
         # progress.  The source path is used only for the initial identity
         # comparison above.
         worker_config_path = root / CONFIG_SNAPSHOT_NAME
+        failed: dict[str, str] = {}
+        blocked: dict[str, list[str]] = {}
 
         for spec in plan:
             if selected_stages is not None and spec.stage not in selected_stages:
+                continue
+            unmet = [
+                process_id
+                for process_id in spec.depends_on
+                if process_id in failed or process_id in blocked
+            ]
+            if unmet:
+                blocked[spec.process_id] = unmet
+                print(
+                    f"[orchestrator] skipping {spec.process_id}: blocked by {', '.join(unmet)}",
+                    flush=True,
+                )
                 continue
             record = state["processes"][spec.process_id]
             if record["status"] == "complete":
@@ -1483,14 +1520,31 @@ def run_experiment(
                 record["status"] = "pending"
                 record["resumed_after_interruption"] = True
                 atomic_write_json(state_path, state)
-            _run_process(
-                spec,
-                config_path=worker_config_path,
-                artifact_root=root,
-                state=state,
-                release_identity=release_identity,
-                config_sha256=config_sha256,
-                process_plan_sha256=process_plan_sha256,
+            try:
+                _run_process(
+                    spec,
+                    config_path=worker_config_path,
+                    artifact_root=root,
+                    state=state,
+                    release_identity=release_identity,
+                    config_sha256=config_sha256,
+                    process_plan_sha256=process_plan_sha256,
+                )
+            except ExperimentOrchestrationError as error:
+                if not keep_going:
+                    raise
+                failed[spec.process_id] = str(error)
+                print(f"[orchestrator] {spec.process_id} failed; continuing: {error}", flush=True)
+
+        if failed or blocked:
+            lines = [f"{process_id}: {reason}" for process_id, reason in failed.items()]
+            lines += [
+                f"{process_id}: blocked by {', '.join(reasons)}"
+                for process_id, reasons in blocked.items()
+            ]
+            raise ExperimentOrchestrationError(
+                f"{len(failed)} process(es) failed and {len(blocked)} were skipped:\n"
+                + "\n".join(lines)
             )
 
         if selected_stages is None or "aggregate" in selected_stages:
@@ -1518,6 +1572,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=(
             "data",
             "preflight",
+            "baseline",
             "kernels",
             "numerical",
             "memory",
@@ -1531,6 +1586,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--artifact-root")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help=(
+            "run every process on the head of each quality dataset in a separate, "
+            "non-formal artifact root; implies --keep-going"
+        ),
+    )
+    parser.add_argument(
+        "--keep-going",
+        action="store_true",
+        help="continue independent processes after a failure and report all failures at the end",
+    )
     return parser
 
 
@@ -1544,6 +1612,8 @@ def main(argv: list[str] | None = None) -> None:
         artifact_root=Path(args.artifact_root) if args.artifact_root else None,
         resume=args.resume,
         selected_stages=selected,
+        run_kind=RUN_KIND_SMOKE if args.smoke else RUN_KIND_FORMAL,
+        keep_going=args.keep_going or args.smoke,
     )
     print(root)
 

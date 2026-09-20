@@ -20,12 +20,32 @@ def test_int4_vllm_patch_declares_storage_and_metadata_contract() -> None:
     assert "dgkv_token_to_group" in patch
     assert "dgkv_original_position" in patch
     assert "dgkv_layer_write_mask" in patch
-    assert "q = self.rotary_emb(positions, q, k)[0]" in patch
+    assert "q = self.rotary_emb(positions, q, None)[0]" in patch
     assert "class FullAttentionSpec(AttentionSpec):" in patch
     assert "class SlidingWindowSpec(AttentionSpec):" in patch
     assert "((self.head_size // 2) + (self.head_size_v // 2))" in patch
     assert "dgkv_committed_tokens" in patch
 
+
+
+def test_int4_branch_rotates_query_alone_before_the_backend() -> None:
+    """On CUDA ``ops.rotary_embedding`` rotates its key argument in place.
+
+    The INT4 branch once passed ``k`` and kept only the rotated Q; the backend
+    then received post-RoPE K and rotated it again in the current-token FA and
+    in the packed reader.  Every INT4 mechanism counter stayed clean while the
+    model produced degenerate text (diagnostic D3, 2026-09-19).
+    """
+    patch = PATCH.read_text(encoding="utf-8")
+    added = [line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")]
+    int4_branch = "\n".join(added)
+
+    assert "q = self.rotary_emb(positions, q, k)[0]" not in int4_branch
+    assert "q = self.rotary_emb(positions, q, None)[0]" in int4_branch
+    # The validation mode alone takes vLLM's own rotation of a K clone as the
+    # reference the backend compares its current-token RoPE against.
+    assert "positions, q.clone(), k.clone()" in int4_branch
+    assert '_DGKV_INT4_VALIDATE_MODE = "INT4_DEQUANT_BF16_VALIDATE"' in int4_branch
 
 
 def test_int4_vllm_patch_does_not_claim_missing_attention_implementation() -> None:

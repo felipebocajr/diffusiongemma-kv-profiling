@@ -14,9 +14,10 @@ from dgkv.int4_runtime.layout import (
     DGKVRequestMetadataSpec,
     LayoutError,
     cache_capacity_bytes,
+    dense_cache_capacity_bytes,
     diffusion_gemma_layer_geometry,
-    f16_cache_capacity_bytes,
     resolve_paged_location,
+    validation_prefix_length,
 )
 
 
@@ -85,7 +86,7 @@ def test_capacity_accounting_matches_220_kib_f16_and_55_kib_int4_payload() -> No
 def test_int4_capacity_is_smaller_than_f16_at_every_measured_capacity() -> None:
     for capacity in (1024, 16384, 65536, 131072):
         int4 = cache_capacity_bytes(capacity)
-        f16 = f16_cache_capacity_bytes(capacity)
+        f16 = dense_cache_capacity_bytes(capacity)
 
         assert int4["total_bytes"] < f16["total_bytes"]
 
@@ -142,3 +143,28 @@ def test_memory_aggregation_rejects_inconsistent_reported_overhead() -> None:
 def test_metadata_spec_rejects_insufficient_group_capacity() -> None:
     with pytest.raises(LayoutError, match="max_groups"):
         DGKVRequestMetadataSpec(1, 19, 5120).validate()
+
+
+def test_validation_prefix_length_uses_the_gpu_commit_count() -> None:
+    """The scheduler bound may only confirm the committed length, never set it.
+
+    vLLM documents ``seq_lens_cpu_upper_bound`` as optimistic for async
+    spec-decode rows, and DiffusionGemma schedules each canvas as drafts.  The
+    validation reader sized its materialization from that bound and read one
+    canvas of uncommitted positions, which invalidated the request and fed
+    uninitialized K/V to FlashAttention.
+    """
+    assert validation_prefix_length(4096, 4096) == 4096
+    assert validation_prefix_length(4096, 4352) == 4096
+    assert validation_prefix_length(0, 0) == 0
+
+
+@pytest.mark.parametrize(
+    ("committed", "bound"),
+    [(4352, 4096), (-1, 4096), (1, 0)],
+)
+def test_validation_prefix_length_rejects_a_prefix_outside_the_bound(
+    committed: int, bound: int
+) -> None:
+    with pytest.raises(LayoutError, match="outside the scheduler bound"):
+        validation_prefix_length(committed, bound)

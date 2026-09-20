@@ -1,9 +1,12 @@
 """Triton kernels for the packed ``INT4_CANVAS256`` cache.
 
-The writer consumes normalized pre-RoPE K and normalized V, calculates one
-F16-rounded scale per group/head/channel, and stores two signed values per
-byte.  The direct reader applies RoPE to K after dequantization and maintains
-an FP32 online-softmax state without constructing a whole-cache F16 tensor.
+The writer consumes normalized pre-RoPE K and normalized V in the model's
+activation dtype, calculates one F16-rounded scale per group/head/channel, and
+stores two signed values per byte.  The direct reader applies RoPE to K after
+dequantization and maintains an FP32 online-softmax state without constructing
+a whole-cache dense tensor.  Dequantized values are rounded to the activation
+dtype of the output buffer, exactly as the materialized validation path stores
+them, so the two readers see the same K/V.
 """
 
 from __future__ import annotations
@@ -16,6 +19,10 @@ FREE = tl.constexpr(0)
 WRITING = tl.constexpr(1)
 COMMITTED = tl.constexpr(2)
 ALL_LAYER_BITS = tl.constexpr((1 << 30) - 1)
+# Largest magnitude whose F16 scale (amax / 7) stays finite.  Activations are
+# bfloat16, so values above the F16 maximum are representable; only the scale
+# format bounds what the writer can store.
+MAX_SCALED_MAGNITUDE = tl.constexpr(7.0 * 65504.0)
 COUNTER_COMMITTED_GROUP_REWRITES = tl.constexpr(8)
 COUNTER_INVALID_NIBBLE_CODES = tl.constexpr(9)
 COUNTER_DENOISER_PERSISTENT_WRITES = tl.constexpr(7)
@@ -203,7 +210,6 @@ def _quantize_store_kernel(
     group_state_ptr,
     scale_ptr,
     payload_ptr,
-    shadow_ptr,
     request_valid_ptr,
     runtime_counters_ptr,
     stride_x_t: tl.constexpr,
@@ -219,11 +225,6 @@ def _quantize_store_kernel(
     stride_s_group: tl.constexpr,
     stride_s_head: tl.constexpr,
     stride_s_dim: tl.constexpr,
-    stride_sh_kind: tl.constexpr,
-    stride_sh_slot: tl.constexpr,
-    stride_sh_token: tl.constexpr,
-    stride_sh_head: tl.constexpr,
-    stride_sh_dim: tl.constexpr,
     num_tokens: tl.constexpr,
     num_kv_heads: tl.constexpr,
     head_dim: tl.constexpr,
@@ -232,7 +233,6 @@ def _quantize_store_kernel(
     max_groups: tl.constexpr,
     max_model_len: tl.constexpr,
     block_pairs: tl.constexpr,
-    keep_shadow: tl.constexpr,
 ):
     kind_and_head = tl.program_id(0)
     kind = kind_and_head // num_kv_heads
@@ -295,8 +295,8 @@ def _quantize_store_kernel(
     invalid_values = matrix_mask & (
         (x0 != x0)
         | (x1 != x1)
-        | (tl.abs(x0) > 65504.0)
-        | (tl.abs(x1) > 65504.0)
+        | (tl.abs(x0) > MAX_SCALED_MAGNITUDE)
+        | (tl.abs(x1) > MAX_SCALED_MAGNITUDE)
     )
     invalid_pairs = tl.max(invalid_values.to(tl.int32), axis=0)
     if tl.max(invalid_pairs, axis=0) > 0:
@@ -359,30 +359,6 @@ def _quantize_store_kernel(
     )
     payload_mask = matrix_mask & physical_slot_valid[:, None]
     tl.store(payload_ptr + payload_offset, packed.to(tl.uint8), mask=payload_mask)
-
-    if keep_shadow:
-        logical_group_start = tl.load(
-            group_start_ptr + state_offset,
-            mask=(group_id >= 0) & (group_id < max_groups),
-            other=0,
-        )
-        logical_token = logical_group_start + token[:, None]
-        shadow_offset0 = (
-            kind * stride_sh_kind
-            + slot * stride_sh_slot
-            + logical_token * stride_sh_token
-            + kv_head * stride_sh_head
-            + channel0[None, :] * stride_sh_dim
-        )
-        shadow_offset1 = (
-            kind * stride_sh_kind
-            + slot * stride_sh_slot
-            + logical_token * stride_sh_token
-            + kv_head * stride_sh_head
-            + channel1[None, :] * stride_sh_dim
-        )
-        tl.store(shadow_ptr + shadow_offset0, x0.to(tl.float16), mask=matrix_mask)
-        tl.store(shadow_ptr + shadow_offset1, x1.to(tl.float16), mask=matrix_mask)
 
     invalid_state = causal & valid & (group_length > 0) & (state != WRITING)
     if invalid_state:
@@ -504,8 +480,6 @@ def quantize_store_groups(
     key: torch.Tensor,
     value: torch.Tensor,
     payload: torch.Tensor,
-    *,
-    keep_shadow: bool,
 ) -> None:
     """Quantize all causal groups for one layer and finalize the layer bit."""
     valid_upper_bound = key.shape[0]
@@ -514,7 +488,6 @@ def quantize_store_groups(
     num_groups = triton.cdiv(valid_upper_bound, GROUP_SIZE)
     head_dim = key.shape[-1]
     grid = (2 * key.shape[1], num_groups, triton.cdiv(head_dim // 2, 32))
-    shadow = layer.dgkv_f16_shadow if keep_shadow else layer.dgkv_scale_bank
     _quantize_store_kernel[grid](
         key,
         value,
@@ -528,7 +501,6 @@ def quantize_store_groups(
         layer.dgkv_group_state,
         layer.dgkv_scale_bank,
         payload,
-        shadow,
         layer.dgkv_request_valid,
         layer.dgkv_runtime_counters,
         stride_x_t=key.stride(0),
@@ -544,11 +516,6 @@ def quantize_store_groups(
         stride_s_group=layer.dgkv_scale_bank.stride(2),
         stride_s_head=layer.dgkv_scale_bank.stride(3),
         stride_s_dim=layer.dgkv_scale_bank.stride(4),
-        stride_sh_kind=shadow.stride(0),
-        stride_sh_slot=shadow.stride(1),
-        stride_sh_token=shadow.stride(2),
-        stride_sh_head=shadow.stride(3),
-        stride_sh_dim=shadow.stride(4),
         num_tokens=key.shape[0],
         num_kv_heads=key.shape[1],
         head_dim=head_dim,
@@ -557,7 +524,6 @@ def quantize_store_groups(
         max_groups=layer.dgkv_group_start.shape[1],
         max_model_len=layer.dgkv_token_to_group.shape[1],
         block_pairs=32,
-        keep_shadow=keep_shadow,
         num_warps=8,
     )
     _record_layer_write_kernel[(num_groups,)](
@@ -618,8 +584,8 @@ def _rope_current_kernel(
     valid = channel < head_dim
     pair = tl.where(channel < half, channel + half, channel - half)
     base = token * stride_t + head * stride_h
-    value = tl.load(source_ptr + base + channel * stride_d, mask=valid, other=0.0)
-    paired = tl.load(source_ptr + base + pair * stride_d, mask=valid, other=0.0)
+    value = tl.load(source_ptr + base + channel * stride_d, mask=valid, other=0.0).to(tl.float32)
+    paired = tl.load(source_ptr + base + pair * stride_d, mask=valid, other=0.0).to(tl.float32)
     position = tl.load(positions_ptr + token)
     position_valid = (position >= 0) & (position < max_position)
     rotary_channel = tl.where(channel < half, channel, channel - half)
@@ -627,14 +593,19 @@ def _rope_current_kernel(
         cos_sin_ptr + position * stride_cs_p + rotary_channel * stride_cs_d,
         mask=valid & position_valid,
         other=0.0,
-    )
+    ).to(tl.float32)
     sin = tl.load(
         cos_sin_ptr + position * stride_cs_p + (half + rotary_channel) * stride_cs_d,
         mask=valid & position_valid,
         other=0.0,
-    )
+    ).to(tl.float32)
+    # One rounding to the activation dtype, as vLLM's own rotary kernel does.
     rotated = tl.where(channel < half, value * cos - paired * sin, value * cos + paired * sin)
-    tl.store(output_ptr + base + channel * stride_d, rotated, mask=valid)
+    tl.store(
+        output_ptr + base + channel * stride_d,
+        rotated.to(output_ptr.dtype.element_ty),
+        mask=valid,
+    )
 
 
 def apply_current_rope(
@@ -698,8 +669,6 @@ def _load_signed_nibble(
 def _direct_prefix_attention_kernel(
     query_ptr,
     query_positions_ptr,
-    seq_lens_ptr,
-    query_start_ptr,
     committed_tokens_ptr,
     block_table_ptr,
     request_slots_ptr,
@@ -713,6 +682,7 @@ def _direct_prefix_attention_kernel(
     runtime_counters_ptr,
     output_ptr,
     lse_ptr,
+    num_query_tokens,
     stride_q_t: tl.constexpr,
     stride_q_h: tl.constexpr,
     stride_q_d: tl.constexpr,
@@ -740,49 +710,67 @@ def _direct_prefix_attention_kernel(
     num_blocks: tl.constexpr,
     max_position: tl.constexpr,
     block_size: tl.constexpr,
-    num_query_heads: tl.constexpr,
-    num_kv_heads: tl.constexpr,
+    group_heads: tl.constexpr,
     head_dim: tl.constexpr,
     sliding_window: tl.constexpr,
     softmax_scale: tl.constexpr,
     logits_soft_cap: tl.constexpr,
+    block_m: tl.constexpr,
     block_n: tl.constexpr,
-    block_d: tl.constexpr,
+    rows: tl.constexpr,
 ):
-    query_token = tl.program_id(0)
-    query_head = tl.program_id(1)
-    channel = tl.arange(0, block_d)
-    channel_mask = channel < head_dim
+    # One program owns ``block_m`` query tokens and every query head that
+    # shares this KV head.  Each packed K/V tile is dequantized and rotated
+    # once for all of those rows, and both products run on tensor cores.
+    query_block = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    # Dequantized K/V are rounded to the activation dtype before use, matching
+    # the dense tensors the validation reader materializes.
+    activation = output_ptr.dtype.element_ty
+    row = tl.arange(0, rows)
+    query_token = query_block * block_m + row // group_heads
+    query_head = kv_head * group_heads + row % group_heads
+    row_valid = query_token < num_query_tokens
+    channel = tl.arange(0, head_dim)
+    half = head_dim // 2
+    paired_channel = tl.where(channel < half, channel + half, channel - half)
+    rotary_channel = tl.where(channel < half, channel, channel - half)
     query = tl.load(
         query_ptr
-        + query_token * stride_q_t
-        + query_head * stride_q_h
-        + channel * stride_q_d,
-        mask=channel_mask,
+        + query_token[:, None] * stride_q_t
+        + query_head[:, None] * stride_q_h
+        + channel[None, :] * stride_q_d,
+        mask=row_valid[:, None],
         other=0.0,
-    ).to(tl.float32)
-    query_position = tl.load(query_positions_ptr + query_token)
+    ).to(activation)
+    query_position = tl.load(query_positions_ptr + query_token, mask=row_valid, other=0)
     slot = tl.load(request_slots_ptr)
     prefix_len = tl.load(committed_tokens_ptr + slot)
     prefix_in_bounds = (prefix_len >= 0) & (prefix_len <= max_model_len)
     if not prefix_in_bounds:
         tl.store(request_valid_ptr + slot, 0)
     prefix_len = tl.minimum(tl.maximum(prefix_len, 0), max_model_len)
-    kv_head = query_head // (num_query_heads // num_kv_heads)
-    half = head_dim // 2
-    paired_channel = tl.where(channel < half, channel + half, channel - half)
-    rotary_channel = tl.where(channel < half, channel, channel - half)
-    running_max = -float("inf")
-    running_sum = 0.0
-    accumulator = tl.zeros((block_d,), dtype=tl.float32)
 
-    # ``prefix_len`` is a device value.  Triton's dynamic ``while`` avoids the
-    # old statically-unrolled max-model-length scan: a zero prefix takes no
-    # loop iterations or packed-payload loads, while short prefixes visit only
+    running_max = tl.full((rows,), -float("inf"), dtype=tl.float32)
+    running_sum = tl.zeros((rows,), dtype=tl.float32)
+    accumulator = tl.zeros((rows, head_dim), dtype=tl.float32)
+
+    # ``prefix_len`` is a device value.  Triton's dynamic ``while`` avoids a
+    # statically-unrolled max-model-length scan: a zero prefix takes no loop
+    # iterations or packed-payload loads, while short prefixes visit only
     # their committed tiles.  Do not replace this with a Python ``range`` or a
     # max-model-length ``tl.range``; either would make the timed DIRECT path
     # pay for absent prefix tokens.
     start = 0
+    if sliding_window > 0:
+        # Tiles wholly before the earliest row's window hold only masked keys:
+        # skipping them leaves the online-softmax state unchanged and spares
+        # sliding layers the scan of the whole committed prefix.  Logical
+        # index equals original position for this model; the validation
+        # reader's window alignment relies on the same identity.
+        earliest = tl.min(tl.where(row_valid, query_position, max_position), axis=0)
+        window_start = tl.maximum(earliest - (sliding_window - 1), 0).to(tl.int32)
+        start = (window_start // block_n) * block_n
     while start < prefix_len:
         logical = start + tl.arange(0, block_n)
         token_mask = logical < prefix_len
@@ -808,23 +796,20 @@ def _direct_prefix_attention_kernel(
         metadata_invalid = token_mask & ~metadata_valid
         if tl.max(metadata_invalid.to(tl.int32), axis=0) > 0:
             tl.store(request_valid_ptr + slot, 0)
-        active_token = token_mask & metadata_valid
-        if sliding_window > 0:
-            active_token &= key_position >= query_position - (sliding_window - 1)
-        logical_block = logical // block_size
+        key_active = token_mask & metadata_valid
         physical_block_raw = tl.load(
-            block_table_ptr + slot * stride_bt_row + logical_block * stride_bt_block,
-            mask=active_token,
+            block_table_ptr + slot * stride_bt_row + (logical // block_size) * stride_bt_block,
+            mask=key_active,
             other=0,
         )
         block_in_range = (physical_block_raw >= 0) & (physical_block_raw < num_blocks)
-        invalid_block = active_token & ~block_in_range
+        invalid_block = key_active & ~block_in_range
         if tl.max(invalid_block.to(tl.int32), axis=0) > 0:
             tl.store(request_valid_ptr + slot, 0)
-        active_token &= block_in_range
+        key_active &= block_in_range
         physical_block = tl.minimum(tl.maximum(physical_block_raw, 0), num_blocks - 1)
         block_offset = logical % block_size
-        matrix_active = active_token[:, None] & channel_mask[None, :]
+        matrix_active = key_active[:, None]
         signed_k = _load_signed_nibble(
             payload_ptr,
             physical_block[:, None],
@@ -853,6 +838,20 @@ def _direct_prefix_attention_kernel(
             stride_p_pair,
             kind=0,
         )
+        signed_v = _load_signed_nibble(
+            payload_ptr,
+            physical_block[:, None],
+            block_offset[:, None],
+            kv_head,
+            channel[None, :],
+            matrix_active,
+            stride_p_kind,
+            stride_p_block,
+            stride_p_token,
+            stride_p_head,
+            stride_p_pair,
+            kind=1,
+        )
         scale_base = (
             slot * stride_s_slot
             + safe_group[:, None] * stride_s_group
@@ -868,8 +867,13 @@ def _direct_prefix_attention_kernel(
             mask=matrix_active,
             other=0.0,
         ).to(tl.float32)
-        key_value = (signed_k.to(tl.float32) * scale_k).to(tl.float16).to(tl.float32)
-        key_pair = (signed_pair.to(tl.float32) * scale_pair).to(tl.float16).to(tl.float32)
+        scale_v = tl.load(
+            scale_ptr + stride_s_kind + scale_base + channel[None, :] * stride_s_dim,
+            mask=matrix_active,
+            other=0.0,
+        ).to(tl.float32)
+        key_value = (signed_k.to(tl.float32) * scale_k).to(activation).to(tl.float32)
+        key_pair = (signed_pair.to(tl.float32) * scale_pair).to(activation).to(tl.float32)
         cos = tl.load(
             cos_sin_ptr
             + key_position[:, None] * stride_cs_p
@@ -888,67 +892,54 @@ def _direct_prefix_attention_kernel(
             channel[None, :] < half,
             key_value * cos - key_pair * sin,
             key_value * cos + key_pair * sin,
-        )
-        signed_v = _load_signed_nibble(
-            payload_ptr,
-            physical_block[:, None],
-            block_offset[:, None],
-            kv_head,
-            channel[None, :],
-            matrix_active,
-            stride_p_kind,
-            stride_p_block,
-            stride_p_token,
-            stride_p_head,
-            stride_p_pair,
-            kind=1,
-        )
-        scale_v = tl.load(
-            scale_ptr
-            + stride_s_kind
-            + scale_base
-            + channel[None, :] * stride_s_dim,
-            mask=matrix_active,
-            other=0.0,
-        ).to(tl.float32)
-        values = (signed_v.to(tl.float32) * scale_v).to(tl.float16).to(tl.float32)
-        invalid = active_token & (tl.max((signed_k == -8).to(tl.int32), axis=1) > 0)
-        invalid |= active_token & (tl.max((signed_v == -8).to(tl.int32), axis=1) > 0)
+        ).to(activation)
+        values = (signed_v.to(tl.float32) * scale_v).to(activation)
+        invalid = key_active & (tl.max((signed_k == -8).to(tl.int32), axis=1) > 0)
+        invalid |= key_active & (tl.max((signed_v == -8).to(tl.int32), axis=1) > 0)
         if tl.max(invalid.to(tl.int32), axis=0) > 0:
             tl.atomic_add(runtime_counters_ptr + COUNTER_INVALID_NIBBLE_CODES, 1)
             tl.store(request_valid_ptr + slot, 0)
-        scores = tl.sum(query[None, :] * key_rotated, axis=1) * softmax_scale
+
+        scores = tl.dot(query, tl.trans(key_rotated)) * softmax_scale
         if logits_soft_cap > 0:
             x = scores / logits_soft_cap
             scores = logits_soft_cap * (2.0 * tl.sigmoid(2.0 * x) - 1.0)
-        scores = tl.where(active_token, scores, -float("inf"))
-        tile_has_tokens = tl.max(active_token.to(tl.int32), axis=0) > 0
-        tile_max = tl.max(scores, axis=0)
-        next_max = tl.where(tile_has_tokens, tl.maximum(running_max, tile_max), running_max)
-        old_weight = tl.where(running_sum > 0, tl.exp(running_max - next_max), 0.0)
-        probabilities = tl.where(active_token, tl.exp(scores - next_max), 0.0)
-        next_sum = running_sum * old_weight + tl.sum(probabilities, axis=0)
-        accumulator = accumulator * old_weight + tl.sum(
-            probabilities[:, None] * values,
-            axis=0,
+        allowed = row_valid[:, None] & key_active[None, :]
+        if sliding_window > 0:
+            allowed &= key_position[None, :] >= query_position[:, None] - (sliding_window - 1)
+        scores = tl.where(allowed, scores, -float("inf"))
+        next_max = tl.maximum(running_max, tl.max(scores, axis=1))
+        # Rows that have seen no admissible key keep a -inf maximum; shift
+        # them by zero so exp() stays 0 instead of producing NaN.
+        shift = tl.where(next_max == -float("inf"), 0.0, next_max)
+        old_weight = tl.exp(running_max - shift)
+        probabilities = tl.exp(scores - shift[:, None])
+        running_sum = running_sum * old_weight + tl.sum(probabilities, axis=1)
+        accumulator = accumulator * old_weight[:, None] + tl.dot(
+            probabilities.to(activation), values
         )
         running_max = next_max
-        running_sum = next_sum
         start += block_n
 
-    output_value = tl.where(running_sum > 0, accumulator / running_sum, 0.0)
+    output_value = tl.where(
+        running_sum[:, None] > 0, accumulator / running_sum[:, None], 0.0
+    )
     request_valid = tl.load(request_valid_ptr + slot).to(tl.int1)
     output_value = tl.where(request_valid, output_value, float("nan"))
     tl.store(
         output_ptr
-        + query_token * stride_o_t
-        + query_head * stride_o_h
-        + channel * stride_o_d,
-        output_value,
-        mask=channel_mask,
+        + query_token[:, None] * stride_o_t
+        + query_head[:, None] * stride_o_h
+        + channel[None, :] * stride_o_d,
+        output_value.to(activation),
+        mask=row_valid[:, None],
     )
     lse = tl.where(running_sum > 0, running_max + tl.log(running_sum), -float("inf"))
-    tl.store(lse_ptr + query_head * stride_lse_h + query_token * stride_lse_t, lse)
+    tl.store(
+        lse_ptr + query_head * stride_lse_h + query_token * stride_lse_t,
+        lse,
+        mask=row_valid,
+    )
 
 
 def direct_prefix_attention(
@@ -964,20 +955,29 @@ def direct_prefix_attention(
     logits_soft_cap: float,
     prefix_len_cpu: int | None = None,
 ) -> None:
-    """Run packed-prefix attention without allocating a whole-cache F16 tensor."""
-    if query.shape[0] <= 0:
+    """Run packed-prefix attention without allocating a whole-cache dense tensor."""
+    num_query_tokens = query.shape[0]
+    if num_query_tokens <= 0:
         return
     max_model_len = int(layer.dgkv_token_to_group.shape[1])
     if prefix_len_cpu is not None and not 0 <= int(prefix_len_cpu) <= max_model_len:
         raise ValueError(
             f"DIRECT scheduler prefix length {prefix_len_cpu} exceeds max_model_len {max_model_len}"
         )
-    block_d = triton.next_power_of_2(query.shape[-1])
-    _direct_prefix_attention_kernel[(query.shape[0], query.shape[1])](
+    head_dim = query.shape[-1]
+    num_query_heads = query.shape[1]
+    num_kv_heads = layer.dgkv_scale_bank.shape[3]
+    if head_dim & (head_dim - 1) or num_query_heads % num_kv_heads:
+        raise ValueError("direct reader requires a power-of-two head_dim and whole GQA groups")
+    group_heads = num_query_heads // num_kv_heads
+    # 32 (token, head) rows per program keeps the fp32 accumulator in
+    # registers for head_dim 512 while still feeding tensor-core tiles.
+    block_m = max(1, 32 // group_heads)
+    block_n = 64 if head_dim <= 256 else 32
+    grid = (triton.cdiv(num_query_tokens, block_m), num_kv_heads)
+    _direct_prefix_attention_kernel[grid](
         query,
         metadata.positions,
-        metadata.seq_lens,
-        metadata.query_start_loc,
         layer.dgkv_committed_tokens,
         metadata.block_table,
         layer.dgkv_request_slots,
@@ -991,6 +991,7 @@ def direct_prefix_attention(
         layer.dgkv_runtime_counters,
         output,
         lse,
+        num_query_tokens,
         stride_q_t=query.stride(0),
         stride_q_h=query.stride(1),
         stride_q_d=query.stride(2),
@@ -1018,14 +1019,14 @@ def direct_prefix_attention(
         num_blocks=payload.shape[1],
         max_position=layer.dgkv_rope_cos_sin_cache.shape[0],
         block_size=payload.shape[2],
-        num_query_heads=query.shape[1],
-        num_kv_heads=layer.dgkv_scale_bank.shape[3],
-        head_dim=query.shape[2],
+        group_heads=group_heads,
+        head_dim=head_dim,
         sliding_window=sliding_window or 0,
         softmax_scale=scale,
         logits_soft_cap=logits_soft_cap,
-        block_n=16,
-        block_d=block_d,
+        block_m=block_m,
+        block_n=block_n,
+        rows=block_m * group_heads,
         num_warps=8,
     )
 
@@ -1154,8 +1155,9 @@ def _materialize_prefix_kernel(
         mask=matrix_mask,
         other=0.0,
     ).to(tl.float32)
-    k = (signed_k.to(tl.float32) * scale_k).to(tl.float16).to(tl.float32)
-    v = (signed_v.to(tl.float32) * scale_v).to(tl.float16).to(tl.float32)
+    activation = key_output_ptr.dtype.element_ty
+    k = (signed_k.to(tl.float32) * scale_k).to(activation).to(tl.float32)
+    v = (signed_v.to(tl.float32) * scale_v).to(activation).to(tl.float32)
     half = head_dim // 2
     paired_channel = tl.where(channel < half, channel + half, channel - half)
     signed_pair = _load_signed_nibble(
@@ -1181,7 +1183,7 @@ def _materialize_prefix_kernel(
         mask=matrix_mask,
         other=0.0,
     ).to(tl.float32)
-    paired = (signed_pair.to(tl.float32) * pair_scale).to(tl.float16).to(tl.float32)
+    paired = (signed_pair.to(tl.float32) * pair_scale).to(activation).to(tl.float32)
     rotary_channel = tl.where(channel < half, channel, channel - half)
     cos = tl.load(
         cos_sin_ptr
@@ -1189,18 +1191,18 @@ def _materialize_prefix_kernel(
         + rotary_channel[None, :] * stride_cs_d,
         mask=matrix_mask,
         other=0.0,
-    )
+    ).to(tl.float32)
     sin = tl.load(
         cos_sin_ptr
         + position[:, None] * stride_cs_p
         + (half + rotary_channel[None, :]) * stride_cs_d,
         mask=matrix_mask,
         other=0.0,
-    )
+    ).to(tl.float32)
     k_rotated = tl.where(channel[None, :] < half, k * cos - paired * sin, k * cos + paired * sin)
     output_offset = token[:, None] * stride_o_t + kv_head * stride_o_h + channel[None, :] * stride_o_d
-    tl.store(key_output_ptr + output_offset, k_rotated, mask=matrix_mask)
-    tl.store(value_output_ptr + output_offset, v, mask=matrix_mask)
+    tl.store(key_output_ptr + output_offset, k_rotated.to(activation), mask=matrix_mask)
+    tl.store(value_output_ptr + output_offset, v.to(activation), mask=matrix_mask)
     invalid = active_token & (tl.max((signed_k == -8).to(tl.int32), axis=1) > 0)
     invalid |= active_token & (tl.max((signed_v == -8).to(tl.int32), axis=1) > 0)
     if tl.max(invalid.to(tl.int32), axis=0) > 0:
@@ -1208,7 +1210,7 @@ def _materialize_prefix_kernel(
         tl.store(request_valid_ptr + slot, 0)
 
 
-def materialize_prefix_f16(
+def materialize_prefix_dense(
     layer: object,
     metadata: object,
     payload: torch.Tensor,

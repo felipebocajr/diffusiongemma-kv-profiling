@@ -1,6 +1,6 @@
 # DiffusionGemma H100/FP8 persistent KV-cache experiment
 
-The main experiment is migrating to one H100, a pinned FP8 DiffusionGemma checkpoint, vLLM, FlashAttention-4, and GPU sampling. It will compare `KV_F16` against the project-specific `INT4_CANVAS256` format for the persistent causal encoder cache. The A100/Q8_0/llama.cpp implementation remains in place as a preliminary result while the new H100 path is validated.
+The main experiment is migrating to one H100, a pinned FP8 DiffusionGemma checkpoint, vLLM, FlashAttention-4, and GPU sampling. It will compare `KV_BF16`, the model's native bfloat16 KV cache, against the project-specific `INT4_CANVAS256` format for the persistent causal encoder cache. The A100/Q8_0/llama.cpp implementation remains in place as a preliminary result while the new H100 path is validated.
 
 ## H100 INT4 implementation
 
@@ -33,7 +33,7 @@ DGKV_INPUT_STAGING_AUTHORIZED=1 \
 ```
 
 The H100 run is offline-only. The formal comparison forces
-`enforce_eager=True` in `KV_F16`, `INT4_DEQUANT_F16_VALIDATE`, and
+`enforce_eager=True` in `KV_BF16`, `INT4_DEQUANT_BF16_VALIDATE`, and
 `INT4_CANVAS256`; CUDA Graph replay belongs to a separate operational study.
 After publishing the commit-addressed image and explicitly starting the
 authorized Pod, create a fresh artifact root with:

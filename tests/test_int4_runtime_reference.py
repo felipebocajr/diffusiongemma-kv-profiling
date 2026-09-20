@@ -13,6 +13,7 @@ from dgkv.int4_runtime.reference import (
     direct_packed_prefix_attention,
     full_dequant_prefix_attention,
     quantize_kv_group,
+    round_to_bfloat16,
     split_attention_direct,
 )
 from dgkv.int4_runtime.telemetry import INT4Telemetry
@@ -27,7 +28,7 @@ def _rope_cache(max_position: int, head_dim: int) -> np.ndarray:
     return np.concatenate((np.cos(angles), np.sin(angles)), axis=1).astype(np.float32)
 
 
-def _build_two_group_cache(*, keep_f16_shadow: bool = False):
+def _build_two_group_cache():
     rng = np.random.default_rng(42)
     geometry = LayerGeometry(0, 4, 2, 4, None)
     metadata = DGKVRequestMetadata(1, 4, 16, num_layers=1)
@@ -38,7 +39,6 @@ def _build_two_group_cache(*, keep_f16_shadow: bool = False):
         request_slots=1,
         max_groups=4,
         max_model_len=16,
-        keep_f16_shadow=keep_f16_shadow,
     )
     block_table = np.array([[2, 0, 3, 1]], dtype=np.int32)
     physical_slots_by_group = (
@@ -95,10 +95,40 @@ def test_paged_read_handles_noncontiguous_physical_blocks() -> None:
     np.testing.assert_array_equal(positions, np.array([3, 4, 5]))
     assert payload_bytes == 2 * 3 * 2 * 2
     assert scale_bytes == 2 * 2 * 4 * 2
+    # Dequantized values are exactly representable in the bf16 activation dtype.
+    np.testing.assert_array_equal(k, round_to_bfloat16(k))
+    np.testing.assert_array_equal(v, round_to_bfloat16(v))
 
 
-def test_direct_group_reads_match_complete_f16_materialization_attention() -> None:
-    cache, metadata, block_table, _ = _build_two_group_cache(keep_f16_shadow=True)
+def test_round_to_bfloat16_matches_round_to_nearest_even() -> None:
+    values = np.array(
+        [
+            1.0,
+            1.0 + 2.0**-8,  # halfway between 1 and the next bf16: ties to even (1.0)
+            1.0 + 3 * 2.0**-8,  # halfway, rounds up to the even 1 + 2^-6
+            1.0 + 2.0**-9,  # below halfway, rounds down
+            -2.5,
+            0.0,
+            np.inf,
+        ],
+        dtype=np.float32,
+    )
+    rounded = round_to_bfloat16(values)
+    np.testing.assert_array_equal(
+        rounded,
+        np.array([1.0, 1.0, 1.0 + 2.0**-6, 1.0, -2.5, 0.0, np.inf], dtype=np.float32),
+    )
+    assert np.isnan(round_to_bfloat16(np.array([np.nan], dtype=np.float32)))[0]
+    # Every result must survive a second rounding unchanged.
+    rng = np.random.default_rng(0)
+    sample = rng.normal(size=4096).astype(np.float32) * 1000
+    once = round_to_bfloat16(sample)
+    np.testing.assert_array_equal(round_to_bfloat16(once), once)
+    assert np.all(np.abs(once - sample) <= np.abs(sample) * 2.0**-8)
+
+
+def test_direct_group_reads_match_complete_dense_materialization_attention() -> None:
+    cache, metadata, block_table, _ = _build_two_group_cache()
     rng = np.random.default_rng(7)
     query = rng.normal(size=(2, 4, 4)).astype(np.float32)
     query_positions = np.array([6, 7], dtype=np.int32)
@@ -142,8 +172,8 @@ def test_split_prefix_and_current_attention_matches_one_dense_attention() -> Non
     rope = _rope_cache(16, 4)
     query = rng.normal(size=(2, 4, 4)).astype(np.float32)
     current_k_pre = rng.normal(size=(2, 2, 4)).astype(np.float32)
-    current_k_post = apply_neox_rope(current_k_pre, current_positions, rope).astype(np.float16)
-    current_v = rng.normal(size=(2, 2, 4)).astype(np.float16)
+    current_k_post = round_to_bfloat16(apply_neox_rope(current_k_pre, current_positions, rope))
+    current_v = round_to_bfloat16(rng.normal(size=(2, 2, 4)).astype(np.float32))
     telemetry = INT4Telemetry()
 
     split_output, split_lse = split_attention_direct(
@@ -160,13 +190,13 @@ def test_split_prefix_and_current_attention_matches_one_dense_attention() -> Non
         current_is_causal=False,
     )
     validation_telemetry = INT4Telemetry()
-    prefix_k_pre, prefix_v, prefix_positions = cache.materialize_committed_f16(
+    prefix_k_pre, prefix_v, prefix_positions = cache.materialize_committed_dense(
         slot=0,
         block_table=block_table,
         metadata=metadata,
         telemetry=validation_telemetry,
     )
-    prefix_k_post = apply_neox_rope(prefix_k_pre, prefix_positions, rope).astype(np.float16)
+    prefix_k_post = round_to_bfloat16(apply_neox_rope(prefix_k_pre, prefix_positions, rope))
     dense_output, dense_lse = dense_attention(
         query,
         np.concatenate((prefix_k_post, current_k_post), axis=0),
