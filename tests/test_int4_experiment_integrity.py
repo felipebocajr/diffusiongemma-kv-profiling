@@ -897,3 +897,61 @@ def test_aggregate_filters_quality_entries_with_dict_specs() -> None:
     assert gsm8k_entries[0][0]["process_id"] == "24-quality-gsm8k-kv_bf16"
     assert len(humaneval_entries) == 1
     assert humaneval_entries[0][0]["process_id"] == "26-quality-humaneval-kv_bf16"
+
+
+def test_the_real_data_stage_payload_passes_the_real_reference_walker(
+    staged_volume: Path,
+) -> None:
+    """Every `path`-shaped key stage 00 emits must be an artifact that exists.
+
+    The orchestrator's walker reads a bare ``path`` key as a file that must
+    exist on the persistent volume, so a payload field holding a name relative
+    to anything else fails stage 00 against its own result. That is exactly
+    what ``model.fingerprint.files[0].path is missing: .gitattributes`` was on
+    the pod on 2026-09-20, and a fabricated payload cannot catch it: the dry
+    run substitutes the worker, so only the real payload exercises this.
+    """
+    from dgkv.int4_runtime.config import load_h100_int4_config
+    from dgkv.int4_runtime.input_stage import (
+        _inputs_manifest_payload,
+        validate_gsm8k_lock,
+        validate_humaneval_lock,
+        validate_offline_h100_inputs,
+    )
+    from dgkv.v1_test_benchmark import (
+        MODEL_STAGE_MANIFEST,
+        build_model_stage_manifest,
+        load_v1_test_config,
+    )
+
+    config = load_h100_int4_config(CONFIG)
+    v1_config = load_v1_test_config(ROOT / "configs" / "h100_fp8_v1_test.yaml")
+    hf_home = staged_volume / "hf"
+    snapshot = next(hf_home.rglob("*/snapshots/*"))
+    # A dotfile sorts first, so a mis-typed fingerprint entry surfaces here the
+    # same way it did on the pod.
+    (snapshot / ".gitattributes").write_bytes(b"* text=auto\n")
+    atomic_write_json(
+        hf_home / MODEL_STAGE_MANIFEST,
+        build_model_stage_manifest(hf_home, v1_config, snapshot),
+    )
+    atomic_write_json(
+        staged_volume / "inputs_manifest.json",
+        _inputs_manifest_payload(
+            staged_volume,
+            config,
+            validate_gsm8k_lock(staged_volume, config),
+            validate_humaneval_lock(staged_volume, config),
+        ),
+    )
+    artifacts = staged_volume / "artifacts"
+
+    payload = validate_offline_h100_inputs(config, artifacts)
+
+    assert payload["model"]["content_verified"] is True
+    assert [entry["file_relative_path"] for entry in payload["model"]["fingerprint"]["files"]] == [
+        ".gitattributes",
+        "model.safetensors",
+    ]
+    # No exception: every reference stage 00 emits resolves to a real file.
+    _validate_result_references(artifacts, {"stage": "data", **payload})

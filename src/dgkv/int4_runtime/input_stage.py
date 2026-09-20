@@ -740,14 +740,18 @@ def model_stage_fingerprint(root: Path, v1_config: Any) -> dict[str, Any]:
             raise InputStageError(f"offline model-stage size mismatch: {relative}")
         stats.append(
             {
-                "path": str(relative),
+                # Named for the `_relative_path` convention the orchestrator's
+                # result-reference walker relies on: a bare ``path`` key means
+                # a file on the persistent volume that must exist, and these
+                # are names inside the model snapshot, not artifact references.
+                "file_relative_path": str(relative),
                 "size_bytes": int(status.st_size),
                 "mtime_ns": int(status.st_mtime_ns),
             }
         )
     return {
         "stage_manifest_sha256": sha256_file(manifest_path),
-        "files": sorted(stats, key=lambda item: item["path"]),
+        "files": sorted(stats, key=lambda item: item["file_relative_path"]),
     }
 
 

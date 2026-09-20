@@ -124,6 +124,30 @@ The pod's own host had no free GPU for about eight minutes on 2026-09-19;
 `runpodctl pod start` returns a 500 with `not enough free GPUs` until it does.
 Retry rather than creating a second pod.
 
+## Smoke attempts
+
+| # | Image | Stage reached | Outcome |
+|---|---|---|---|
+| 1 | `dbc0fcca…` | `00-data-stage` | `config_contract_sha256` mismatch — the bfloat16 config invalidated the staged manifest. Fixed by the reseal below. |
+| 2 | `94180f84…` | `00-data-stage` | `model.fingerprint.files[0].path is missing: .gitattributes`. Fixed in `input_stage.py`; see below. |
+
+The second failure is a defect in the stat-only fingerprint that replaced
+per-stage re-hashing. The orchestrator's result-reference walker reads a bare
+`path` key as a file that must exist on the volume, and the fingerprint's
+entries are names **inside the model snapshot**. Stage 00 therefore failed
+against its own result, with a correct fingerprint. The key is now
+`file_relative_path`, which the walker's existing `_relative_path` convention
+skips.
+
+`tests/test_experiment_dry_run.py` could not catch it — it substitutes the
+worker and fabricates payloads. The new
+`test_the_real_data_stage_payload_passes_the_real_reference_walker` drives the
+**real** stage-00 payload through the **real** walker over a staged volume
+built by the `staged_volume` fixture, and reproduces the pod's exact message
+against the pre-fix code.
+
+Both smoke attempts cost about 5 minutes of pod time each.
+
 ## Resealing the inputs manifest
 
 `inputs_manifest.json` binds the staged bytes to the configuration that
@@ -175,7 +199,7 @@ run. The full-run estimate stays a projection until the smoke run lands.
 
 ## Verified offline
 
-- `uv run pytest`: 409 tests, including the patched-vLLM modules when
+- `uv run pytest`: 410 tests, including the patched-vLLM modules when
   `DGKV_PATCHED_VLLM_ROOT` is set.
 - `tests/test_experiment_dry_run.py` drives the real orchestrator over the real
   30-process plan, including `--keep-going` and a sealed smoke root.
