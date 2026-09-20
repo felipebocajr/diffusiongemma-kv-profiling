@@ -867,7 +867,8 @@ def _allocate_memory(
                     config.block_size,
                     geometry.num_kv_heads,
                     geometry.head_dim,
-                    dtype=torch.float16,
+                    # The dense baseline cache holds the model's activations.
+                    dtype=torch.bfloat16,
                     device="cuda",
                 )
             )
