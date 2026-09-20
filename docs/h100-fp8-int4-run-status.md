@@ -148,6 +148,66 @@ against the pre-fix code.
 
 Both smoke attempts cost about 5 minutes of pod time each.
 
+## Smoke run 4 of 2026-09-20: every stage type has now executed
+
+Image `b909d6e6…` (commit `0a6d6b3`), pod `e158m089whq194`, 45 min, USD 2.61.
+All 30 processes ran. Two defects were found and fixed; a third stage was
+proven by diagnostic. **Nothing here is a result** — it is a smoke root.
+
+### Measured
+
+| Capacity | `KV_BF16` bytes | `INT4_CANVAS256` bytes | Ratio |
+|---|---|---|---|
+| 1,024 | 230,686,720 | 58,581,069 | 3.938x |
+| 16,384 | 3,690,987,520 | 937,296,729 | 3.938x |
+| 65,536 | 14,763,950,080 | 3,749,186,841 | 3.938x |
+| 131,072 | 29,527,900,160 | 7,498,373,657 | 3.938x |
+
+Throughput, six interleaved timed generations of 1,024 tokens:
+`KV_BF16` median 167.4 TPS (147.3-181.2, 20% spread), `INT4_CANVAS256` median
+30.9 TPS (29.4-31.0, 5% spread). **INT4 is 5.42x slower**, down from the 33x
+of the pre-rewrite reader.
+
+Tokens per forward: `KV_BF16` was 7.4203 in all three runs (138 denoising
+forwards, bit-identical); `INT4_CANVAS256` gave 6.74, 6.92 and 7.11 (152, 148
+and 144 forwards). INT4 needs 4-10% more denoising steps *and* varies run to
+run where the dense path does not. Unexplained; see open questions.
+
+Reader parity over 5,688,524,800 compared elements: 45 violations, rate
+7.9e-09, worst element 1.43x tolerance, `rope_max_relative_error` exactly 0.0,
+`lse_max_abs_error` 9.54e-06, all 30 layers compared.
+
+Quality at smoke scale was 8/8 GSM8K and 4/4 HumanEval in both modes, which
+discriminates nothing; it proves the chat template, the `####` extraction, the
+code extraction and the sandbox all work.
+
+### Defect 3: stage handoff raced the driver
+
+`07-memory-1024-int4_canvas256` failed with "the H100 already has compute
+processes" while the stages either side passed. A finished worker still holds
+the GPU while the driver tears its CUDA context down, and the next stage opens
+by asserting the card is idle. Fixed by having the parent wait, bounded, for
+the driver to report no compute processes. Resume re-ran the stage and it
+passed, which confirms the diagnosis.
+
+### Defect 4: the aggregate could never pass its own profile check
+
+Stage 29 executed for the first time anywhere and failed with "profile report
+CSV differs from raw schema-2 telemetry". `csv.DictWriter` writes CRLF;
+`Path.read_text` translates CRLF to LF on the way in; aggregation compared the
+two. The check could never pass, so **every formal run would have died at the
+last stage after hours of GPU time**. Fixed by decoding the bytes.
+
+With only that comparison neutralised, `_aggregate` ran to completion against
+the real artifacts on the pod, so it was the single remaining defect in the
+stage.
+
+### Projected formal run
+
+From measured per-example cost: **5.12 h, USD 17.87** at USD 3.49/hr. GSM8K
+INT4 dominates at 3.6 h (9.76 s/example against 1.55 s for the dense arm).
+The run is resumable across pod sessions, so it need not fit one budget.
+
 ## Smoke run 3 of 2026-09-20: both stage-03 defects are fixed
 
 Image `7d87c9fd…`, commit `cf3c617`. Stages 00 through 03 passed; stage 04
@@ -244,7 +304,7 @@ run. The full-run estimate stays a projection until the smoke run lands.
 
 ## Verified offline
 
-- `uv run pytest`: 420 tests, including the patched-vLLM modules when
+- `uv run pytest`: 424 tests, including the patched-vLLM modules when
   `DGKV_PATCHED_VLLM_ROOT` is set.
 - `tests/test_experiment_dry_run.py` drives the real orchestrator over the real
   30-process plan, including `--keep-going` and a sealed smoke root.
@@ -260,9 +320,14 @@ run. The full-run estimate stays a projection until the smoke run lands.
    run-to-run noise under any throughput difference.
 3. **Schema-2 CUDA Event profiling has never produced data anywhere.** Stages
    22 through 24 are unexercised until the smoke run.
-4. **The rewritten reader's speed is unknown.** If it stays far behind
-   FlashAttention, the throughput result is about this implementation, not
-   about INT4 caching, and must be reported that way.
+4. **The rewritten reader is 5.42x slower than FlashAttention.** Measured, not
+   unknown. The throughput result is therefore about this implementation, not
+   about INT4 caching in principle, and must be reported that way.
+5. **INT4 needs more denoising forwards than the dense path, and varies.**
+   `KV_BF16` used 138 forwards in all three timed runs; `INT4_CANVAS256` used
+   152, 148 and 144. Quantization appears to perturb the diffusion trajectory,
+   and unlike the dense path it is not run-to-run deterministic. This is a
+   quality-adjacent finding that the formal quality stages must speak to.
 
 ## Deliberately not fixed
 
