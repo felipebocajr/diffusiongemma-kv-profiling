@@ -3257,7 +3257,16 @@ def _aggregate(
                 "output_max_abs_error",
                 "output_max_tolerance_ratio",
                 "output_violations",
+                # The count alone means nothing without the population it came
+                # from: 45 is either a catastrophe or 7.9e-09, and only the
+                # rate says which.
+                "output_elements",
+                "output_violation_rate",
+                "output_nonfinite",
                 "lse_max_abs_error",
+                "lse_finiteness_mismatches",
+                "layers_compared",
+                "records",
                 "tolerances",
                 "passed",
             )

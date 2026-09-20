@@ -171,6 +171,9 @@ reason about the INT4 contract.
 - Everything persistent lives under `/workspace/dgkv-data`, never container storage.
 - Artifacts live only on the volume until `scripts/fetch_h100_artifacts.sh --pod-id <id>`
   copies them here. Retrieve before stopping a Pod for the last time.
+- `summary.json` is 33 keys of nested JSON and `state.json` is orchestration
+  bookkeeping; render a run as prose and tables with
+  `python3 scripts/report_h100_run.py <artifact-root> [--markdown out.md]`.
 
 ## Other agent configs
 
