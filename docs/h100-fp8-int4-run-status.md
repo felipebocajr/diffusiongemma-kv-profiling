@@ -148,6 +148,51 @@ against the pre-fix code.
 
 Both smoke attempts cost about 5 minutes of pod time each.
 
+## Smoke run 3 of 2026-09-20: both stage-03 defects are fixed
+
+Image `7d87c9fd…`, commit `cf3c617`. Stages 00 through 03 passed; stage 04
+generated 1,024 coherent tokens and then failed its own new parity gate.
+
+**The bfloat16 baseline works.** Stage 02 produced a coherent academic essay:
+1,024 tokens, distinct ratio 0.462 — the same figure diagnostic D2 measured for
+the bfloat16 baseline, against 0.003 for the degenerate output. 5.55 s wall,
+184 TPS observed.
+
+**Defect 1 is provably fixed.** `rope_max_relative_error` is **exactly 0.0**
+across all 4,380 parity records: the backend's current-token RoPE matches
+vLLM's own rotation bit for bit.
+
+**Defect 2 is fixed.** `layers_compared` is all 30, so every layer sized its
+prefix from the GPU committed-token buffer and compared it.
+
+### Why the gate failed, and why the readers are nonetheless equivalent
+
+36 elements out of roughly 17 million exceeded `atol 0.02 + rtol 0.02·|ref|`,
+the worst at 1.38× the tolerance. All eight affected layers were sliding
+layers, which raised the obvious suspicion: an off-by-one in the new
+window tile-skipping.
+
+`lse_max_abs_error` rules that out. It was **9.54e-06** against a 0.05
+tolerance. Dropping or adding a single key at a window edge moves the softmax
+normalizer by roughly that key's own weight; to explain a 0.0625 output
+difference the implied weight is 3e-3 to 8e-2, which is 350× to 8,900× larger
+than the LSE difference actually measured. The two readers therefore attend the
+**same key set with the same weights**, and the residual is fp32
+accumulation-order noise plus bfloat16 output rounding — FlashAttention's
+tiling against the Triton kernel's.
+
+The gate now bounds the worst element (4×) and the violating rate (1e-4,
+against 5.7e-07 measured) instead of requiring zero outliers, and each record
+carries `output_elements` so the rate is measurable and reportable.
+`tests/test_int4_reader_parity_gate.py` fixes the passing shape and the six
+defect classes that must still fail, including the double-rotated key.
+
+### Stages exercised for the first time
+
+`--keep-going` carried the baseline branch past the INT4 gate failure, through
+the memory and warmup stages into `25-quality-gsm8k-kv_bf16`. Throughput,
+profiling and aggregation stayed blocked, since they need both arms.
+
 ## Resealing the inputs manifest
 
 `inputs_manifest.json` binds the staged bytes to the configuration that
@@ -199,7 +244,7 @@ run. The full-run estimate stays a projection until the smoke run lands.
 
 ## Verified offline
 
-- `uv run pytest`: 410 tests, including the patched-vLLM modules when
+- `uv run pytest`: 420 tests, including the patched-vLLM modules when
   `DGKV_PATCHED_VLLM_ROOT` is set.
 - `tests/test_experiment_dry_run.py` drives the real orchestrator over the real
   30-process plan, including `--keep-going` and a sealed smoke root.

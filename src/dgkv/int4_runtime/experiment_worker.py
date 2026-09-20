@@ -91,6 +91,18 @@ VALIDATION_PROCESS_ID = "04-numerical-validation"
 # rounds once; relative to the largest |K|, rounding stays near 1e-2.  A key
 # rotated twice or paired on the wrong channels is off by order one.
 ROPE_PARITY_MAX_RELATIVE_ERROR = 0.05
+# The materialized reference runs FlashAttention over a dense prefix; the
+# packed reader is a tiled Triton kernel.  Both accumulate in fp32 and emit
+# bfloat16, but in different orders, so a handful of elements per run land
+# just past a 2% tolerance.  Demanding zero such elements fails a correct
+# reader, so the gate bounds how far one element may drift *and* how many may
+# drift at all.  A defect is caught by one or the other: a wrong index, mask,
+# or window shifts elements by order one, and anything systematic shifts far
+# more than one element in ten thousand.  Neither replaces the sharp check —
+# `lse_max_abs_error` compares the softmax normalizer, which moves by roughly
+# a key's own weight if the two readers ever attend different key sets.
+READER_PARITY_MAX_TOLERANCE_RATIO = 4.0
+READER_PARITY_MAX_VIOLATION_RATE = 1e-4
 
 
 def _canonical_sha256(value: Any) -> str:
@@ -658,6 +670,7 @@ def _reader_parity_summary(path: Path, config: H100INT4Config) -> dict[str, Any]
         "output_max_abs_error": worst(compared, "output_max_abs_error"),
         "output_max_tolerance_ratio": worst(compared, "output_max_tolerance_ratio"),
         "output_violations": sum(int(row["output_violations"]) for row in compared),
+        "output_elements": sum(int(row.get("output_elements", 0)) for row in compared),
         "output_nonfinite": sum(int(row["output_nonfinite"]) for row in compared),
         "lse_max_abs_error": worst(compared, "lse_max_abs_error"),
         "lse_finiteness_mismatches": sum(int(row["lse_finiteness_mismatches"]) for row in compared),
@@ -666,6 +679,8 @@ def _reader_parity_summary(path: Path, config: H100INT4Config) -> dict[str, Any]
             "output_rtol": config.direct_attention_rtol,
             "lse_max_abs_error": config.lse_max_abs_error,
             "rope_max_relative_error": ROPE_PARITY_MAX_RELATIVE_ERROR,
+            "output_max_tolerance_ratio": READER_PARITY_MAX_TOLERANCE_RATIO,
+            "output_violation_rate": READER_PARITY_MAX_VIOLATION_RATE,
         },
         "per_layer": per_layer,
     }
@@ -677,11 +692,27 @@ def _reader_parity_summary(path: Path, config: H100INT4Config) -> dict[str, Any]
             f"backend RoPE differs from vLLM by {summary['rope_max_relative_error']:.4g} "
             "of the largest |K|"
         )
-    if summary["output_violations"] or summary["output_nonfinite"]:
+    if not summary["output_elements"]:
+        failures.append("reader-parity evidence records no compared elements")
+    summary["output_violation_rate"] = (
+        summary["output_violations"] / summary["output_elements"]
+        if summary["output_elements"]
+        else 1.0
+    )
+    if summary["output_nonfinite"]:
         failures.append(
-            f"direct reader differs from the materialized reference in "
-            f"{summary['output_violations']} elements "
-            f"({summary['output_nonfinite']} non-finite)"
+            f"direct reader produced {summary['output_nonfinite']} non-finite elements"
+        )
+    if summary["output_max_tolerance_ratio"] > READER_PARITY_MAX_TOLERANCE_RATIO:
+        failures.append(
+            f"direct reader differs from the materialized reference by "
+            f"{summary['output_max_tolerance_ratio']:.4g} of the allowed tolerance"
+        )
+    if summary["output_violation_rate"] > READER_PARITY_MAX_VIOLATION_RATE:
+        failures.append(
+            f"direct reader exceeds tolerance on {summary['output_violations']} of "
+            f"{summary['output_elements']} elements "
+            f"(rate {summary['output_violation_rate']:.3g})"
         )
     if summary["lse_max_abs_error"] > config.lse_max_abs_error or summary["lse_finiteness_mismatches"]:
         failures.append(

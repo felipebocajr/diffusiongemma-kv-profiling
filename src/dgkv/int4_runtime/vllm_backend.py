@@ -504,6 +504,10 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             both_finite, (direct_lse - prefix_lse).abs(), torch.zeros_like(prefix_lse)
         )
         return {
+            # The element count makes the violation *rate* computable: two
+            # correct readers accumulating in different orders leave a thin
+            # tail, and a rate is the only way to tell that tail from a defect.
+            "output_elements": int(direct_output.numel()),
             "output_max_abs_error": float(error.max().item()),
             "output_max_tolerance_ratio": float((error / tolerance).max().item()),
             "output_violations": int((error > tolerance).sum().item()),
