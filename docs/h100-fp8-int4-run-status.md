@@ -400,6 +400,11 @@ the manifest only when `config_contract_sha256` is the single differing field.
 
 ## Next actions
 
+0. Kernel-level profile (diagnostic, in progress): `scripts/profile_kernels.py`
+   on the unchanged image, both modes, then
+   `python3 -m dgkv.int4_runtime.kernel_profile` locally, to split the 38.6 ms
+   of `KV_BF16` `step_other` into the report's per-step components and measure
+   the idle time between eager launches.
 1. Re-project the formal run from smoke run 5's per-example costs.
 2. Start pod `vy2rkv05hlzmre` and run `--all`. If its host has no free GPU,
    create a new pod on the same volume, as on 2026-09-21. Retrieve the

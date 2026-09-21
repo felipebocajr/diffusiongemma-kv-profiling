@@ -76,6 +76,17 @@ VIRTUAL_ENV=.venv-triton36 uv pip install triton==3.6.0 numpy
 On a pod, `python3 /opt/dgkv/scripts/bench_packed_reader.py` times the reader
 without loading the model. It is a tuning diagnostic, not a result.
 
+Where a denoise step's GPU time goes, per component, comes from a torch-profiler
+trace. The capture script is committed and copied to the pod, not baked into the
+image; the analyzer runs locally on the fetched directory:
+
+```bash
+# On the pod, with the container environment from /proc/1/environ:
+python3 /workspace/dgkv-data/diagnostics/profile_kernels.py --script-commit <sha>
+# Locally, after scripts/fetch_h100_artifacts.sh:
+uv run python -m dgkv.int4_runtime.kernel_profile <kernel-profile-dir> --markdown out.md
+```
+
 CPU diagnostics that need neither GPU nor model:
 
 ```bash
