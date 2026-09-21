@@ -432,7 +432,9 @@ def _telemetry_steps(path: Path, request_id: str | None) -> list[dict[str, Any]]
         if not line.strip():
             continue
         record = json.loads(line)
-        if record.get("request_id") == request_id:
+        # The engine suffixes the user-visible request id: "0" -> "0-a8929cc1".
+        recorded = str(record.get("request_id"))
+        if recorded == request_id or recorded.startswith(f"{request_id}-"):
             return list(record.get("steps") or [])
     return []
 

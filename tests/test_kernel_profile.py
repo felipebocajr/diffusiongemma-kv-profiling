@@ -110,8 +110,8 @@ def _write_mode(root: Path, trace: TraceBuilder, *, max_iterations: int = 2) -> 
         for index in range(20)
     ]
     telemetry = [
-        {"request_id": "ref", "steps": steps},
-        {"request_id": "prof", "steps": [dict(step, cuda_seconds=0.0003) for step in steps]},
+        {"request_id": "ref-1a2b", "steps": steps},
+        {"request_id": "prof-3c4d", "steps": [dict(step, cuda_seconds=0.0003) for step in steps]},
     ]
     (mode_dir / "vllm_telemetry.jsonl").write_text("".join(json.dumps(r) + "\n" for r in telemetry))
     capture = {

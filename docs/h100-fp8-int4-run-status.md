@@ -40,6 +40,44 @@ The run took 31 minutes (16:48–17:20 UTC). **Nothing here is a result.**
 - **Quality is 8/8 GSM8K in both modes** at smoke scale, which discriminates
   nothing.
 
+## Kernel-level profile of 2026-09-21 (`diagnostics/kernel-profile-20260921T191900Z`)
+
+A diagnostic, not a result. It ran `scripts/profile_kernels.py` at commit
+`77da1e8` on the unchanged image `ca2b50ea…`, on pod `vtmo7ri0dawut2`. It
+recorded ten denoise steps per mode (step indices 2–11, prefix 4,096, 256-token
+canvas) and was analyzed with `python3 -m dgkv.int4_runtime.kernel_profile`.
+0% of kernel time is unattributed. The rendered tables are in
+`kernel_profile.md` beside the trace.
+
+GPU kernel time per denoise step, compared with the report's 12.63 ms step:
+
+| Report bar | Report | `KV_BF16` | `INT4_CANVAS256` |
+|---|---:|---:|---:|
+| MoE experts | 4.66 | 7.19 | 7.07 |
+| Sampling (incl. lm_head 0.75) | 3.06 | 2.76 | 2.75 |
+| Attention | 1.84 | 2.27 | 39.41 |
+| Shared expert | 1.12 | 0.98 | 0.96 |
+| Attention output projection | 1.06 | 0.62 | 0.59 |
+| FFN norm + route | 0.64 | 0.90 | 0.88 |
+| Other | 0.25 | 0.45 | 0.48 |
+| Not in the report (QKV proj, q/k/v and layer norms) | — | 1.10 | 1.09 |
+| **Kernel total** | 12.63 | **16.26** | **53.24** |
+| Unprofiled step (CUDA events) | — | 40.51 | 93.88 |
+| GPU idle between launches | — | 24.26 (60%) | 40.64 (43%) |
+
+- **`KV_BF16` kernel time is only 1.3× the report's.** Most of the gap to the
+  report is idle time between eager-mode launches, not slow kernels. The one
+  kernel-level excess is the FP8 MoE grouped GEMM: 5.6 ms of its 7.19 ms.
+- **INT4 attention is the packed reader.** `_direct_prefix_attention_kernel`
+  takes 36.8 ms per step over 30 calls. The schema-2 profile measured
+  `packed_prefix_attention` at 41.7 ms, which includes its launch gaps. The
+  cache write, `_quantize_store_kernel`, takes 0.83 ms.
+- **The schema-2 CUDA events overstate kernel time.** Dense attention measured
+  8.04 ms there against 2.27 ms of kernels here: the events bracket launches
+  and gaps, not only kernels.
+- **The profiler slows the host.** The profiled steps took 87.9 ms (BF16) and
+  146.2 ms (INT4). Only the unprofiled times are used for the idle figures.
+
 ## Packed-reader register spills and per-prompt recompiles (2026-09-21)
 
 ### Where INT4 time went
@@ -400,11 +438,6 @@ the manifest only when `config_contract_sha256` is the single differing field.
 
 ## Next actions
 
-0. Kernel-level profile (diagnostic, in progress): `scripts/profile_kernels.py`
-   on the unchanged image, both modes, then
-   `python3 -m dgkv.int4_runtime.kernel_profile` locally, to split the 38.6 ms
-   of `KV_BF16` `step_other` into the report's per-step components and measure
-   the idle time between eager launches.
 1. Re-project the formal run from smoke run 5's per-example costs.
 2. Start pod `vy2rkv05hlzmre` and run `--all`. If its host has no free GPU,
    create a new pod on the same volume, as on 2026-09-21. Retrieve the
