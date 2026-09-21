@@ -5,8 +5,8 @@ Operational state of the experiment. `AGENTS.md` holds the invariants and
 now* and what to do next. Update it when the state changes.
 
 Last updated: 2026-09-21, after removing the packed reader's register spills
-and the per-prompt kernel recompiles. Both changes are verified offline and are
-not yet in an image.
+and the per-prompt kernel recompiles (commit `820bdff`, image `6b971514…`).
+Both changes are verified offline; their smoke run is next.
 
 ## Where the experiment stands
 
@@ -14,9 +14,8 @@ not yet in an image.
 Smoke run 4 (image `b909d6e6…`) executed all 30 processes. It found two
 defects, fixed since in commits `19db470` and `ed1605b`. The next change makes
 the INT4 reader stop spilling registers and stops the INT4 kernels from
-recompiling for every prompt length; see the next section. All three changes
-are unreleased, so the next image carries them together, and a smoke run on it
-has to precede the formal run.
+recompiling for every prompt length; see the next section. Image `6b971514…`
+carries all three, and a smoke run on it has to precede the formal run.
 
 The plan has 30 processes, the control is `KV_BF16`, and `--smoke` exercises
 every stage type before the formal run.
@@ -209,10 +208,10 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 | | |
 |---|---|
 | Branch | `experiment/h100-fp8-int4` |
-| Source commit | `0a6d6b354be6a5719bda60f014d04d4f54f0664e` |
-| Image digest | `sha256:b909d6e6a3d748bd58030ba51ec712197fe936f5f0aa7d18f6a78817c3a69dbe` |
-| Previous image | `sha256:289eb17b21d9e675ccd081897a94fe4d482a3922ab08f2653572de323ee48b89` (commit `ef8dd68`), the last one that ever ran |
-| Pod | `d9okfzw1czn6cz`, **stopped** |
+| Source commit | `820bdff9f8d508c7fa6397a1dac842fedd12316d` |
+| Image digest | `sha256:6b9715144f64ddaacdf8d7955e93314fa3f8e5e2ece2edfce7d97a88c78f7efd` |
+| Previous image | `sha256:b909d6e6a3d748bd58030ba51ec712197fe936f5f0aa7d18f6a78817c3a69dbe` (commit `0a6d6b3`), smoke run 4 |
+| Pod | `e158m089whq194`, on the new image |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |
 
 The pod's own host had no free GPU for about eight minutes on 2026-09-19;
