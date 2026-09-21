@@ -15,7 +15,8 @@ COPY configs/h100_fp8_int4.yaml configs/h100_fp8_v1_test.yaml ./configs/
 COPY prompts ./prompts
 COPY patches/vllm ./patches/vllm
 COPY scripts/run_h100_fp8_int4_experiment.sh \
-  scripts/package_h100_fp8_int4_artifact.sh ./scripts/
+  scripts/package_h100_fp8_int4_artifact.sh \
+  scripts/bench_packed_reader.py ./scripts/
 COPY docker/start-h100-fp8-int4.sh ./docker/
 
 RUN printf '%s\n' "${DGKV_SOURCE_COMMIT}" | grep -Eq '^[0-9a-f]{40}$' \

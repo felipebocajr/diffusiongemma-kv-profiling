@@ -6,6 +6,8 @@ __pycache__/
 .coverage
 htmlcov/
 .venv/
+# Side environments for the CPU kernel checks (CLAUDE.md).
+.venv-*/
 
 # Jupyter
 .ipynb_checkpoints/

@@ -51,7 +51,8 @@ def _get_triton_kernels():
         triton_mock = MagicMock()
         triton_mock.cdiv = lambda a, b: (a + b - 1) // b
         triton_mock.next_power_of_2 = lambda n: 1 << (n - 1).bit_length()
-        triton_mock.jit = lambda fn: fn
+        # Both ``@triton.jit`` and ``@triton.jit(do_not_specialize=...)``.
+        triton_mock.jit = lambda fn=None, **_: fn if fn is not None else (lambda inner: inner)
         triton_utils_mod.tl = tl_mock
         triton_utils_mod.triton = triton_mock
         vllm_mod.triton_utils = triton_utils_mod
@@ -564,9 +565,10 @@ def test_triton_kernels_source_contains_all_seven_hardening_fixes() -> None:
     assert "block_table_ptr + slot * stride_bt_row + (token // block_size) * stride_bt_block" in source
     assert "stride_bt_row=metadata.block_table.stride(0)" in source
 
-    # Fix 7: Dequantized values rounded to the activation dtype in the direct reader
-    assert "key_value = (signed_k.to(tl.float32) * scale_k).to(activation).to(tl.float32)" in source
-    assert "key_pair = (signed_pair.to(tl.float32) * scale_pair).to(activation).to(tl.float32)" in source
+    # Fix 7: Dequantized values rounded to the activation dtype in the direct
+    # reader, which holds K as its two RoPE halves.
+    assert "key_value_low = (key_low.to(tl.float32) * scale_low).to(activation).to(tl.float32)" in source
+    assert "key_value_high = (key_high.to(tl.float32) * scale_high).to(activation).to(tl.float32)" in source
     assert "values = (signed_v.to(tl.float32) * scale_v).to(activation)" in source
 
 
@@ -609,6 +611,7 @@ def test_prefix_length_extraction_rules() -> None:
         "vllm",
         "vllm.config",
         "vllm.config.cache",
+        "vllm.logger",
         "vllm.platforms",
         "vllm.platforms.interface",
         "vllm.v1.attention",
@@ -624,6 +627,7 @@ def test_prefix_length_extraction_rules() -> None:
 
     sys.modules["vllm.config.cache"].CacheDType = MagicMock()
     sys.modules["vllm.config"].get_current_vllm_config = MagicMock()
+    sys.modules["vllm.logger"].init_logger = MagicMock()
     sys.modules["vllm.platforms"].current_platform = MagicMock()
     sys.modules["vllm.platforms.interface"].DeviceCapability = MagicMock()
 

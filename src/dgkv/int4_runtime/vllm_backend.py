@@ -16,6 +16,7 @@ from typing import ClassVar, TextIO
 import torch
 from vllm.config import get_current_vllm_config
 from vllm.config.cache import CacheDType
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import (
@@ -62,6 +63,26 @@ _INVALID_NIBBLE_CODES = 9
 _CURRENT_FA4_CALLS = 10
 _CAUSAL_GROUP_WRITES = 11
 _RUNTIME_COUNTER_COUNT = 12
+# A child of vLLM's root logger, whose handler writes into each stage's log.
+logger = init_logger("vllm.dgkv_int4")
+_REPORTED_READER_HEAD_SIZES: set[int] = set()
+
+
+def _report_reader_resources(head_size: int, reader: object | None) -> None:
+    """Log once per head size and process what the compiler gave the reader.
+
+    ``scripts/audit_triton_kernel_resources.py`` predicts both numbers
+    offline; a difference means the pod compiled something else.
+    """
+    if reader is None or head_size in _REPORTED_READER_HEAD_SIZES:
+        return
+    _REPORTED_READER_HEAD_SIZES.add(head_size)
+    logger.info(
+        "DGKV packed reader for head_size=%d: %s registers, %s local-memory words per thread",
+        head_size,
+        getattr(reader, "n_regs", "unknown"),
+        getattr(reader, "n_spills", "unknown"),
+    )
 
 
 class DGKVBackendError(RuntimeError):
@@ -661,7 +682,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                         with profile_component(
                             "packed_prefix_attention", layer.dgkv_layer_index
                         ):
-                            self.direct_prefix_attention(
+                            reader = self.direct_prefix_attention(
                                 layer,
                                 attn_metadata,
                                 query,
@@ -674,7 +695,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                                 prefix_len_cpu=attn_metadata.prefix_len_cpu,
                             )
                     else:
-                        self.direct_prefix_attention(
+                        reader = self.direct_prefix_attention(
                             layer,
                             attn_metadata,
                             query,
@@ -692,6 +713,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                         "packed INT4 prefix attention failed; no fallback is allowed",
                         error,
                     )
+                _report_reader_resources(self.head_size, reader)
             if _PROFILE_COMPONENTS:
                 with profile_component("attention_merge", layer.dgkv_layer_index):
                     merge_attn_states(

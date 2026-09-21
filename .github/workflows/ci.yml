@@ -22,6 +22,24 @@ jobs:
       - run: uv run ruff check .
       - run: uv run pytest
 
+  # Compiles the packed INT4 reader for sm_90a with the image's Triton and
+  # fails when its key-tile loop spills beyond budget.  No GPU is needed:
+  # register allocation is fixed at compile time.
+  triton-kernel-audit:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.7"
+          python-version: "3.11"
+      - name: Audit the packed reader's register budget
+        run: |
+          set -Eeuo pipefail
+          uv venv .venv-triton36
+          VIRTUAL_ENV=.venv-triton36 uv pip install triton==3.6.0 numpy
+          .venv-triton36/bin/python scripts/audit_triton_kernel_resources.py
+
   native-patch:
     runs-on: ubuntu-22.04
     steps:

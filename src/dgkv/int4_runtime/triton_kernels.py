@@ -11,6 +11,8 @@ them, so the two readers see the same K/V.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -26,6 +28,11 @@ MAX_SCALED_MAGNITUDE = tl.constexpr(7.0 * 65504.0)
 COUNTER_COMMITTED_GROUP_REWRITES = tl.constexpr(8)
 COUNTER_INVALID_NIBBLE_CODES = tl.constexpr(9)
 COUNTER_DENOISER_PERSISTENT_WRITES = tl.constexpr(7)
+# Per-request quantities -- token and group counts, prefix lengths, and
+# strides that follow them -- are runtime arguments excluded from
+# specialization.  As ``tl.constexpr`` each distinct prompt length compiled
+# new kernel variants, 7-9 s of every GSM8K and HumanEval prefill; so did the
+# page count of a cache allocation.
 
 
 @triton.jit
@@ -196,7 +203,7 @@ def begin_causal_groups(layer: object, metadata: object, num_tokens: int) -> Non
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens", "num_blocks"])
 def _quantize_store_kernel(
     key_ptr,
     value_ptr,
@@ -225,10 +232,10 @@ def _quantize_store_kernel(
     stride_s_group: tl.constexpr,
     stride_s_head: tl.constexpr,
     stride_s_dim: tl.constexpr,
-    num_tokens: tl.constexpr,
+    num_tokens,
     num_kv_heads: tl.constexpr,
     head_dim: tl.constexpr,
-    num_blocks: tl.constexpr,
+    num_blocks,
     block_size: tl.constexpr,
     max_groups: tl.constexpr,
     max_model_len: tl.constexpr,
@@ -365,7 +372,7 @@ def _quantize_store_kernel(
         tl.store(request_valid_ptr + slot, 0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_groups"])
 def _record_layer_write_kernel(
     request_slots_ptr,
     causal_ptr,
@@ -377,7 +384,7 @@ def _record_layer_write_kernel(
     request_valid_ptr,
     runtime_counters_ptr,
     layer_index: tl.constexpr,
-    num_groups: tl.constexpr,
+    num_groups,
     max_groups: tl.constexpr,
 ):
     local_group = tl.program_id(0)
@@ -410,7 +417,7 @@ def _record_layer_write_kernel(
         tl.store(request_valid_ptr + slot, 0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_groups"])
 def _commit_groups_kernel(
     request_slots_ptr,
     causal_ptr,
@@ -424,7 +431,7 @@ def _commit_groups_kernel(
     request_valid_ptr,
     max_groups: tl.constexpr,
     max_model_len: tl.constexpr,
-    num_groups: tl.constexpr,
+    num_groups,
 ):
     slot = tl.load(request_slots_ptr)
     causal = tl.load(causal_ptr).to(tl.int1)
@@ -571,7 +578,6 @@ def _rope_current_kernel(
     stride_d: tl.constexpr,
     stride_cs_p: tl.constexpr,
     stride_cs_d: tl.constexpr,
-    num_tokens: tl.constexpr,
     num_heads: tl.constexpr,
     head_dim: tl.constexpr,
     block_dim: tl.constexpr,
@@ -627,7 +633,6 @@ def apply_current_rope(
         stride_d=source.stride(2),
         stride_cs_p=cos_sin_cache.stride(0),
         stride_cs_d=cos_sin_cache.stride(1),
-        num_tokens=source.shape[0],
         num_heads=source.shape[1],
         head_dim=source.shape[2],
         block_dim=block_dim,
@@ -665,7 +670,45 @@ def _load_signed_nibble(
     return tl.where(nibble >= 8, nibble - 16, nibble)
 
 
-@triton.jit
+@dataclass(frozen=True)
+class DirectReaderLaunch:
+    """Tile shape and register budget of the packed reader for one geometry."""
+
+    block_m: int
+    block_n: int
+    rows: int
+    num_warps: int
+    maxnreg: int | None
+
+
+def direct_reader_launch(head_dim: int, group_heads: int) -> DirectReaderLaunch:
+    """Return how the packed reader is launched for one attention geometry.
+
+    ``scripts/audit_triton_kernel_resources.py`` compiles the reader with
+    exactly these values under the image's Triton and fails when its key-tile
+    loop spills beyond budget; change them only together with that audit.
+    """
+    # 32 (token, head) rows per program keep the fp32 accumulator in
+    # registers for head_dim 512 while still feeding tensor-core tiles.
+    block_m = max(1, 32 // group_heads)
+    return DirectReaderLaunch(
+        block_m=block_m,
+        # Each [block_n, head_dim] tile an iteration holds costs
+        # block_n * head_dim / 256 registers per thread.  32-key tiles
+        # balance the two costs the audit measures: 16-key tiles spill
+        # slightly less but repeat the per-tile work twice as often, and
+        # 64-key tiles spill more and double the stack.
+        block_n=32,
+        rows=block_m * group_heads,
+        num_warps=8,
+        # Left alone, ptxas held the head_dim 512 reader to 32 registers and
+        # spilled everything else.  The grid places one 256-thread program on
+        # each SM, so the full per-thread register file costs no occupancy.
+        maxnreg=255,
+    )
+
+
+@triton.jit(do_not_specialize=["num_query_tokens", "stride_lse_h", "num_blocks"])
 def _direct_prefix_attention_kernel(
     query_ptr,
     query_positions_ptr,
@@ -703,11 +746,11 @@ def _direct_prefix_attention_kernel(
     stride_o_t: tl.constexpr,
     stride_o_h: tl.constexpr,
     stride_o_d: tl.constexpr,
-    stride_lse_h: tl.constexpr,
+    stride_lse_h,
     stride_lse_t: tl.constexpr,
     max_groups: tl.constexpr,
     max_model_len: tl.constexpr,
-    num_blocks: tl.constexpr,
+    num_blocks,
     max_position: tl.constexpr,
     block_size: tl.constexpr,
     group_heads: tl.constexpr,
@@ -732,14 +775,19 @@ def _direct_prefix_attention_kernel(
     query_head = kv_head * group_heads + row % group_heads
     row_valid = query_token < num_query_tokens
     channel = tl.arange(0, head_dim)
-    half = head_dim // 2
-    paired_channel = tl.where(channel < half, channel + half, channel - half)
-    rotary_channel = tl.where(channel < half, channel, channel - half)
-    query = tl.load(
-        query_ptr
-        + query_token[:, None] * stride_q_t
-        + query_head[:, None] * stride_q_h
-        + channel[None, :] * stride_q_d,
+    # NeoX RoPE rotates channel c together with channel c + head_dim / 2.
+    # Holding K as its two halves rotates every pair from one load of each
+    # half; a second, permuted gather of the whole row doubled the live K tile.
+    low = tl.arange(0, head_dim // 2)
+    high = low + head_dim // 2
+    query_row = query_ptr + query_token[:, None] * stride_q_t + query_head[:, None] * stride_q_h
+    query_low = tl.load(
+        query_row + low[None, :] * stride_q_d,
+        mask=row_valid[:, None],
+        other=0.0,
+    ).to(activation)
+    query_high = tl.load(
+        query_row + high[None, :] * stride_q_d,
         mask=row_valid[:, None],
         other=0.0,
     ).to(activation)
@@ -754,6 +802,11 @@ def _direct_prefix_attention_kernel(
     running_max = tl.full((rows,), -float("inf"), dtype=tl.float32)
     running_sum = tl.zeros((rows,), dtype=tl.float32)
     accumulator = tl.zeros((rows, head_dim), dtype=tl.float32)
+    # Invariant violations accumulate per key slot and are reduced once after
+    # the loop instead of on every tile; ``key_active`` still keeps every
+    # invalid key out of the softmax.
+    bad_metadata = tl.zeros((block_n,), dtype=tl.int1)
+    bad_nibble = tl.zeros((block_n,), dtype=tl.int1)
 
     # ``prefix_len`` is a device value.  Triton's dynamic ``while`` avoids a
     # statically-unrolled max-model-length scan: a zero prefix takes no loop
@@ -793,9 +846,7 @@ def _direct_prefix_attention_kernel(
         )
         position_in_range = (key_position >= 0) & (key_position < max_position)
         metadata_valid = group_in_range & (state == COMMITTED) & position_in_range
-        metadata_invalid = token_mask & ~metadata_valid
-        if tl.max(metadata_invalid.to(tl.int32), axis=0) > 0:
-            tl.store(request_valid_ptr + slot, 0)
+        bad_metadata |= token_mask & ~metadata_valid
         key_active = token_mask & metadata_valid
         physical_block_raw = tl.load(
             block_table_ptr + slot * stride_bt_row + (logical // block_size) * stride_bt_block,
@@ -803,19 +854,17 @@ def _direct_prefix_attention_kernel(
             other=0,
         )
         block_in_range = (physical_block_raw >= 0) & (physical_block_raw < num_blocks)
-        invalid_block = key_active & ~block_in_range
-        if tl.max(invalid_block.to(tl.int32), axis=0) > 0:
-            tl.store(request_valid_ptr + slot, 0)
+        bad_metadata |= key_active & ~block_in_range
         key_active &= block_in_range
         physical_block = tl.minimum(tl.maximum(physical_block_raw, 0), num_blocks - 1)
         block_offset = logical % block_size
         matrix_active = key_active[:, None]
-        signed_k = _load_signed_nibble(
+        key_low = _load_signed_nibble(
             payload_ptr,
             physical_block[:, None],
             block_offset[:, None],
             kv_head,
-            channel[None, :],
+            low[None, :],
             matrix_active,
             stride_p_kind,
             stride_p_block,
@@ -824,12 +873,12 @@ def _direct_prefix_attention_kernel(
             stride_p_pair,
             kind=0,
         )
-        signed_pair = _load_signed_nibble(
+        key_high = _load_signed_nibble(
             payload_ptr,
             physical_block[:, None],
             block_offset[:, None],
             kv_head,
-            paired_channel[None, :],
+            high[None, :],
             matrix_active,
             stride_p_kind,
             stride_p_block,
@@ -857,13 +906,13 @@ def _direct_prefix_attention_kernel(
             + safe_group[:, None] * stride_s_group
             + kv_head * stride_s_head
         )
-        scale_k = tl.load(
-            scale_ptr + scale_base + channel[None, :] * stride_s_dim,
+        scale_low = tl.load(
+            scale_ptr + scale_base + low[None, :] * stride_s_dim,
             mask=matrix_active,
             other=0.0,
         ).to(tl.float32)
-        scale_pair = tl.load(
-            scale_ptr + scale_base + paired_channel[None, :] * stride_s_dim,
+        scale_high = tl.load(
+            scale_ptr + scale_base + high[None, :] * stride_s_dim,
             mask=matrix_active,
             other=0.0,
         ).to(tl.float32)
@@ -872,35 +921,34 @@ def _direct_prefix_attention_kernel(
             mask=matrix_active,
             other=0.0,
         ).to(tl.float32)
-        key_value = (signed_k.to(tl.float32) * scale_k).to(activation).to(tl.float32)
-        key_pair = (signed_pair.to(tl.float32) * scale_pair).to(activation).to(tl.float32)
+        key_value_low = (key_low.to(tl.float32) * scale_low).to(activation).to(tl.float32)
+        key_value_high = (key_high.to(tl.float32) * scale_high).to(activation).to(tl.float32)
+        rope_row = cos_sin_ptr + key_position[:, None] * stride_cs_p
         cos = tl.load(
-            cos_sin_ptr
-            + key_position[:, None] * stride_cs_p
-            + rotary_channel[None, :] * stride_cs_d,
+            rope_row + low[None, :] * stride_cs_d,
             mask=matrix_active,
             other=0.0,
         ).to(tl.float32)
         sin = tl.load(
-            cos_sin_ptr
-            + key_position[:, None] * stride_cs_p
-            + (half + rotary_channel[None, :]) * stride_cs_d,
+            rope_row + high[None, :] * stride_cs_d,
             mask=matrix_active,
             other=0.0,
         ).to(tl.float32)
-        key_rotated = tl.where(
-            channel[None, :] < half,
-            key_value * cos - key_pair * sin,
-            key_value * cos + key_pair * sin,
-        ).to(activation)
+        key_rotated_low = (key_value_low * cos - key_value_high * sin).to(activation)
+        key_rotated_high = (key_value_high * cos + key_value_low * sin).to(activation)
         values = (signed_v.to(tl.float32) * scale_v).to(activation)
-        invalid = key_active & (tl.max((signed_k == -8).to(tl.int32), axis=1) > 0)
-        invalid |= key_active & (tl.max((signed_v == -8).to(tl.int32), axis=1) > 0)
-        if tl.max(invalid.to(tl.int32), axis=0) > 0:
-            tl.atomic_add(runtime_counters_ptr + COUNTER_INVALID_NIBBLE_CODES, 1)
-            tl.store(request_valid_ptr + slot, 0)
+        key_code_invalid = tl.max(((key_low == -8) | (key_high == -8)).to(tl.int32), axis=1) > 0
+        value_code_invalid = tl.max((signed_v == -8).to(tl.int32), axis=1) > 0
+        bad_nibble |= key_active & (key_code_invalid | value_code_invalid)
 
-        scores = tl.dot(query, tl.trans(key_rotated)) * softmax_scale
+        scores = (
+            tl.dot(
+                query_high,
+                tl.trans(key_rotated_high),
+                acc=tl.dot(query_low, tl.trans(key_rotated_low)),
+            )
+            * softmax_scale
+        )
         if logits_soft_cap > 0:
             x = scores / logits_soft_cap
             scores = logits_soft_cap * (2.0 * tl.sigmoid(2.0 * x) - 1.0)
@@ -920,6 +968,13 @@ def _direct_prefix_attention_kernel(
         )
         running_max = next_max
         start += block_n
+
+    if tl.max(bad_metadata.to(tl.int32), axis=0) > 0:
+        tl.store(request_valid_ptr + slot, 0)
+    # Counted once per program that read an invalid code, not once per tile.
+    if tl.max(bad_nibble.to(tl.int32), axis=0) > 0:
+        tl.atomic_add(runtime_counters_ptr + COUNTER_INVALID_NIBBLE_CODES, 1)
+        tl.store(request_valid_ptr + slot, 0)
 
     output_value = tl.where(
         running_sum[:, None] > 0, accumulator / running_sum[:, None], 0.0
@@ -954,11 +1009,16 @@ def direct_prefix_attention(
     sliding_window: int | None,
     logits_soft_cap: float,
     prefix_len_cpu: int | None = None,
-) -> None:
-    """Run packed-prefix attention without allocating a whole-cache dense tensor."""
+) -> object | None:
+    """Run packed-prefix attention without allocating a whole-cache dense tensor.
+
+    Returns Triton's compiled-kernel handle, whose ``n_regs`` and ``n_spills``
+    report the registers and local memory the compiler chose, or ``None`` when
+    there is no query to attend.
+    """
     num_query_tokens = query.shape[0]
     if num_query_tokens <= 0:
-        return
+        return None
     max_model_len = int(layer.dgkv_token_to_group.shape[1])
     if prefix_len_cpu is not None and not 0 <= int(prefix_len_cpu) <= max_model_len:
         raise ValueError(
@@ -970,12 +1030,9 @@ def direct_prefix_attention(
     if head_dim & (head_dim - 1) or num_query_heads % num_kv_heads:
         raise ValueError("direct reader requires a power-of-two head_dim and whole GQA groups")
     group_heads = num_query_heads // num_kv_heads
-    # 32 (token, head) rows per program keeps the fp32 accumulator in
-    # registers for head_dim 512 while still feeding tensor-core tiles.
-    block_m = max(1, 32 // group_heads)
-    block_n = 64 if head_dim <= 256 else 32
-    grid = (triton.cdiv(num_query_tokens, block_m), num_kv_heads)
-    _direct_prefix_attention_kernel[grid](
+    launch = direct_reader_launch(head_dim, group_heads)
+    grid = (triton.cdiv(num_query_tokens, launch.block_m), num_kv_heads)
+    return _direct_prefix_attention_kernel[grid](
         query,
         metadata.positions,
         layer.dgkv_committed_tokens,
@@ -1024,14 +1081,15 @@ def direct_prefix_attention(
         sliding_window=sliding_window or 0,
         softmax_scale=scale,
         logits_soft_cap=logits_soft_cap,
-        block_m=block_m,
-        block_n=block_n,
-        rows=block_m * group_heads,
-        num_warps=8,
+        block_m=launch.block_m,
+        block_n=launch.block_n,
+        rows=launch.rows,
+        num_warps=launch.num_warps,
+        maxnreg=launch.maxnreg,
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["prefix_len", "num_blocks"])
 def _materialize_prefix_kernel(
     block_table_ptr,
     request_slots_ptr,
@@ -1062,10 +1120,10 @@ def _materialize_prefix_kernel(
     stride_o_t: tl.constexpr,
     stride_o_h: tl.constexpr,
     stride_o_d: tl.constexpr,
-    prefix_len: tl.constexpr,
+    prefix_len,
     max_groups: tl.constexpr,
     max_model_len: tl.constexpr,
-    num_blocks: tl.constexpr,
+    num_blocks,
     max_position: tl.constexpr,
     block_size: tl.constexpr,
     head_dim: tl.constexpr,

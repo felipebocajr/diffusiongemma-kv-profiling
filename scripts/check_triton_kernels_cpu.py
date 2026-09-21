@@ -219,6 +219,80 @@ def run_case(
     )
 
 
+def run_fault_case(fault: str) -> None:
+    """Corrupt one committed key or its metadata; the reader must fail closed.
+
+    The reader reduces its invariant checks once, after the key-tile loop, so
+    each fault sits mid-prefix and in both halves of the rotated K row.
+    """
+    length, num_kv_heads, head_dim, queries = 64, 2, 512, 4
+    dtype = torch.float16
+    rng = np.random.default_rng(11)
+    key = quantize_dtype(rng.normal(size=(length, num_kv_heads, head_dim)).astype(np.float32), dtype)
+    value = quantize_dtype(rng.normal(size=key.shape).astype(np.float32), dtype)
+    num_blocks = length // BLOCK
+    layer = layer_state(length, num_kv_heads, head_dim, rope_cache(length + queries + 8, head_dim))
+    payload = torch.zeros(2, num_blocks, BLOCK, num_kv_heads, head_dim // 2, dtype=torch.uint8)
+    metadata = types.SimpleNamespace(
+        causal=torch.ones(1, dtype=torch.bool),
+        positions=torch.arange(length, dtype=torch.int64),
+        slot_mapping=torch.arange(length, dtype=torch.int64),
+        block_table=torch.arange(num_blocks, dtype=torch.int32).reshape(1, -1),
+        query_start_loc=torch.tensor([0, length], dtype=torch.int32),
+        seq_lens=torch.tensor([length], dtype=torch.int32),
+    )
+    K.begin_causal_groups(layer, metadata, length)
+    layer.dgkv_layer_write_mask.fill_((1 << 29) - 1)
+    K.quantize_store_groups(layer, metadata, to_gpu(key, dtype), to_gpu(value, dtype), payload)
+    assert bool(layer.dgkv_request_valid.item()), "writer invalidated a valid request"
+
+    token, half = 37, head_dim // 2
+    block, offset = token // BLOCK, token % BLOCK
+
+    def set_nibble(kind: int, channel: int) -> None:
+        byte = int(payload[kind, block, offset, 1, channel // 2])
+        code = (byte & 0xF0) | 0x08 if channel % 2 == 0 else (byte & 0x0F) | 0x80
+        payload[kind, block, offset, 1, channel // 2] = code
+
+    if fault == "key_low_nibble":
+        set_nibble(0, 6)
+    elif fault == "key_high_nibble":
+        set_nibble(0, half + 11)
+    elif fault == "value_nibble":
+        set_nibble(1, 100)
+    elif fault == "uncommitted_group":
+        layer.dgkv_group_state[0, 0] = 1
+    elif fault == "block_out_of_range":
+        metadata.block_table[0, 2] = num_blocks + 5
+    else:
+        raise ValueError(fault)
+
+    metadata.positions = torch.arange(length, length + queries, dtype=torch.int64)
+    query = to_gpu(rng.normal(size=(queries, 16, head_dim)).astype(np.float32), dtype)
+    output = torch.empty(queries, 16, head_dim, dtype=dtype)
+    lse = torch.empty(16, queries, dtype=torch.float32)
+    K.direct_prefix_attention(
+        layer,
+        metadata,
+        query,
+        payload,
+        output,
+        lse,
+        scale=1.0 / math.sqrt(head_dim),
+        sliding_window=None,
+        logits_soft_cap=0.0,
+        prefix_len_cpu=length,
+    )
+    assert not bool(layer.dgkv_request_valid.item()), f"{fault} did not invalidate the request"
+    assert np.isnan(output.float().numpy()).any(), f"{fault} left every output finite"
+    invalid_codes = int(layer.dgkv_runtime_counters[9].item())
+    if fault.endswith("_nibble"):
+        assert invalid_codes > 0, f"{fault} was not counted as an invalid code"
+    else:
+        assert invalid_codes == 0, f"{fault} was counted as an invalid code"
+    print(f"ok fault={fault} invalid_nibble_codes={invalid_codes}")
+
+
 if __name__ == "__main__":
     # Sliding geometry (8 KV heads x 256) and global geometry (2 x 512, K=V).
     for dtype in (torch.float16, torch.bfloat16):
@@ -228,4 +302,14 @@ if __name__ == "__main__":
         # A prefix longer than the window exercises the tile-skipping bound.
         run_case(300, 8, 256, 64, 7, dtype)
         run_case(300, 8, 256, 64, 256, dtype)
+        # A whole canvas of queries spans 64 query blocks of the global reader.
+        run_case(300, 2, 512, None, 256, dtype)
+    for fault in (
+        "key_low_nibble",
+        "key_high_nibble",
+        "value_nibble",
+        "uncommitted_group",
+        "block_out_of_range",
+    ):
+        run_fault_case(fault)
     print("ALL KERNEL CASES PASSED")

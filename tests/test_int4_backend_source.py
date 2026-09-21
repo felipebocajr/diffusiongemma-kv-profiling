@@ -218,7 +218,9 @@ def test_dequantized_values_round_to_the_activation_dtype_before_rope() -> None:
     assert "k = (signed_k.to(tl.float32) * scale_k).to(activation).to(tl.float32)" in source
     assert "v = (signed_v.to(tl.float32) * scale_v).to(activation).to(tl.float32)" in source
     assert "paired = (signed_pair.to(tl.float32) * pair_scale).to(activation).to(tl.float32)" in source
-    assert "key_value = (signed_k.to(tl.float32) * scale_k).to(activation).to(tl.float32)" in source
+    # The direct reader holds K as its two RoPE halves; each rounds alike.
+    assert "key_value_low = (key_low.to(tl.float32) * scale_low).to(activation).to(tl.float32)" in source
+    assert "key_value_high = (key_high.to(tl.float32) * scale_high).to(activation).to(tl.float32)" in source
     assert ".to(tl.float16).to(tl.float32)" not in source
 
 
@@ -297,3 +299,80 @@ def test_validation_prefix_window_rejects_a_query_wider_than_the_window() -> Non
 
     with pytest.raises(LayoutError, match="does not fit"):
         validation_prefix_window(256, 256)
+
+
+# Launch arguments that vary with the request: prompt and query lengths, the
+# group count of a causal append, the committed prefix, strides that follow
+# them, and the page count of a cache allocation.
+PER_REQUEST_KERNEL_ARGUMENTS = frozenset(
+    {"num_tokens", "num_query_tokens", "num_groups", "prefix_len", "stride_lse_h", "num_blocks"}
+)
+
+
+def _triton_kernels() -> dict[str, tuple[ast.FunctionDef, set[str]]]:
+    """Each ``@triton.jit`` function and the arguments it declines to specialize."""
+    kernels = {}
+    for node in ast.parse(KERNELS.read_text(encoding="utf-8")).body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for decorator in node.decorator_list:
+            call = decorator if isinstance(decorator, ast.Call) else None
+            if ast.unparse(call.func if call else decorator) != "triton.jit":
+                continue
+            unspecialized: set[str] = set()
+            for keyword in call.keywords if call else ():
+                if keyword.arg == "do_not_specialize":
+                    assert isinstance(keyword.value, ast.List)
+                    unspecialized = {ast.literal_eval(item) for item in keyword.value.elts}
+            kernels[node.name] = (node, unspecialized)
+    return kernels
+
+
+def test_per_request_arguments_never_select_a_compiled_kernel_variant() -> None:
+    """A new prompt length must not compile new kernels.
+
+    As ``tl.constexpr`` -- or as runtime integers Triton specializes on -- each
+    new prompt length compiled fresh variants: 6.4-9.4 s of every INT4 GSM8K
+    and HumanEval prefill in smoke run 4, against 0.04 s for the dense arm.
+    """
+    kernels = _triton_kernels()
+    assert {"_direct_prefix_attention_kernel", "_quantize_store_kernel", "_commit_groups_kernel"} <= set(
+        kernels
+    )
+    checked = []
+    for name, (kernel, unspecialized) in kernels.items():
+        for argument in kernel.args.args:
+            if argument.arg not in PER_REQUEST_KERNEL_ARGUMENTS:
+                continue
+            checked.append(f"{name}.{argument.arg}")
+            annotation = ast.unparse(argument.annotation) if argument.annotation else ""
+            assert annotation != "tl.constexpr", f"{name}.{argument.arg} is a constexpr"
+            assert argument.arg in unspecialized, f"{name}.{argument.arg} is specialized"
+    assert len(checked) == 9, checked
+
+
+def test_direct_reader_launches_exactly_what_the_resource_audit_compiles() -> None:
+    kernels = KERNELS.read_text(encoding="utf-8")
+    wrapper = kernels.split("def direct_prefix_attention(", maxsplit=1)[1].split(
+        "\n\n\n", maxsplit=1
+    )[0]
+    audit = (ROOT / "scripts" / "audit_triton_kernel_resources.py").read_text(encoding="utf-8")
+    backend = BACKEND.read_text(encoding="utf-8")
+
+    assert "launch = direct_reader_launch(head_dim, group_heads)" in wrapper
+    assert "grid = (triton.cdiv(num_query_tokens, launch.block_m), num_kv_heads)" in wrapper
+    for field in ("block_m", "block_n", "rows", "num_warps", "maxnreg"):
+        assert f"{field}=launch.{field}" in wrapper
+    # The audit rebuilds the paged cache view with the backend's stride order.
+    assert "return (1, 0, 2, 3, 4)" in backend
+    assert "KV_CACHE_STRIDE_ORDER = (1, 0, 2, 3, 4)" in audit
+    assert 'EXPECTED_TRITON = "3.6.0"' in audit
+
+
+def test_backend_reports_the_compiled_reader_once_per_head_size() -> None:
+    backend = BACKEND.read_text(encoding="utf-8")
+
+    assert 'logger = init_logger("vllm.dgkv_int4")' in backend
+    assert backend.count("reader = self.direct_prefix_attention(") == 2
+    assert "_report_reader_resources(self.head_size, reader)" in backend
+    assert '"n_regs"' in backend and '"n_spills"' in backend

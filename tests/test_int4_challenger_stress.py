@@ -49,7 +49,8 @@ def _get_triton_kernels():
         triton_mock = MagicMock()
         triton_mock.cdiv = lambda a, b: (a + b - 1) // b
         triton_mock.next_power_of_2 = lambda n: 1 << (n - 1).bit_length()
-        triton_mock.jit = lambda fn: fn
+        # Both ``@triton.jit`` and ``@triton.jit(do_not_specialize=...)``.
+        triton_mock.jit = lambda fn=None, **_: fn if fn is not None else (lambda inner: inner)
         triton_utils_mod.tl = tl_mock
         triton_utils_mod.triton = triton_mock
         vllm_mod.triton_utils = triton_utils_mod

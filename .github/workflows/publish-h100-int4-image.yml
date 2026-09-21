@@ -28,6 +28,12 @@ jobs:
           uv sync --locked --extra dev --extra notebook --extra h100
           uv run ruff check .
           uv run pytest
+      - name: Refuse a packed reader that spills beyond its register budget
+        run: |
+          set -Eeuo pipefail
+          uv venv .venv-triton36
+          VIRTUAL_ENV=.venv-triton36 uv pip install triton==3.6.0 numpy
+          .venv-triton36/bin/python scripts/audit_triton_kernel_resources.py
       - name: Release ephemeral runner disk
         run: |
           set -Eeuo pipefail

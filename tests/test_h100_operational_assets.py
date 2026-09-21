@@ -167,3 +167,15 @@ def test_h100_staging_and_packaging_wrappers_are_explicit() -> None:
     assert "command -v zstd" in retrieval
     assert "tar --zstd" in retrieval
     assert retrieval.index("command -v zstd") < retrieval.index("tar --zstd")
+
+
+def test_packed_reader_register_budget_gates_ci_and_the_image() -> None:
+    """A reader that spills beyond budget fails before any pod time is spent."""
+    dockerfile = (ROOT / "docker" / "h100-fp8-int4.Dockerfile").read_text(encoding="utf-8")
+    audit_command = ".venv-triton36/bin/python scripts/audit_triton_kernel_resources.py"
+    for workflow_name in ("ci.yml", "publish-h100-int4-image.yml"):
+        workflow = (ROOT / ".github" / "workflows" / workflow_name).read_text(encoding="utf-8")
+        assert "uv pip install triton==3.6.0 numpy" in workflow, workflow_name
+        assert audit_command in workflow, workflow_name
+    # The image ships the pod-side timing diagnostic next to the runner.
+    assert "scripts/bench_packed_reader.py ./scripts/" in dockerfile

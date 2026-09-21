@@ -61,6 +61,21 @@ Two interpreter quirks are load-bearing and documented in that script: `tl.dot`
 returns garbage for bfloat16, so the tiled reader is checked in float16, and
 float32-to-bfloat16 conversion truncates instead of rounding to nearest even.
 
+The interpreter proves numerics, not speed. How many registers the packed reader
+gets is decided by the compiler, so the reader is also compiled for sm_90a on
+CPU. This uses Triton pinned to the image's 3.6.0, whose bundled `ptxas` is the
+one the pod uses. The audit fails when the key-tile loop spills beyond budget;
+`--sweep` compares alternative launch configurations:
+
+```bash
+uv venv .venv-triton36
+VIRTUAL_ENV=.venv-triton36 uv pip install triton==3.6.0 numpy
+./.venv-triton36/bin/python scripts/audit_triton_kernel_resources.py
+```
+
+On a pod, `python3 /opt/dgkv/scripts/bench_packed_reader.py` times the reader
+without loading the model. It is a tuning diagnostic, not a result.
+
 CPU diagnostics that need neither GPU nor model:
 
 ```bash

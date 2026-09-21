@@ -4,19 +4,114 @@ Operational state of the experiment. `AGENTS.md` holds the invariants and
 `CLAUDE.md` the commands and architecture; this file holds what is true *right
 now* and what to do next. Update it when the state changes.
 
-Last updated: 2026-09-20, after adding the offline inputs-manifest reseal that
-the first smoke attempt required.
+Last updated: 2026-09-21, after removing the packed reader's register spills
+and the per-prompt kernel recompiles. Both changes are verified offline and are
+not yet in an image.
 
 ## Where the experiment stands
 
-**No process from stage 03 onward has ever passed on the GPU**, and no formal
-result exists. Two proving runs of 2026-09-19 failed in the INT4 validation
-stage; the pod diagnostics below identified two independent defects, both now
-fixed, and a third finding that reshapes the throughput comparison.
+**Every stage type has run once on the GPU, and no formal result exists.**
+Smoke run 4 (image `b909d6e6…`) executed all 30 processes. It found two
+defects, fixed since in commits `19db470` and `ed1605b`. The next change makes
+the INT4 reader stop spilling registers and stops the INT4 kernels from
+recompiling for every prompt length; see the next section. All three changes
+are unreleased, so the next image carries them together, and a smoke run on it
+has to precede the formal run.
 
-The plan is now 30 processes (the `KV_BF16` baseline generation is new), the
-control is `KV_BF16` rather than `KV_F16`, and a `--smoke` run exercises every
-stage type before the formal run.
+The plan has 30 processes, the control is `KV_BF16`, and `--smoke` exercises
+every stage type before the formal run.
+
+## Packed-reader register spills and per-prompt recompiles (2026-09-21)
+
+### Where INT4 time went
+
+Smoke run 4's raw `component_profile` splits `packed_prefix_attention` by
+layer. The CSVs do not.
+
+| Layers | Count | Packed-prefix read per layer and step | `KV_BF16` attention per layer |
+|---|---|---|---|
+| global, head_dim 512 | 5 | 25.9 ms at a 4,096-token prefix, 30.8 ms at 4,864 | 0.33 ms |
+| sliding, head_dim 256, window 1,024 | 25 | 1.25 ms, flat | 0.22 ms |
+
+The global layers were about 80% of the 161 ms that each INT4 denoise step
+spent in the reader. That reader time was 69% of the 235 ms step.
+
+### Cause: the compiled reader spilled
+
+`scripts/audit_triton_kernel_resources.py` compiles the real reader offline
+for sm_90a. It uses Triton 3.6.0, the version torch 2.11.0 pins in the image,
+and specializes the launch exactly as Triton does on the pod, 16-byte pointer
+alignment included.
+
+| | Registers | Stack per thread | Spill instructions per key | Instructions per key |
+|---|---|---|---|---|
+| global, before | **32** | 4,936 B | 100.75 | 270.9 |
+| global, after | 255 | 2,376 B | 20.34 | 160.0 |
+| sliding, before | 128 | 2,840 B | 17.98 | 99.3 |
+| sliding, after | 255 | 776 B | 7.31 | 85.1 |
+
+Left alone, ptxas held the global reader to 32 registers. Each 256-thread
+program then kept about ten `[block_n × head_dim]` tiles live per iteration,
+plus a `[32 × 512]` fp32 accumulator, mostly in local memory.
+
+The first estimate of 187 and 88 spill instructions per key came from compiles
+without Triton's alignment specialization, and it overstated the sliding layers
+most. The production-specialized numbers above replace it.
+
+Changes in `triton_kernels.py`:
+
+- **K is held as its two RoPE halves.** One load of each half rotates every
+  NeoX pair; `QKᵀ` is two chained `tl.dot` calls. The permuted second gather of
+  the whole K row, its scale gather and the duplicate cos/sin half are gone.
+  Per-element K is unchanged; only the fp32 accumulation order of `QKᵀ` moved.
+- **The reader's invariant checks run once, after the key-tile loop.** They
+  accumulate per key slot and reduce after it; `key_active` still masks every
+  invalid key.
+  - `COUNTER_INVALID_NIBBLE_CODES` now counts programs, not tiles.
+  - Runs still gate on zero and the fault case on a positive count.
+- **Launch parameters come from `direct_reader_launch`:** `block_n=32`,
+  8 warps, `maxnreg=255`. The grid still places one program per SM, so the full
+  register file costs no occupancy.
+
+The backend logs the loaded reader's `n_regs` and `n_spills` once per head
+size. `n_spills` is local memory in 4-byte words and must equal the audit's
+`local_words`: 194 (sliding) and 594 (global).
+
+### Per-prompt recompiles
+
+Five per-request launch arguments were `tl.constexpr`:
+- `num_tokens` in the writer and the current-token RoPE kernel;
+- `stride_lse_h` in the reader, which equals the query count;
+- `num_groups` in record and commit;
+- `prefix_len` in materialize.
+
+`num_blocks` was one too, and it varies with a process's cache allocation.
+Every new prompt length compiled new variants:
+- INT4 GSM8K and HumanEval prefill took 6.4–9.4 s per example, against 0.04 s
+  for the dense arm.
+- Stage 05's first 4,096-token prefill took 7.9 s; stage 15, on a warm Triton
+  disk cache, took 0.15 s.
+- Offline, the reader alone takes about 6.5 s to compile per new length.
+
+These values are now runtime arguments under `do_not_specialize`. Most of the
+3.6 h GSM8K INT4 projection below was compilation.
+
+### Verified offline, unmeasured on GPU
+
+- The audit passes the new reader and fails the old one; CI and the image
+  publish run it.
+- `scripts/check_triton_kernels_cpu.py` passes. It gained two things:
+  - a 256-query global-geometry case;
+  - five fault cases (invalid K-low, K-high and V codes, an uncommitted group, a
+    block out of range). Each fault case catches the matching deliberately
+    broken reader.
+- `tests/test_int4_backend_source.py` rejects a per-request `tl.constexpr` and
+  pins the wrapper to the audited launch.
+- **Not yet measured:** GPU speed, reader parity and the pod's `n_regs`.
+  - The expectation, an estimate from instruction counts and not a result: a
+    global layer drops from 26 ms to low single-digit ms.
+  - `python3 /opt/dgkv/scripts/bench_packed_reader.py` times the reader on the
+    pod without the model, for the pinned launch and a grid of alternatives.
 
 ## Pod diagnostics of 2026-09-19 (`diagnostics/20260919T200216Z`)
 
@@ -272,16 +367,24 @@ the manifest only when `config_contract_sha256` is the single differing field.
 
 ## Next actions
 
-1. Build the image from the current tree and update the digest here and in
-   `configs/h100-fp8-int4-pod.example.json`.
-2. Reseal the inputs manifest on the pod, once, for the bfloat16 contract.
-3. `--all --smoke` (about 45–60 min): the first execution of stages 21 through
-   29 anywhere, plus the first run of the rewritten reader, the reader-parity
-   gate, the chat-template quality prompts, and the aggregate statistics.
-   Inspect the baseline and INT4 texts, `results/reader_parity.csv`, and
-   `summary.json` before going further.
-4. `--all` for the formal run, then retrieve the artifacts, verify
-   `SHA256SUMS` locally, and stop the pod.
+1. Commit, then build the image from the current tree. It carries `19db470`,
+   `ed1605b` and the reader change. Update the digest here and in
+   `configs/h100-fp8-int4-pod.example.json`. The config is unchanged, so no
+   reseal is needed.
+2. On the pod, run `python3 /opt/dgkv/scripts/bench_packed_reader.py`
+   (~5 min). If a non-pinned launch is more than 10% faster, decide whether a
+   second image cycle is worth it.
+3. Run `--all --smoke` (about 45 min). Check that:
+   - stage 03 passes, including `invalid_nibble_fault`;
+   - reader parity holds with `lse_max_abs_error` near 1e-5, with no tolerance
+     change;
+   - the backend's `DGKV packed reader` log lines match the audit;
+   - per-layer `packed_prefix_attention` improves on 25.9 / 1.25 ms;
+   - INT4 quality prefill falls below 0.5 s per example.
+   If global layers stay above ~8 ms, run Nsight Compute on the benchmark
+   before any further kernel change.
+4. Re-project the formal run from the new per-example costs, then run `--all`.
+   Retrieve the artifacts, verify `SHA256SUMS` locally, and stop the pod.
 
 ## Measured timings
 
@@ -304,12 +407,15 @@ run. The full-run estimate stays a projection until the smoke run lands.
 
 ## Verified offline
 
-- `uv run pytest`: 424 tests, including the patched-vLLM modules when
-  `DGKV_PATCHED_VLLM_ROOT` is set.
+- `uv run pytest`: 417 pass and 11 skip without `DGKV_PATCHED_VLLM_ROOT`. The
+  skipped tests are the patched-vLLM modules.
 - `tests/test_experiment_dry_run.py` drives the real orchestrator over the real
   30-process plan, including `--keep-going` and a sealed smoke root.
 - `scripts/check_triton_kernels_cpu.py` runs the real kernels under Triton's
-  interpreter against the NumPy oracle.
+  interpreter against the NumPy oracle, plus five fault cases the reader must
+  fail closed on.
+- `scripts/audit_triton_kernel_resources.py` compiles the reader for sm_90a
+  with the image's Triton and holds it to a register-spill budget.
 
 ## Open questions
 
@@ -318,11 +424,13 @@ run. The full-run estimate stays a projection until the smoke run lands.
 2. **Denoise step counts varied 34–36 across identical baseline runs**, and the
    diagnostics show the same spread (135, 143, 148). Unexplained; it puts
    run-to-run noise under any throughput difference.
-3. **Schema-2 CUDA Event profiling has never produced data anywhere.** Stages
-   22 through 24 are unexercised until the smoke run.
-4. **The rewritten reader is 5.42x slower than FlashAttention.** Measured, not
-   unknown. The throughput result is therefore about this implementation, not
-   about INT4 caching in principle, and must be reported that way.
+3. **The spill-free reader's speed is unmeasured.** The offline audit proves
+   the register change, not the time; the next smoke run's profile measures
+   it.
+4. **The tiled reader was 5.42x slower than `KV_BF16` end to end.** Most of
+   that traces to register spilling in the global layers, now cut about five
+   times. Whatever gap remains is still a property of this implementation, not
+   of INT4 caching in principle, and must be reported that way.
 5. **INT4 needs more denoising forwards than the dense path, and varies.**
    `KV_BF16` used 138 forwards in all three timed runs; `INT4_CANVAS256` used
    152, 148 and 144. Quantization appears to perturb the diffusion trajectory,
