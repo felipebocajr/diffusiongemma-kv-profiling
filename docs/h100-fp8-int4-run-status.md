@@ -45,9 +45,9 @@ alignment included.
 | | Registers | Stack per thread | Spill instructions per key | Instructions per key |
 |---|---|---|---|---|
 | global, before | **32** | 4,936 B | 100.75 | 270.9 |
-| global, after | 255 | 2,376 B | 20.34 | 160.0 |
+| global, after | 255 | 1,504 B | 18.25 | 177.7 |
 | sliding, before | 128 | 2,840 B | 17.98 | 99.3 |
-| sliding, after | 255 | 776 B | 7.31 | 85.1 |
+| sliding, after | 255 | 328 B | 7.88 | 104.2 |
 
 Left alone, ptxas held the global reader to 32 registers. Each 256-thread
 program then kept about ten `[block_n × head_dim]` tiles live per iteration,
@@ -68,13 +68,13 @@ Changes in `triton_kernels.py`:
   invalid key.
   - `COUNTER_INVALID_NIBBLE_CODES` now counts programs, not tiles.
   - Runs still gate on zero and the fault case on a positive count.
-- **Launch parameters come from `direct_reader_launch`:** `block_n=32`,
+- **Launch parameters come from `direct_reader_launch`:** `block_n=16`,
   8 warps, `maxnreg=255`. The grid still places one program per SM, so the full
   register file costs no occupancy.
 
 The backend logs the loaded reader's `n_regs` and `n_spills` once per head
 size. `n_spills` is local memory in 4-byte words and must equal the audit's
-`local_words`: 194 (sliding) and 594 (global).
+`local_words`: 82 (sliding) and 376 (global).
 
 ### Per-prompt recompiles
 
@@ -106,11 +106,25 @@ These values are now runtime arguments under `do_not_specialize`. Most of the
     broken reader.
 - `tests/test_int4_backend_source.py` rejects a per-request `tl.constexpr` and
   pins the wrapper to the audited launch.
-- **Not yet measured:** GPU speed, reader parity and the pod's `n_regs`.
-  - The expectation, an estimate from instruction counts and not a result: a
-    global layer drops from 26 ms to low single-digit ms.
-  - `python3 /opt/dgkv/scripts/bench_packed_reader.py` times the reader on the
-    pod without the model, for the pinned launch and a grid of alternatives.
+- **Not yet measured in-model:** reader parity and per-layer profile times.
+
+### Benchmark on the H100 (`diagnostics/packed-reader-20260921T163013Z`)
+
+`bench_packed_reader.py` on image `6b971514…`, 256 queries, median of 50 runs.
+The pod's `n_regs`/`n_spills` equal the audit's numbers for every launch.
+
+| Reader, prefix 4,096 | Smoke run 4, in-model | `block_n=32` | `block_n=16` |
+|---|---|---|---|
+| global | 25.9 ms | 6.25 ms | 4.61–4.72 ms |
+| sliding | 1.25 ms | 0.566 ms | 0.509–0.511 ms |
+
+At a 4,864-token prefix the global reader takes 7.34 ms at `block_n=32` and
+5.27–5.35 ms at 16. The two ranges at 16 are with and without `maxnreg=255`.
+
+- `block_n=16` beat 32 by 26% on global layers and by 10% on sliding layers,
+  so the launch moved to 16 before the smoke run (commit after `1f15140`).
+- Every alternative matched the pinned output within 0.0156, one bfloat16 unit.
+- Without `maxnreg=255`, `block_n=32` fell back to 32 registers and 19.7 ms.
 
 ## Pod diagnostics of 2026-09-19 (`diagnostics/20260919T200216Z`)
 

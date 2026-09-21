@@ -54,12 +54,12 @@ GEOMETRY_LAYERS = {"sliding": 14, "global": 29}
 # Per geometry: local-memory spill instructions per key that the tile loop
 # processes, and the per-thread stack frame.  The first tiled reader measured
 # 101 (global, 32 registers) and 18 (sliding) spill instructions per key with
-# 4,936- and 2,840-byte stacks; the current one measures 20.3 and 7.3 with
-# 2,376 and 776 bytes.  The budgets leave about 25% headroom, so a change that
+# 4,936- and 2,840-byte stacks; the current one measures 18.25 and 7.88 with
+# 1,504 and 328 bytes.  The budgets leave about 25% headroom, so a change that
 # re-grows the live tile set fails here.
 BUDGETS = {
-    "sliding": {"spill_ops_per_key": 9.5, "stack_bytes": 1024},
-    "global": {"spill_ops_per_key": 25.5, "stack_bytes": 3072},
+    "sliding": {"spill_ops_per_key": 10.0, "stack_bytes": 512},
+    "global": {"spill_ops_per_key": 23.0, "stack_bytes": 2048},
 }
 SWEEP = {
     "block_n": (16, 32, 64),

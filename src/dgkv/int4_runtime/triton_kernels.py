@@ -694,11 +694,12 @@ def direct_reader_launch(head_dim: int, group_heads: int) -> DirectReaderLaunch:
     return DirectReaderLaunch(
         block_m=block_m,
         # Each [block_n, head_dim] tile an iteration holds costs
-        # block_n * head_dim / 256 registers per thread.  32-key tiles
-        # balance the two costs the audit measures: 16-key tiles spill
-        # slightly less but repeat the per-tile work twice as often, and
-        # 64-key tiles spill more and double the stack.
-        block_n=32,
+        # block_n * head_dim / 256 registers per thread.  Timed on the H100
+        # (diagnostics/packed-reader-20260921T163013Z), 16-key tiles beat
+        # 32-key tiles by 26% on the global layers and 10% on the sliding
+        # ones: they spill least, which outweighs repeating the per-tile work
+        # twice as often.  64-key tiles were slower still.
+        block_n=16,
         rows=block_m * group_heads,
         num_warps=8,
         # Left alone, ptxas held the head_dim 512 reader to 32 registers and
