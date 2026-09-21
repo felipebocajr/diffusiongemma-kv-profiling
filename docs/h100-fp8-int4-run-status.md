@@ -4,21 +4,41 @@ Operational state of the experiment. `AGENTS.md` holds the invariants and
 `CLAUDE.md` the commands and architecture; this file holds what is true *right
 now* and what to do next. Update it when the state changes.
 
-Last updated: 2026-09-21, after removing the packed reader's register spills
-and the per-prompt kernel recompiles (commit `820bdff`, image `6b971514…`).
-Both changes are verified offline; their smoke run is next.
+Last updated: 2026-09-21, after smoke run 5 on image `ca2b50ea…` (commit
+`40e2c7a`), the first run with the spill-free reader and shape-stable kernels.
 
 ## Where the experiment stands
 
-**Every stage type has run once on the GPU, and no formal result exists.**
-Smoke run 4 (image `b909d6e6…`) executed all 30 processes. It found two
-defects, fixed since in commits `19db470` and `ed1605b`. The next change makes
-the INT4 reader stop spilling registers and stops the INT4 kernels from
-recompiling for every prompt length; see the next section. Image `6b971514…`
-carries all three, and a smoke run on it has to precede the formal run.
+**Smoke run 5 passed all 30 processes, and no formal result exists.**
+- It ran on image `ca2b50ea…`, with all gates passing and `SHA256SUMS`
+  verified locally.
+- INT4 went from 5.42× to 2.19× slower than `KV_BF16`.
+- Per-prompt recompiles are gone.
+- The formal run is next.
 
-The plan has 30 processes, the control is `KV_BF16`, and `--smoke` exercises
-every stage type before the formal run.
+## Smoke run 5 of 2026-09-21 (`h100-fp8-int4-smoke-20260921T164859280207Z`)
+
+Pod `vy2rkv05hlzmre`, created in US-GA-2 on the same volume after the old pod's
+host had no free GPU for 20 minutes. The old pod `e158m089whq194` is deleted.
+The run took 31 minutes (16:48–17:20 UTC). **Nothing here is a result.**
+
+| | Smoke run 4 | Smoke run 5 |
+|---|---|---|
+| `INT4_CANVAS256` median TPS | 30.9 | **71.9** (71.2–73.4) |
+| `KV_BF16` median TPS | 167.4 | 157.8 (128.3–174.5) |
+| INT4 / `KV_BF16` | 5.42× slower | **2.19× slower** |
+| INT4 denoise step (profile) | 235 ms | 97.7 ms |
+| INT4 `packed_prefix_attention` per step | 161 ms | 41.7 ms |
+| `KV_BF16` denoise step: attention + rest | 7.5 + 35 ms | 8.0 + 38.6 ms |
+| INT4 quality prefill per example | 6.4–9.4 s | 0.05–0.09 s |
+| INT4 GSM8K stage, 8 examples | 77 s | 9 s |
+
+- **The engine loaded the audited reader.** Every INT4 engine logged 255
+  registers and 82/376 local-memory words, exactly the audit's numbers.
+- **TPF is unchanged.** `KV_BF16` was 7.42 in all three timed runs; INT4 was
+  6.83, 6.74 and 6.56.
+- **Quality is 8/8 GSM8K in both modes** at smoke scale, which discriminates
+  nothing.
 
 ## Packed-reader register spills and per-prompt recompiles (2026-09-21)
 
@@ -222,10 +242,10 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 | | |
 |---|---|
 | Branch | `experiment/h100-fp8-int4` |
-| Source commit | `820bdff9f8d508c7fa6397a1dac842fedd12316d` |
-| Image digest | `sha256:6b9715144f64ddaacdf8d7955e93314fa3f8e5e2ece2edfce7d97a88c78f7efd` |
+| Source commit | `40e2c7aad25b08693646b4f9e038ec84668ec8e8` |
+| Image digest | `sha256:ca2b50eaf73ad56225d83a7cffac43ab36c7caef0554557a4d552e650eead5ef` |
 | Previous image | `sha256:b909d6e6a3d748bd58030ba51ec712197fe936f5f0aa7d18f6a78817c3a69dbe` (commit `0a6d6b3`), smoke run 4 |
-| Pod | `e158m089whq194`, on the new image |
+| Pod | `vy2rkv05hlzmre`, **stopped** |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |
 
 The pod's own host had no free GPU for about eight minutes on 2026-09-19;
@@ -380,24 +400,10 @@ the manifest only when `config_contract_sha256` is the single differing field.
 
 ## Next actions
 
-1. Commit, then build the image from the current tree. It carries `19db470`,
-   `ed1605b` and the reader change. Update the digest here and in
-   `configs/h100-fp8-int4-pod.example.json`. The config is unchanged, so no
-   reseal is needed.
-2. On the pod, run `python3 /opt/dgkv/scripts/bench_packed_reader.py`
-   (~5 min). If a non-pinned launch is more than 10% faster, decide whether a
-   second image cycle is worth it.
-3. Run `--all --smoke` (about 45 min). Check that:
-   - stage 03 passes, including `invalid_nibble_fault`;
-   - reader parity holds with `lse_max_abs_error` near 1e-5, with no tolerance
-     change;
-   - the backend's `DGKV packed reader` log lines match the audit;
-   - per-layer `packed_prefix_attention` improves on 25.9 / 1.25 ms;
-   - INT4 quality prefill falls below 0.5 s per example.
-   If global layers stay above ~8 ms, run Nsight Compute on the benchmark
-   before any further kernel change.
-4. Re-project the formal run from the new per-example costs, then run `--all`.
-   Retrieve the artifacts, verify `SHA256SUMS` locally, and stop the pod.
+1. Re-project the formal run from smoke run 5's per-example costs.
+2. Start pod `vy2rkv05hlzmre` and run `--all`. If its host has no free GPU,
+   create a new pod on the same volume, as on 2026-09-21. Retrieve the
+   artifacts, verify `SHA256SUMS` locally, and stop the pod.
 
 ## Measured timings
 
