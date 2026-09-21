@@ -346,10 +346,10 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 | | |
 |---|---|
 | Branch | `experiment/h100-fp8-int4` |
-| Source commit | `40e2c7aad25b08693646b4f9e038ec84668ec8e8` |
-| Image digest | `sha256:ca2b50eaf73ad56225d83a7cffac43ab36c7caef0554557a4d552e650eead5ef` |
-| Previous image | `sha256:b909d6e6a3d748bd58030ba51ec712197fe936f5f0aa7d18f6a78817c3a69dbe` (commit `0a6d6b3`), smoke run 4 |
-| Pod | `icl6dm2v9z3gv4` (US-GA-2, volume `jyo5rzxwu0`), **stopped**; `vtmo7ri0dawut2` also stopped (its host had no free GPU); `vy2rkv05hlzmre` deleted 2026-09-21 |
+| Source commit | `86400d89c4f747f063a1c6d1fa37031f5f9bffcc` (rebuilt prefix read) |
+| Image digest | `sha256:f3aec5731779f8ca1580f08bdf8c22acf82799d8ec9ddb2e3edb623098d1668e` (build tag `build-h100-fp8-int4-86400d8`) |
+| Previous image | `sha256:ca2b50eaf73ad56225d83a7cffac43ab36c7caef0554557a4d552e650eead5ef` (commit `40e2c7a`), smoke run 5 |
+| Pod | `icl6dm2v9z3gv4` (US-GA-2, volume `jyo5rzxwu0`), **stopped**; `vtmo7ri0dawut2` and `vy2rkv05hlzmre` deleted 2026-09-21 |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |
 
 The pod's own host had no free GPU for about eight minutes on 2026-09-19;
@@ -504,15 +504,14 @@ the manifest only when `config_contract_sha256` is the single differing field.
 
 ## Next actions
 
-1. Build the image for the rebuilt prefix read: commit, push the build tag,
-   and record the digest in `configs/h100-fp8-int4-pod.example.json`.
+1. ~~Build the image~~: `f3aec573…` from `86400d8`, recorded in
+   `configs/h100-fp8-int4-pod.example.json`.
 2. Run `--all --smoke` on it. Then run `scripts/profile_kernels.py` and check
    the targets: INT4 `attention_core` at most ~5 ms per step (now 39.4), no
    host synchronizations from `DGKVInt4Impl.forward`, and no multi-second first
    step from an FA4 compile.
 3. Re-project the formal run from that smoke run, then run `--all`. The pod is
-   `icl6dm2v9z3gv4`; the old `vtmo7ri0dawut2` is stopped, and its host keeps
-   running out of GPUs. Retrieve the artifacts, verify `SHA256SUMS` locally,
+   `icl6dm2v9z3gv4`. Retrieve the artifacts, verify `SHA256SUMS` locally,
    and stop the pod as soon as the job ends.
 
 ## Measured timings
