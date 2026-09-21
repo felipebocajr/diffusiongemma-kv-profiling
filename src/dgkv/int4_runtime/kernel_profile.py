@@ -122,6 +122,11 @@ ATTENTION_SIDE_LAYER_NORMS = 2
 
 GPU_CATEGORIES = frozenset({"kernel", "gpu_memcpy", "gpu_memset"})
 LAUNCH_CATEGORIES = frozenset({"cuda_runtime", "cuda_driver"})
+# Host calls that wait for the GPU.  In eager mode each one leaves the GPU idle
+# until the host has queued the next kernels.
+SYNC_CALLS = frozenset(
+    {"cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaEventSynchronize", "cudaMemcpy"}
+)
 SHAPE_OPS = frozenset({"aten::linear", "aten::mm", "aten::addmm", "aten::matmul"})
 STEP_ANNOTATION = re.compile(r"^execute_context_\d+\(\d+\)_generation_\d+\(\d+\)$")
 PROFILER_STEP = re.compile(r"^ProfilerStep#\d+$")
@@ -233,11 +238,15 @@ def _host_frame(event: Mapping[str, Any], index: FrameIndex, event_id: int) -> F
     return None
 
 
-def link_activities(events: Sequence[Mapping[str, Any]], index: FrameIndex) -> list[Activity]:
-    """Each GPU activity with the host frames open when it was launched."""
+def _link(
+    events: Sequence[Mapping[str, Any]], index: FrameIndex
+) -> tuple[list[Activity], list[Activity]]:
+    """GPU activities and host synchronizations, each with its open frames."""
     host: dict[tuple[Any, Any], list[tuple[float, float, Frame]]] = defaultdict(list)
     launches: dict[Any, tuple[tuple[Any, Any], float]] = {}
     gpu = []
+    syncs: list[Activity] = []
+    points: dict[tuple[Any, Any], list[tuple[float, int, list[Activity]]]] = defaultdict(list)
     for event_id, event in enumerate(events):
         if event.get("ph") != "X" or "ts" not in event:
             continue
@@ -247,6 +256,12 @@ def link_activities(events: Sequence[Mapping[str, Any]], index: FrameIndex) -> l
             continue
         thread = (event.get("pid"), event.get("tid"))
         if category in LAUNCH_CATEGORIES:
+            if event.get("name") in SYNC_CALLS:
+                ts = float(event["ts"])
+                points[thread].append((ts, len(syncs), syncs))
+                syncs.append(
+                    Activity(str(event["name"]), ts, float(event.get("dur", 0.0)), ts, ())
+                )
             correlation = (event.get("args") or {}).get("correlation")
             if correlation is not None:
                 launches[correlation] = (thread, float(event["ts"]))
@@ -256,8 +271,7 @@ def link_activities(events: Sequence[Mapping[str, Any]], index: FrameIndex) -> l
             start = float(event["ts"])
             host[thread].append((start, start + float(event.get("dur", 0.0)), frame))
 
-    points: dict[tuple[Any, Any], list[tuple[float, int]]] = defaultdict(list)
-    activities = []
+    activities: list[Activity] = []
     for event in gpu:
         correlation = (event.get("args") or {}).get("correlation")
         launch = launches.get(correlation)
@@ -269,15 +283,15 @@ def link_activities(events: Sequence[Mapping[str, Any]], index: FrameIndex) -> l
             chain=(),
         )
         if launch:
-            points[launch[0]].append((launch[1], len(activities)))
+            points[launch[0]].append((launch[1], len(activities), activities))
         activities.append(activity)
 
     for thread, thread_points in points.items():
         intervals = sorted(host.get(thread, ()), key=lambda item: (item[0], -item[1]))
-        thread_points.sort()
+        thread_points.sort(key=lambda item: (item[0], item[1]))
         stack: list[tuple[float, Frame]] = []
         position = 0
-        for ts, activity_index in thread_points:
+        for ts, item_index, items in thread_points:
             while position < len(intervals) and intervals[position][0] <= ts:
                 start, end, frame = intervals[position]
                 while stack and stack[-1][0] <= start:
@@ -286,8 +300,13 @@ def link_activities(events: Sequence[Mapping[str, Any]], index: FrameIndex) -> l
                 position += 1
             while stack and stack[-1][0] <= ts:
                 stack.pop()
-            activities[activity_index].chain = tuple(frame for end, frame in stack if end > ts)
-    return activities
+            items[item_index].chain = tuple(frame for end, frame in stack if end > ts)
+    return activities, syncs
+
+
+def link_activities(events: Sequence[Mapping[str, Any]], index: FrameIndex) -> list[Activity]:
+    """Each GPU activity with the host frames open when it was launched."""
+    return _link(events, index)[0]
 
 
 def _innermost_op_dims(chain: Sequence[Frame], after: int) -> Any:
@@ -464,10 +483,11 @@ def analyze_mode(mode_dir: Path) -> dict[str, Any]:
     for relative in trace_files:
         events.extend(load_trace(mode_dir / relative))
 
-    activities = link_activities(events, index)
+    activities, syncs = _link(events, index)
     if not activities:
         raise KernelProfileError(f"{mode_dir} trace has no GPU activity")
     classify(activities, hidden_size)
+    classify(syncs, hidden_size)
     profiler_config = capture.get("profiler_config") or {}
     max_iterations = int(profiler_config.get("max_iterations") or 0)
     method, step_names, assignment = segment_steps(activities, max_iterations)
@@ -560,6 +580,23 @@ def analyze_mode(mode_dir: Path) -> dict[str, Any]:
             "idle_share": (reference["mean_cuda_ms"] - busy_ms) / reference["mean_cuda_ms"],
         }
 
+    sync_count: dict[str, int] = defaultdict(int)
+    sync_us: dict[str, float] = defaultdict(float)
+    for sync in syncs:
+        sync_count[sync.category] += 1
+        sync_us[sync.category] += sync.dur
+    host_syncs = {
+        "per_step": len(syncs) / steps,
+        "blocked_ms_per_step": sum(sync_us.values()) / 1000.0 / steps,
+        "by_category": {
+            category: {
+                "per_step": sync_count[category] / steps,
+                "blocked_ms_per_step": sync_us[category] / 1000.0 / steps,
+            }
+            for category in sorted(sync_count, key=lambda name: -sync_us[name])
+        },
+    }
+
     unattributed_share = categories.get("unattributed", {}).get("share", 0.0)
     return {
         "mode": capture.get("mode", mode_dir.name),
@@ -576,6 +613,7 @@ def analyze_mode(mode_dir: Path) -> dict[str, Any]:
         "categories": categories,
         "report_comparison": comparison,
         "top_kernels": top_kernels,
+        "host_syncs": host_syncs,
         "reference_window": reference,
         "profiled_window": profiled,
         "idle": idle,
@@ -652,6 +690,15 @@ def render_markdown(summary: Mapping[str, Any]) -> str:
             )
         else:
             lines.append(f"Kernel-busy {data['kernel_busy_ms_per_step']:.2f} ms; no reference step time.")
+        syncs = data["host_syncs"]
+        where = ", ".join(
+            f"{name} {entry['per_step']:.0f}" for name, entry in syncs["by_category"].items()
+        )
+        lines.append(
+            f"The host waited on the GPU {syncs['per_step']:.0f} times per step, "
+            f"{syncs['blocked_ms_per_step']:.2f} ms under the profiler"
+            + (f" ({where})." if where else ".")
+        )
         if data.get("profiled_window"):
             lines.append(
                 f"Under the profiler the same steps took {data['profiled_window']['mean_cuda_ms']:.2f} ms."

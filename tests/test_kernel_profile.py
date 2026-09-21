@@ -83,6 +83,7 @@ def _one_step(trace: TraceBuilder, base: float, annotate: bool = True) -> None:
     trace.kernel("gemm_qkv", base + 12, gpu + 10, 5)
     trace.frame(BACKEND, 900, "forward", base + 20, 10)  # attention impl
     trace.kernel("_direct_prefix_attention_kernel", base + 21, gpu + 20, 8)
+    trace.host("cuda_runtime", "cudaStreamSynchronize", base + 25, 3.0)  # a host wait
     trace.frame(LINEAR, 100, "forward", base + 40, 4)  # o_proj
     trace.kernel("gemm_o", base + 41, gpu + 30, 3)
     trace.frame(NORM, 50, "forward", base + 60, 4)  # post-attention norm
@@ -152,6 +153,10 @@ def test_kernels_are_attributed_to_the_innermost_component(tmp_path: Path) -> No
     assert ms["unattributed"] == pytest.approx(0.001)
     assert summary["categories"]["unattributed"]["top_kernels"][0]["name"] == "stray_kernel"
     assert summary["kernel_ms_per_step"] == pytest.approx(sum(ms.values()))
+    # The host wait is attributed like a launch: to the attention backend.
+    assert summary["host_syncs"]["per_step"] == 1
+    assert summary["host_syncs"]["blocked_ms_per_step"] == pytest.approx(0.003)
+    assert summary["host_syncs"]["by_category"]["attention_core"]["per_step"] == 1
 
 
 def test_busy_time_is_the_union_and_idle_uses_the_unprofiled_steps(tmp_path: Path) -> None:
