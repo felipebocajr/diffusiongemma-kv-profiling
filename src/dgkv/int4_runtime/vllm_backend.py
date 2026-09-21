@@ -8,6 +8,7 @@ mechanism.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from dataclasses import dataclass
@@ -42,8 +43,15 @@ from dgkv.int4_runtime.layout import (
     READER_PARITY_ATOL_ENV,
     READER_PARITY_PATH_ENV,
     READER_PARITY_RTOL_ENV,
+    prefix_rebuild_rows,
     validation_prefix_length,
     validation_prefix_window,
+)
+from dgkv.int4_runtime.prefix_attention import (
+    PrefixWorkspace,
+    allocate_prefix_workspace,
+    flash_prefix_attention,
+    packed_prefix_attention,
 )
 from dgkv.int4_runtime.profiling import profile_component, profile_components_enabled
 
@@ -66,10 +74,19 @@ _RUNTIME_COUNTER_COUNT = 12
 # A child of vLLM's root logger, whose handler writes into each stage's log.
 logger = init_logger("vllm.dgkv_int4")
 _REPORTED_READER_HEAD_SIZES: set[int] = set()
+# One BF16 staging workspace per device, shared by every layer: layers run one
+# after another on one stream, and each rebuild rewrites every row it uses.
+_PREFIX_WORKSPACES: dict[str, PrefixWorkspace] = {}
+# FlashAttention-4 compiles each configuration on its first call, 4.6-7.9 s in
+# a fresh process (diagnostics/prefix-rebuild-20260921T212257Z).  The first
+# real forward runs while the engine starts, so each prefix configuration is
+# compiled there, never inside a timed generation.
+_PRIMED_PREFIX_CONFIGURATIONS: set[tuple[object, ...]] = set()
+_PRIMING_QUERY_TOKENS = 256
 
 
 def _report_reader_resources(head_size: int, reader: object | None) -> None:
-    """Log once per head size and process what the compiler gave the reader.
+    """Log once per head size and process what the compiler gave the rebuild.
 
     ``scripts/audit_triton_kernel_resources.py`` predicts both numbers
     offline; a difference means the pod compiled something else.
@@ -78,11 +95,41 @@ def _report_reader_resources(head_size: int, reader: object | None) -> None:
         return
     _REPORTED_READER_HEAD_SIZES.add(head_size)
     logger.info(
-        "DGKV packed reader for head_size=%d: %s registers, %s local-memory words per thread",
+        "DGKV prefix rebuild for head_size=%d: %s registers, %s local-memory words per thread",
         head_size,
         getattr(reader, "n_regs", "unknown"),
         getattr(reader, "n_spills", "unknown"),
     )
+
+
+def _prefix_workspace(device: torch.device) -> PrefixWorkspace:
+    """The device's staging workspace, allocated once while the model loads.
+
+    Allocating during model construction puts it in vLLM's profiled model
+    memory, before the KV cache is sized from what remains.
+    """
+    key = str(device)
+    workspace = _PREFIX_WORKSPACES.get(key)
+    if workspace is None:
+        workspace = allocate_prefix_workspace(torch, device, _ACTIVATION_DTYPE)
+        _PREFIX_WORKSPACES[key] = workspace
+        logger.info(
+            "DGKV prefix rebuild workspace on %s: %d bytes shared by every layer",
+            key,
+            workspace.nbytes,
+        )
+    return workspace
+
+
+def _request_state(state: torch.Tensor, layer: AttentionLayer) -> torch.Tensor:
+    """This request's entry of a per-slot GPU state tensor, without a host sync.
+
+    ``state[slot]`` with the 0-dim CUDA tensor ``slot`` makes PyTorch read the
+    index back with ``.item()``.  Three such reads per layer serialized the
+    host with the GPU and blocked it 35 ms per INT4 denoise step
+    (diagnostics/kernel-profile-20260921T191900Z).
+    """
+    return state.index_select(0, layer.dgkv_request_slots[:1])[0]
 
 
 class DGKVBackendError(RuntimeError):
@@ -311,13 +358,17 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             direct_prefix_attention,
             materialize_prefix_dense,
             quantize_store_groups,
+            rebuild_prefix_chunk,
         )
 
         self.apply_current_rope = apply_current_rope
         self.begin_causal_groups = begin_causal_groups
+        # The packed tiled reader now serves only as the validation mode's
+        # independent second reader; the timed path rebuilds the prefix.
         self.direct_prefix_attention = direct_prefix_attention
         self.materialize_prefix_dense = materialize_prefix_dense
         self.quantize_store_groups = quantize_store_groups
+        self.rebuild_prefix_chunk = rebuild_prefix_chunk
         config = get_current_vllm_config()
         if config.scheduler_config.max_num_seqs != 1:
             raise DGKVBackendError("DGKV backend requires max_num_seqs=1")
@@ -335,6 +386,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         self.logits_soft_cap = float(logits_soft_cap or 0.0)
         self.mode = mode
         self.fa_version = 4
+        self._workspace = _prefix_workspace(torch.device("cuda", torch.cuda.current_device()))
         self._parity_path: str | None = None
         self._parity_handle: TextIO | None = None
         self._parity_forward = 0
@@ -441,37 +493,144 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             prefix_len=prefix_len,
         )
         prefix_start = torch.tensor([0, prefix_len], dtype=torch.int32, device=query.device)
-        window = validation_prefix_window(self.sliding_window, metadata.max_query_len)
-        prefix_causal = torch.zeros(
-            metadata.query_start_loc.shape[0] - 1, dtype=torch.bool, device=query.device
+        return self._prefix_flash_attention(
+            layer,
+            query,
+            key_dense,
+            value_dense,
+            cu_seqlens_q=metadata.query_start_loc,
+            cu_seqlens_k=prefix_start,
+            max_seqlen_q=metadata.max_query_len,
+            max_seqlen_k=prefix_len,
+            window=validation_prefix_window(self.sliding_window, metadata.max_query_len),
+            output=prefix_output,
+            failure="FA4 validation-prefix attention failed; no fallback is allowed",
         )
+
+    def _prefix_flash_attention(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        window: list[int],
+        output: torch.Tensor,
+        failure: str,
+    ) -> torch.Tensor:
+        """FA4 over prefix keys that all precede the queries.
+
+        The validation reference, the timed rebuilt path, and the priming call
+        share it, so their FlashAttention arguments cannot drift apart.
+        """
         try:
-            result, lse = self.flash_attn_varlen_func(
-                q=query,
-                k=key_dense,
-                v=value_dense,
-                out=prefix_output,
-                cu_seqlens_q=metadata.query_start_loc,
-                cu_seqlens_k=prefix_start,
-                max_seqlen_q=metadata.max_query_len,
-                max_seqlen_k=prefix_len,
+            return flash_prefix_attention(
+                self.flash_attn_varlen_func,
+                query,
+                key,
+                value,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                window=window,
+                output=output,
                 softmax_scale=self.scale,
-                causal=False,
-                dynamic_causal=prefix_causal,
-                window_size=window,
                 softcap=self.logits_soft_cap,
-                return_softmax_lse=True,
-                fa_version=self.fa_version,
+                prefix_causal=self._workspace.prefix_causal,
             )
         except Exception as error:
-            self._fail_attention(
+            self._fail_attention(layer, failure, error)
+
+    def _attend_rebuilt_chunk(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        metadata: DGKVInt4Metadata,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_count: torch.Tensor,
+        max_seqlen_k: int,
+        window: list[int],
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        return self._prefix_flash_attention(
+            layer,
+            query,
+            key,
+            value,
+            cu_seqlens_q=metadata.query_start_loc,
+            cu_seqlens_k=key_count,
+            max_seqlen_q=metadata.max_query_len,
+            max_seqlen_k=max_seqlen_k,
+            window=window,
+            output=output,
+            failure="FA4 packed-prefix attention failed; no fallback is allowed",
+        )
+
+    def _packed_prefix(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        payload: torch.Tensor,
+        metadata: DGKVInt4Metadata,
+    ) -> tuple[torch.Tensor, torch.Tensor, object] | None:
+        """Rebuild the committed prefix once and attend it chunk by chunk.
+
+        The timed path, and the path the validation mode compares with its
+        materialized reference.  It reads no commit state back to the host.
+        """
+        return packed_prefix_attention(
+            metadata,
+            query,
+            self.num_kv_heads,
+            self._workspace,
+            sliding_window=self.sliding_window,
+            rebuild=functools.partial(
+                self.rebuild_prefix_chunk,
                 layer,
-                "FA4 validation-prefix attention failed; no fallback is allowed",
-                error,
-            )
-        if result.data_ptr() != prefix_output.data_ptr():
-            prefix_output.copy_(result)
-        return lse
+                metadata,
+                payload,
+                sliding_window=self.sliding_window,
+            ),
+            attend=functools.partial(self._attend_rebuilt_chunk, layer, query, metadata),
+            merge=merge_attn_states,
+            output=torch.empty_like(query),
+        )
+
+    def _prime_prefix_attention(self, layer: AttentionLayer, query: torch.Tensor) -> None:
+        """Compile this layer's FA4 prefix configuration once per process.
+
+        A zero-length key range compiles the same kernel a real chunk uses and
+        returns at once; the first real forward runs while the engine starts.
+        The query is a slice of the real one, so it has the strides of vLLM's
+        QKV projection output that every later call passes.
+        """
+        configuration = (self.head_size, self.num_kv_heads, self.sliding_window, self.logits_soft_cap)
+        if configuration in _PRIMED_PREFIX_CONFIGURATIONS:
+            return
+        rows = prefix_rebuild_rows(self.sliding_window)
+        key, value = self._workspace.views(rows, self.num_kv_heads, self.head_size)
+        primer = query[:_PRIMING_QUERY_TOKENS]
+        tokens = int(primer.shape[0])
+        self._prefix_flash_attention(
+            layer,
+            primer,
+            key,
+            value,
+            cu_seqlens_q=torch.tensor([0, tokens], dtype=torch.int32, device=query.device),
+            cu_seqlens_k=torch.zeros(2, dtype=torch.int32, device=query.device),
+            max_seqlen_q=tokens,
+            max_seqlen_k=rows,
+            window=validation_prefix_window(self.sliding_window, tokens),
+            output=torch.empty_like(primer),
+            failure="FA4 prefix-attention priming failed; no fallback is allowed",
+        )
+        _PRIMED_PREFIX_CONFIGURATIONS.add(configuration)
 
     def _rope_parity(
         self,
@@ -493,6 +652,36 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
             "rope_reference_max_abs": float(scale.item()),
         }
 
+    def _compare_prefix(
+        self,
+        reference_output: torch.Tensor,
+        reference_lse: torch.Tensor,
+        output: torch.Tensor,
+        lse: torch.Tensor,
+        prefix: str,
+    ) -> dict[str, float | int]:
+        reference = reference_output.float()
+        error = (output.float() - reference).abs()
+        tolerance = self._parity_atol + self._parity_rtol * reference.abs()
+        both_finite = torch.isfinite(reference_lse) & torch.isfinite(lse)
+        lse_error = torch.where(
+            both_finite, (lse - reference_lse).abs(), torch.zeros_like(reference_lse)
+        )
+        return {
+            # The element count makes the violation *rate* computable: two
+            # correct readers accumulating in different orders leave a thin
+            # tail, and a rate is the only way to tell that tail from a defect.
+            f"{prefix}output_elements": int(output.numel()),
+            f"{prefix}output_max_abs_error": float(error.max().item()),
+            f"{prefix}output_max_tolerance_ratio": float((error / tolerance).max().item()),
+            f"{prefix}output_violations": int((error > tolerance).sum().item()),
+            f"{prefix}output_nonfinite": int((~torch.isfinite(output)).sum().item()),
+            f"{prefix}lse_max_abs_error": float(lse_error.max().item()),
+            f"{prefix}lse_finiteness_mismatches": int(
+                (torch.isfinite(reference_lse) != torch.isfinite(lse)).sum().item()
+            ),
+        }
+
     def _reader_parity(
         self,
         layer: AttentionLayer,
@@ -502,48 +691,84 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         prefix_output: torch.Tensor,
         prefix_lse: torch.Tensor,
     ) -> dict[str, float | int]:
-        """Run the packed direct reader beside the materialized reference."""
-        direct_output = torch.empty_like(query)
-        direct_lse = torch.empty_like(prefix_lse)
+        """Compare both packed-prefix readers with the materialized reference.
+
+        The timed path -- rebuilt once and attended chunk by chunk, planned from
+        the scheduler bound exactly as in ``INT4_CANVAS256`` -- is the one the
+        gate holds to the tolerances.  The packed tiled reader, an independent
+        implementation of the same attention, is compared under ``legacy_``.
+        """
+        packed = self._packed_prefix(layer, query, payload, metadata)
+        if packed is None:
+            raise DGKVBackendError(
+                "the scheduler bound plans no prefix read although the GPU committed one"
+            )
+        parity = self._compare_prefix(prefix_output, prefix_lse, packed[0], packed[1], "")
+        legacy_output = torch.empty_like(query)
+        legacy_lse = torch.empty_like(prefix_lse)
         self.direct_prefix_attention(
             layer,
             metadata,
             query,
             payload,
-            direct_output,
-            direct_lse,
+            legacy_output,
+            legacy_lse,
             scale=self.scale,
             sliding_window=self.sliding_window,
             logits_soft_cap=self.logits_soft_cap,
             prefix_len_cpu=metadata.prefix_len_cpu,
         )
-        reference = prefix_output.float()
-        error = (direct_output.float() - reference).abs()
-        tolerance = self._parity_atol + self._parity_rtol * reference.abs()
-        both_finite = torch.isfinite(prefix_lse) & torch.isfinite(direct_lse)
-        lse_error = torch.where(
-            both_finite, (direct_lse - prefix_lse).abs(), torch.zeros_like(prefix_lse)
+        parity.update(
+            self._compare_prefix(prefix_output, prefix_lse, legacy_output, legacy_lse, "legacy_")
         )
-        return {
-            # The element count makes the violation *rate* computable: two
-            # correct readers accumulating in different orders leave a thin
-            # tail, and a rate is the only way to tell that tail from a defect.
-            "output_elements": int(direct_output.numel()),
-            "output_max_abs_error": float(error.max().item()),
-            "output_max_tolerance_ratio": float((error / tolerance).max().item()),
-            "output_violations": int((error > tolerance).sum().item()),
-            "output_nonfinite": int((~torch.isfinite(direct_output)).sum().item()),
-            "lse_max_abs_error": float(lse_error.max().item()),
-            "lse_finiteness_mismatches": int(
-                (torch.isfinite(prefix_lse) != torch.isfinite(direct_lse)).sum().item()
-            ),
-        }
+        return parity
 
     def _write_parity(self, record: dict[str, object]) -> None:
         if self._parity_handle is None:
             assert self._parity_path is not None
             self._parity_handle = open(self._parity_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
         self._parity_handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def _direct_prefix(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        payload: torch.Tensor,
+        metadata: DGKVInt4Metadata,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The timed prefix read: rebuild once per step, attend with FA4."""
+        # Every length comes from the GPU commit count, updated by the GPU
+        # commit kernel and the sole direct-read source of truth; only the
+        # chunk count comes from the scheduler's host-side bound.
+        committed_len = _request_state(layer.dgkv_committed_tokens, layer)
+        has_prefix = (committed_len > 0).to(torch.int64)
+        committed_groups = _request_state(layer.dgkv_group_count, layer).to(torch.int64)
+        layer.dgkv_runtime_counters[_PACKED_ATTENTION_CALLS].add_(has_prefix)
+        layer.dgkv_runtime_counters[_PACKED_PAYLOAD_LOGICAL_BYTES].add_(
+            has_prefix * committed_len.to(torch.int64) * self.num_kv_heads * self.head_size
+        )
+        layer.dgkv_runtime_counters[_SCALE_BANK_LOGICAL_BYTES].add_(
+            has_prefix * committed_groups * 2 * self.num_kv_heads * self.head_size * 2
+        )
+        try:
+            if _PROFILE_COMPONENTS:
+                with profile_component("packed_prefix_attention", layer.dgkv_layer_index):
+                    packed = self._packed_prefix(layer, query, payload, metadata)
+            else:
+                packed = self._packed_prefix(layer, query, payload, metadata)
+        except DGKVBackendError:
+            # FA4 failures are already recorded and raised by the helper.
+            raise
+        except Exception as error:
+            self._fail_attention(
+                layer,
+                "packed INT4 prefix attention failed; no fallback is allowed",
+                error,
+            )
+        if packed is None:
+            return None
+        _report_reader_resources(self.head_size, packed[2])
+        return packed[0], packed[1]
 
     def forward(
         self,
@@ -585,6 +810,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
 
         if layer.dgkv_layer_index == 0:
             self.begin_causal_groups(layer, attn_metadata, count)
+        self._prime_prefix_attention(layer, query)
 
         current_key = torch.empty_like(key)
         if _PROFILE_COMPONENTS:
@@ -625,19 +851,13 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                 current_output,
             )
 
-        # DIRECT always launches the packed reader: it reads the committed
-        # length from the GPU and a zero prefix costs no loop iterations.
-        # VALIDATE sizes its explicit materialization from the same GPU count.
-        prefix_len = self._validation_prefix_len(layer, attn_metadata) if validating else -1
-        if not validating or prefix_len > 0:
-            prefix_output = torch.empty_like(query)
-            prefix_lse = torch.empty(
-                self.num_heads,
-                count,
-                dtype=torch.float32,
-                device=query.device,
-            )
-            if validating:
+        prefix: tuple[torch.Tensor, torch.Tensor] | None = None
+        if validating:
+            # VALIDATE materializes the exact committed prefix, read back from
+            # the GPU, which the untimed validation mode may do.
+            prefix_len = self._validation_prefix_len(layer, attn_metadata)
+            if prefix_len > 0:
+                prefix_output = torch.empty_like(query)
                 prefix_lse = self._validation_prefix(
                     layer,
                     query,
@@ -651,97 +871,25 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                         layer, query, kv_cache, attn_metadata, prefix_output, prefix_lse
                     )
                 )
-            else:
-                # The packed reader owns its prefix length.  Do not derive it
-                # from a scheduler CPU mirror: the committed-token buffer is
-                # updated by the GPU commit kernel and is the sole direct-read
-                # source of truth.
-                slot = layer.dgkv_request_slots[0]
-                committed_len = layer.dgkv_committed_tokens[slot]
-                has_prefix = (committed_len > 0).to(torch.int64)
-                committed_groups = layer.dgkv_group_count[slot].to(torch.int64)
-                layer.dgkv_runtime_counters[_PACKED_ATTENTION_CALLS].add_(
-                    has_prefix
-                )
-                layer.dgkv_runtime_counters[_PACKED_PAYLOAD_LOGICAL_BYTES].add_(
-                    has_prefix
-                    * committed_len.to(torch.int64)
-                    * self.num_kv_heads
-                    * self.head_size
-                )
-                layer.dgkv_runtime_counters[_SCALE_BANK_LOGICAL_BYTES].add_(
-                    has_prefix
-                    * committed_groups
-                    * 2
-                    * self.num_kv_heads
-                    * self.head_size
-                    * 2
-                )
-                try:
-                    if _PROFILE_COMPONENTS:
-                        with profile_component(
-                            "packed_prefix_attention", layer.dgkv_layer_index
-                        ):
-                            reader = self.direct_prefix_attention(
-                                layer,
-                                attn_metadata,
-                                query,
-                                kv_cache,
-                                prefix_output,
-                                prefix_lse,
-                                scale=self.scale,
-                                sliding_window=self.sliding_window,
-                                logits_soft_cap=self.logits_soft_cap,
-                                prefix_len_cpu=attn_metadata.prefix_len_cpu,
-                            )
-                    else:
-                        reader = self.direct_prefix_attention(
-                            layer,
-                            attn_metadata,
-                            query,
-                            kv_cache,
-                            prefix_output,
-                            prefix_lse,
-                            scale=self.scale,
-                            sliding_window=self.sliding_window,
-                            logits_soft_cap=self.logits_soft_cap,
-                            prefix_len_cpu=attn_metadata.prefix_len_cpu,
-                        )
-                except Exception as error:
-                    self._fail_attention(
-                        layer,
-                        "packed INT4 prefix attention failed; no fallback is allowed",
-                        error,
-                    )
-                _report_reader_resources(self.head_size, reader)
-            if _PROFILE_COMPONENTS:
-                with profile_component("attention_merge", layer.dgkv_layer_index):
-                    merge_attn_states(
-                        output_view,
-                        prefix_output,
-                        prefix_lse,
-                        current_output,
-                        current_lse,
-                    )
-            else:
-                merge_attn_states(
-                    output_view,
-                    prefix_output,
-                    prefix_lse,
-                    current_output,
-                    current_lse,
-                )
+                prefix = (prefix_output, prefix_lse)
         else:
+            prefix_len = -1
+            prefix = self._direct_prefix(layer, query, kv_cache, attn_metadata)
+        if prefix is None:
             if _PROFILE_COMPONENTS:
                 with profile_component("attention_merge", layer.dgkv_layer_index):
                     output_view.copy_(current_output)
             else:
                 output_view.copy_(current_output)
+        elif _PROFILE_COMPONENTS:
+            with profile_component("attention_merge", layer.dgkv_layer_index):
+                merge_attn_states(output_view, prefix[0], prefix[1], current_output, current_lse)
+        else:
+            merge_attn_states(output_view, prefix[0], prefix[1], current_output, current_lse)
 
-        slot = layer.dgkv_request_slots[0]
         causal_groups = (
             attn_metadata.causal[0].to(torch.int64)
-            * layer.dgkv_pending_group_count[slot].to(torch.int64)
+            * _request_state(layer.dgkv_pending_group_count, layer).to(torch.int64)
         )
         layer.dgkv_runtime_counters[_CAUSAL_GROUP_WRITES].add_(causal_groups)
         if _PROFILE_COMPONENTS:

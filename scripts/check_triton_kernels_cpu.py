@@ -43,6 +43,7 @@ sys.modules["vllm"], sys.modules["vllm.triton_utils"] = fake, fake_tu
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from dgkv.int4_runtime import triton_kernels as K  # noqa: E402
+from dgkv.int4_runtime.layout import prefix_chunk_bounds  # noqa: E402
 from dgkv.int4_runtime.reference import (  # noqa: E402
     apply_neox_rope,
     dense_attention,
@@ -87,8 +88,12 @@ def to_gpu(values: np.ndarray, dtype: torch.dtype) -> torch.Tensor:
     return torch.from_numpy(np.ascontiguousarray(values, dtype=np.float32)).to(dtype)
 
 
-def layer_state(length: int, num_kv_heads: int, head_dim: int, rope: np.ndarray) -> object:
-    max_groups = (length + 255) // 256
+def layer_state(
+    length: int, num_kv_heads: int, head_dim: int, rope: np.ndarray, capacity: int | None = None
+) -> object:
+    """Per-layer state for ``length`` pending tokens in a ``capacity``-token cache."""
+    capacity = length if capacity is None else capacity
+    max_groups = (capacity + 255) // 256
     return types.SimpleNamespace(
         dgkv_layer_index=29,
         dgkv_request_slots=torch.zeros(1, dtype=torch.int32),
@@ -97,8 +102,8 @@ def layer_state(length: int, num_kv_heads: int, head_dim: int, rope: np.ndarray)
         dgkv_group_state=torch.zeros((1, max_groups), dtype=torch.uint8),
         dgkv_group_count=torch.zeros(1, dtype=torch.int32),
         dgkv_committed_tokens=torch.zeros(1, dtype=torch.int32),
-        dgkv_token_to_group=torch.full((1, length), -1, dtype=torch.int32),
-        dgkv_original_position=torch.full((1, length), -1, dtype=torch.int32),
+        dgkv_token_to_group=torch.full((1, capacity), -1, dtype=torch.int32),
+        dgkv_original_position=torch.full((1, capacity), -1, dtype=torch.int32),
         dgkv_request_valid=torch.ones(1, dtype=torch.bool),
         dgkv_layer_write_mask=torch.zeros((1, max_groups), dtype=torch.int32),
         dgkv_pending_group_start=torch.full((1,), -1, dtype=torch.int32),
@@ -108,6 +113,59 @@ def layer_state(length: int, num_kv_heads: int, head_dim: int, rope: np.ndarray)
         dgkv_runtime_counters=torch.zeros(12, dtype=torch.int64),
         dgkv_rope_cos_sin_cache=torch.from_numpy(rope),
     )
+
+
+def check_rebuild(
+    layer: object,
+    metadata: object,
+    payload: torch.Tensor,
+    key_post: np.ndarray,
+    value_dequant: np.ndarray,
+    *,
+    sliding: int | None,
+    rows: int,
+    bound: int,
+    dtype: torch.dtype,
+) -> int:
+    """Rebuild the prefix chunk by chunk into a poisoned workspace.
+
+    Each chunk must hold exactly the materialized reference rows the layout
+    oracle assigns it, and every row past it must be overwritten with zeros.
+    """
+    length = int(layer.dgkv_committed_tokens.item())
+    heads, head_dim = key_post.shape[1], key_post.shape[2]
+    # layout.prefix_chunk_count, with this harness's small chunk size.
+    chunks = -(-bound // rows) if sliding is None else int(bound > 0)
+    bounds = prefix_chunk_bounds(length, int(metadata.positions[0]), chunks, sliding)
+    key_ws = torch.full((rows, heads, head_dim), float("nan"), dtype=dtype)
+    value_ws = torch.full_like(key_ws, float("nan"))
+    key_count = torch.full((2,), -1, dtype=torch.int32)
+    covered: list[int] = []
+    metadata.prefix_len_cpu = bound
+    for index, (begin, end) in enumerate(bounds):
+        K.rebuild_prefix_chunk(
+            layer,
+            metadata,
+            payload,
+            key_ws,
+            value_ws,
+            key_count,
+            chunk_index=index,
+            num_chunks=chunks,
+            sliding_window=sliding,
+        )
+        count = end - begin
+        assert key_count.tolist() == [0, count], (key_count.tolist(), begin, end)
+        np.testing.assert_allclose(
+            key_ws[:count].float().numpy(), key_post[begin:end], rtol=0.008, atol=1e-3
+        )
+        np.testing.assert_array_equal(value_ws[:count].float().numpy(), value_dequant[begin:end])
+        assert bool((key_ws[count:] == 0).all()) and bool((value_ws[count:] == 0).all())
+        covered.extend(range(begin, end))
+    lo = 0 if sliding is None else max(0, length - (sliding - 1))
+    assert covered == list(range(lo, length)), "chunks do not cover the needed keys once"
+    assert bool(layer.dgkv_request_valid.item()), "the rebuild invalidated a valid request"
+    return chunks
 
 
 def run_case(
@@ -131,7 +189,8 @@ def run_case(
     logical = np.arange(length, dtype=np.int64)
     slot_mapping = physical[logical // BLOCK].astype(np.int64) * BLOCK + logical % BLOCK
     rope = rope_cache(length + queries + 8, head_dim)
-    layer = layer_state(length, num_kv_heads, head_dim, rope)
+    # Room for a scheduler bound one canvas ahead of the committed prefix.
+    layer = layer_state(length, num_kv_heads, head_dim, rope, capacity=length + 256)
     payload = torch.zeros(2, num_blocks, BLOCK, num_kv_heads, head_dim // 2, dtype=torch.uint8)
     metadata = types.SimpleNamespace(
         causal=torch.ones(1, dtype=torch.bool),
@@ -184,6 +243,17 @@ def run_case(
     query_positions = np.arange(length, length + queries, dtype=np.int64)
     metadata.positions = torch.from_numpy(query_positions)
     metadata.query_start_loc = torch.tensor([0, queries], dtype=torch.int32)
+    # The rebuild workspace: a sliding layer's window in one chunk, a global
+    # layer's prefix in chunks of 128 rows here, so that short CPU prefixes
+    # still split.  The scheduler bound may run one canvas ahead.
+    rows = sliding if sliding is not None else 128
+    split = [
+        check_rebuild(
+            layer, metadata, payload, key_post, dequant_v,
+            sliding=sliding, rows=rows, bound=bound, dtype=dtype,
+        )
+        for bound in (length, length + 256)
+    ]
     output = torch.empty(queries, num_query_heads, head_dim, dtype=dtype)
     lse = torch.empty(num_query_heads, queries, dtype=torch.float32)
     scale = 1.0 / math.sqrt(head_dim)
@@ -215,15 +285,14 @@ def run_case(
     error = np.max(np.abs(output.float().numpy() - expected)) if check_dot else float("nan")
     print(
         f"ok dtype={dtype} length={length} heads={num_kv_heads} dim={head_dim} "
-        f"sliding={sliding} queries={queries} max_out_err={error:.4f}"
+        f"sliding={sliding} queries={queries} max_out_err={error:.4f} rebuild_chunks={split}"
     )
 
 
-def run_fault_case(fault: str) -> None:
-    """Corrupt one committed key or its metadata; the reader must fail closed.
+def fault_fixture(fault: str) -> tuple[object, object, torch.Tensor, int, int]:
+    """Commit a 64-token global prefix, then corrupt one key or its metadata.
 
-    The reader reduces its invariant checks once, after the key-tile loop, so
-    each fault sits mid-prefix and in both halves of the rotated K row.
+    Each fault sits mid-prefix and in both halves of the rotated K row.
     """
     length, num_kv_heads, head_dim, queries = 64, 2, 512, 4
     dtype = torch.float16
@@ -254,6 +323,8 @@ def run_fault_case(fault: str) -> None:
         code = (byte & 0xF0) | 0x08 if channel % 2 == 0 else (byte & 0x0F) | 0x80
         payload[kind, block, offset, 1, channel // 2] = code
 
+    metadata.positions = torch.arange(length, length + queries, dtype=torch.int64)
+    metadata.prefix_len_cpu = length
     if fault == "key_low_nibble":
         set_nibble(0, 6)
     elif fault == "key_high_nibble":
@@ -264,10 +335,32 @@ def run_fault_case(fault: str) -> None:
         layer.dgkv_group_state[0, 0] = 1
     elif fault == "block_out_of_range":
         metadata.block_table[0, 2] = num_blocks + 5
-    else:
+    elif fault == "misplaced_query":
+        # FlashAttention's window alignment needs the queries right after the prefix.
+        metadata.positions = torch.arange(length + 1, length + 1 + queries, dtype=torch.int64)
+    elif fault != "chunks_too_small":
         raise ValueError(fault)
+    return layer, metadata, payload, queries, head_dim
 
-    metadata.positions = torch.arange(length, length + queries, dtype=torch.int64)
+
+READER_FAULTS = (
+    "key_low_nibble",
+    "key_high_nibble",
+    "value_nibble",
+    "uncommitted_group",
+    "block_out_of_range",
+)
+REBUILD_FAULTS = (*READER_FAULTS, "misplaced_query", "chunks_too_small")
+
+
+def run_fault_case(fault: str) -> None:
+    """The packed reader must fail closed on a corrupted key or its metadata.
+
+    The reader reduces its invariant checks once, after the key-tile loop.
+    """
+    layer, metadata, payload, queries, head_dim = fault_fixture(fault)
+    dtype = torch.float16
+    rng = np.random.default_rng(13)
     query = to_gpu(rng.normal(size=(queries, 16, head_dim)).astype(np.float32), dtype)
     output = torch.empty(queries, 16, head_dim, dtype=dtype)
     lse = torch.empty(16, queries, dtype=torch.float32)
@@ -281,7 +374,7 @@ def run_fault_case(fault: str) -> None:
         scale=1.0 / math.sqrt(head_dim),
         sliding_window=None,
         logits_soft_cap=0.0,
-        prefix_len_cpu=length,
+        prefix_len_cpu=64,
     )
     assert not bool(layer.dgkv_request_valid.item()), f"{fault} did not invalidate the request"
     assert np.isnan(output.float().numpy()).any(), f"{fault} left every output finite"
@@ -290,7 +383,36 @@ def run_fault_case(fault: str) -> None:
         assert invalid_codes > 0, f"{fault} was not counted as an invalid code"
     else:
         assert invalid_codes == 0, f"{fault} was counted as an invalid code"
-    print(f"ok fault={fault} invalid_nibble_codes={invalid_codes}")
+    print(f"ok reader fault={fault} invalid_nibble_codes={invalid_codes}")
+
+
+def run_rebuild_fault_case(fault: str) -> None:
+    """The rebuild must fail closed: invalidate, and leave NaN keys to attend."""
+    layer, metadata, payload, _, head_dim = fault_fixture(fault)
+    rows = 32 if fault == "chunks_too_small" else 64
+    key_ws = torch.zeros(rows, 2, head_dim, dtype=torch.float16)
+    value_ws = torch.zeros_like(key_ws)
+    key_count = torch.zeros(2, dtype=torch.int32)
+    K.rebuild_prefix_chunk(
+        layer,
+        metadata,
+        payload,
+        key_ws,
+        value_ws,
+        key_count,
+        chunk_index=0,
+        num_chunks=1,
+        sliding_window=None,
+    )
+    assert not bool(layer.dgkv_request_valid.item()), f"{fault} did not invalidate the request"
+    written = int(key_count[1])
+    assert torch.isnan(key_ws[:written].float()).any(), f"{fault} left every rebuilt key finite"
+    invalid_codes = int(layer.dgkv_runtime_counters[9].item())
+    if fault.endswith("_nibble"):
+        assert invalid_codes > 0, f"{fault} was not counted as an invalid code"
+    else:
+        assert invalid_codes == 0, f"{fault} was counted as an invalid code"
+    print(f"ok rebuild fault={fault} invalid_nibble_codes={invalid_codes}")
 
 
 if __name__ == "__main__":
@@ -304,12 +426,8 @@ if __name__ == "__main__":
         run_case(300, 8, 256, 64, 256, dtype)
         # A whole canvas of queries spans 64 query blocks of the global reader.
         run_case(300, 2, 512, None, 256, dtype)
-    for fault in (
-        "key_low_nibble",
-        "key_high_nibble",
-        "value_nibble",
-        "uncommitted_group",
-        "block_out_of_range",
-    ):
+    for fault in READER_FAULTS:
         run_fault_case(fault)
+    for fault in REBUILD_FAULTS:
+        run_rebuild_fault_case(fault)
     print("ALL KERNEL CASES PASSED")

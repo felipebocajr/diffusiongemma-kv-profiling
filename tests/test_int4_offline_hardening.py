@@ -224,7 +224,7 @@ def test_gpu_resident_committed_prefix_tracks_only_finalized_groups() -> None:
         encoding="utf-8"
     )
     assert "_dgkv_committed_tokens_cpu" not in backend_source
-    assert "committed_len = layer.dgkv_committed_tokens[slot]" in backend_source
+    assert "committed_len = _request_state(layer.dgkv_committed_tokens, layer)" in backend_source
 
 
 def test_eos_token_truncation_detection_boundary() -> None:

@@ -629,9 +629,6 @@ def _reader_parity_summary(path: Path, config: H100INT4Config) -> dict[str, Any]
     if not compared:
         raise ExperimentWorkerError("validation never compared the readers on a committed prefix")
 
-    def worst(rows: list[dict[str, Any]], field: str) -> float:
-        return max(float(row[field]) for row in rows)
-
     rope_errors = [
         float(row["rope_max_abs_error"]) / max(float(row["rope_reference_max_abs"]), 1e-6)
         for row in records
@@ -640,40 +637,35 @@ def _reader_parity_summary(path: Path, config: H100INT4Config) -> dict[str, Any]
     for layer in sorted({int(row["layer"]) for row in records}):
         layer_rows = [row for row in records if int(row["layer"]) == layer]
         layer_compared = [row for row in layer_rows if "output_max_abs_error" in row]
-        per_layer.append(
-            {
-                "layer": layer,
-                "forwards": len(layer_rows),
-                "prefix_comparisons": len(layer_compared),
-                "rope_max_relative_error": max(
-                    float(row["rope_max_abs_error"])
-                    / max(float(row["rope_reference_max_abs"]), 1e-6)
-                    for row in layer_rows
-                ),
-                "output_max_abs_error": worst(layer_compared, "output_max_abs_error")
-                if layer_compared
-                else 0.0,
-                "output_max_tolerance_ratio": worst(layer_compared, "output_max_tolerance_ratio")
-                if layer_compared
-                else 0.0,
-                "output_violations": sum(int(row["output_violations"]) for row in layer_compared),
-                "lse_max_abs_error": worst(layer_compared, "lse_max_abs_error")
-                if layer_compared
-                else 0.0,
-            }
-        )
+        entry: dict[str, Any] = {
+            "layer": layer,
+            "forwards": len(layer_rows),
+            "prefix_comparisons": len(layer_compared),
+            "rope_max_relative_error": max(
+                float(row["rope_max_abs_error"])
+                / max(float(row["rope_reference_max_abs"]), 1e-6)
+                for row in layer_rows
+            ),
+        }
+        for prefix, _ in PARITY_READERS:
+            statistics = _reader_parity_statistics(layer_compared, prefix)
+            for field in (
+                "output_max_abs_error",
+                "output_max_tolerance_ratio",
+                "output_violations",
+                "lse_max_abs_error",
+            ):
+                entry[f"{prefix}{field}"] = statistics[field]
+        per_layer.append(entry)
+    timed = _reader_parity_statistics(compared, "")
+    legacy = _reader_parity_statistics(compared, "legacy_")
     summary: dict[str, Any] = {
         "records": len(records),
         "prefix_comparisons": len(compared),
         "layers_compared": sorted({int(row["layer"]) for row in compared}),
         "rope_max_relative_error": max(rope_errors),
-        "output_max_abs_error": worst(compared, "output_max_abs_error"),
-        "output_max_tolerance_ratio": worst(compared, "output_max_tolerance_ratio"),
-        "output_violations": sum(int(row["output_violations"]) for row in compared),
-        "output_elements": sum(int(row.get("output_elements", 0)) for row in compared),
-        "output_nonfinite": sum(int(row["output_nonfinite"]) for row in compared),
-        "lse_max_abs_error": worst(compared, "lse_max_abs_error"),
-        "lse_finiteness_mismatches": sum(int(row["lse_finiteness_mismatches"]) for row in compared),
+        **timed,
+        "legacy_reader": legacy,
         "tolerances": {
             "output_atol": config.direct_attention_atol,
             "output_rtol": config.direct_attention_rtol,
@@ -692,36 +684,73 @@ def _reader_parity_summary(path: Path, config: H100INT4Config) -> dict[str, Any]
             f"backend RoPE differs from vLLM by {summary['rope_max_relative_error']:.4g} "
             "of the largest |K|"
         )
-    if not summary["output_elements"]:
-        failures.append("reader-parity evidence records no compared elements")
-    summary["output_violation_rate"] = (
-        summary["output_violations"] / summary["output_elements"]
-        if summary["output_elements"]
-        else 1.0
-    )
-    if summary["output_nonfinite"]:
-        failures.append(
-            f"direct reader produced {summary['output_nonfinite']} non-finite elements"
-        )
-    if summary["output_max_tolerance_ratio"] > READER_PARITY_MAX_TOLERANCE_RATIO:
-        failures.append(
-            f"direct reader differs from the materialized reference by "
-            f"{summary['output_max_tolerance_ratio']:.4g} of the allowed tolerance"
-        )
-    if summary["output_violation_rate"] > READER_PARITY_MAX_VIOLATION_RATE:
-        failures.append(
-            f"direct reader exceeds tolerance on {summary['output_violations']} of "
-            f"{summary['output_elements']} elements "
-            f"(rate {summary['output_violation_rate']:.3g})"
-        )
-    if summary["lse_max_abs_error"] > config.lse_max_abs_error or summary["lse_finiteness_mismatches"]:
-        failures.append(
-            f"direct reader LSE differs by {summary['lse_max_abs_error']:.4g} "
-            f"with {summary['lse_finiteness_mismatches']} finiteness mismatches"
-        )
+    for (_, reader), statistics in zip(PARITY_READERS, (timed, legacy), strict=True):
+        failures.extend(_reader_parity_failures(reader, statistics, config))
     summary["failures"] = failures
     summary["passed"] = not failures
     return summary
+
+
+# The validation mode compares two packed-prefix readers with its materialized
+# reference: the timed path under unprefixed keys, and the packed tiled reader
+# it replaced, an independent implementation of the same attention.
+PARITY_READERS = (("", "timed prefix read"), ("legacy_", "legacy tiled reader"))
+
+
+def _reader_parity_statistics(rows: list[dict[str, Any]], prefix: str) -> dict[str, Any]:
+    """One reader's worst-case and total disagreement with the reference."""
+
+    def worst(field: str) -> float:
+        return max((float(row[prefix + field]) for row in rows if prefix + field in row), default=0.0)
+
+    def total(field: str) -> int:
+        return sum(int(row.get(prefix + field, 0)) for row in rows)
+
+    statistics: dict[str, Any] = {
+        "output_max_abs_error": worst("output_max_abs_error"),
+        "output_max_tolerance_ratio": worst("output_max_tolerance_ratio"),
+        "output_violations": total("output_violations"),
+        "output_elements": total("output_elements"),
+        "output_nonfinite": total("output_nonfinite"),
+        "lse_max_abs_error": worst("lse_max_abs_error"),
+        "lse_finiteness_mismatches": total("lse_finiteness_mismatches"),
+    }
+    statistics["output_violation_rate"] = (
+        statistics["output_violations"] / statistics["output_elements"]
+        if statistics["output_elements"]
+        else 1.0
+    )
+    return statistics
+
+
+def _reader_parity_failures(
+    reader: str, statistics: Mapping[str, Any], config: H100INT4Config
+) -> list[str]:
+    failures = []
+    if not statistics["output_elements"]:
+        failures.append(f"reader-parity evidence records no compared elements for the {reader}")
+    if statistics["output_nonfinite"]:
+        failures.append(f"{reader} produced {statistics['output_nonfinite']} non-finite elements")
+    if statistics["output_max_tolerance_ratio"] > READER_PARITY_MAX_TOLERANCE_RATIO:
+        failures.append(
+            f"{reader} differs from the materialized reference by "
+            f"{statistics['output_max_tolerance_ratio']:.4g} of the allowed tolerance"
+        )
+    if statistics["output_violation_rate"] > READER_PARITY_MAX_VIOLATION_RATE:
+        failures.append(
+            f"{reader} exceeds tolerance on {statistics['output_violations']} of "
+            f"{statistics['output_elements']} elements "
+            f"(rate {statistics['output_violation_rate']:.3g})"
+        )
+    if (
+        statistics["lse_max_abs_error"] > config.lse_max_abs_error
+        or statistics["lse_finiteness_mismatches"]
+    ):
+        failures.append(
+            f"{reader} LSE differs by {statistics['lse_max_abs_error']:.4g} "
+            f"with {statistics['lse_finiteness_mismatches']} finiteness mismatches"
+        )
+    return failures
 
 
 def _trace_comparison(artifact_root: Path, generation: Mapping[str, Any]) -> dict[str, Any]:
@@ -2902,6 +2931,10 @@ def _aggregate(
         "committed_group_rewrite_fault",
         "noncausal_persistent_write_fault",
         "prefix_length_prelaunch_fault",
+        "rebuilt_prefix_boundaries",
+        "rebuilt_workspace_rewritten_every_call",
+        "fa4_zero_length_chunk",
+        "rebuilt_prefix_placement_fault",
     }
     if not isinstance(mechanism_cases, list) or {
         case.get("case") for case in mechanism_cases if isinstance(case, Mapping)
@@ -3299,6 +3332,10 @@ def _aggregate(
                 "materialized_value_max_abs_error",
                 "max_attention_abs_error",
                 "max_lse_abs_error",
+                "rebuilt_key_max_abs_error",
+                "rebuilt_value_max_abs_error",
+                "rebuilt_attention_max_abs_error",
+                "rebuilt_lse_max_abs_error",
             )
         },
         "numerical_generated_token_hashes": numerical_generated_hashes,

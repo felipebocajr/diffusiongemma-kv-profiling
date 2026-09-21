@@ -22,11 +22,13 @@ flowchart TD
     PH -->|Denoising current canvas| DN[Keep current K and V as dense F16 tensors]
     PH -->|Causal prompt or finalized canvas| CA[Keep current K and V dense until attention completes]
 
-    PC[Committed paged INT4 payload] --> PR[Triton reads packed nibbles and per-channel F16 scales]
+    PC[Committed paged INT4 payload] --> PR[Triton rebuilds each committed key once per step: dequantize, round, RoPE, round]
     SM[Request token_to_group and original_position] --> PR
     SB[Per-layer DGKVLayerScaleBank] --> PR
     RC[Layer RoPE cos_sin_cache] --> PR
-    PR --> PO[Persistent-prefix output and LSE]
+    PR --> WS[Fixed 8 MiB BF16 workspace: one chunk of at most 2048 keys, or a sliding window]
+    WS --> PF[FA4 over the chunk; chunks merge by log-sum-exp]
+    PF --> PO[Persistent-prefix output and LSE]
 
     DN --> KR[Apply layer RoPE to current K]
     CA --> KR
@@ -48,11 +50,32 @@ flowchart TD
     QW --> SB
 ```
 
-The current prompt or canvas is processed by FA4 as a dense tensor. FA4 does not
-read the persistent INT4 pages. The Triton branch reads only groups whose state
-is `COMMITTED`. A causal prompt or finalized canvas becomes persistent only
-after the layer output has been computed, so the same tokens cannot appear in
-both attention branches.
+The current prompt or canvas is processed by FA4 as a dense tensor. The
+persistent prefix is read by rebuilding it: a Triton kernel dequantizes each
+committed key and value of one layer, rounds it to bfloat16, rotates K with its
+original position, and writes one chunk into a staging workspace, which FA4
+then attends. FA4 never reads the persistent INT4 pages. The rebuild reads
+only groups whose state is `COMMITTED`, and takes every length from the
+GPU-resident commit count; only the number of chunks comes from the
+scheduler's host-side bound.
+
+- **Bounded.** The workspace holds 2048 keys × 2 heads × 512 channels, which
+  equals one 1024-key sliding window × 8 heads × 256 channels: 8 MiB of K and
+  V at any context length, allocated once per device and shared by all 30
+  layers. A global layer's prefix is split evenly into chunks of at most 2048
+  keys; a sliding layer needs only its window, in one chunk.
+- **Rebuilt every step.** Each rebuild rewrites every row it may be read
+  from, including zeros past the chunk, so nothing dense persists across
+  chunks, layers, or steps. FA4 reads whole key tiles past the length it is
+  given, so a stale or NaN row there would reach the output.
+- **Once per key.** The packed tiled reader this replaced dequantized and
+  rotated each key once per query tile: 64 times per global layer and step,
+  36.8 of the 53.2 ms of INT4 kernel time per denoise step
+  (`diagnostics/kernel-profile-20260921T191900Z`).
+
+A causal prompt or finalized canvas becomes persistent only after the layer
+output has been computed, so the same tokens cannot appear in both attention
+branches.
 
 ## Numerical-validation data flow
 
@@ -67,16 +90,25 @@ flowchart LR
     F --> R
     R --> A[FA4 attention]
     F --> A
-    D2[Packed direct reader on the same inputs] --> E[Reader-parity report]
+    D2[Timed rebuilt path on the same inputs] --> E[Reader-parity report]
+    D3[Packed tiled reader on the same inputs] --> E
     A --> E
 ```
 
 `INT4_DEQUANT_BF16_VALIDATE` records complete committed-cache dense
-materialization. It keeps no copy of the original K/V: instead it runs the
-packed direct reader beside its own materialized reference at every forward and
-layer, and compares attention outputs, LSE, and its current-token RoPE against
-vLLM's own rotation of the same K, writing `reader_parity_attempt_NN.jsonl`.
-That is the numerical gate for the direct reader; the end-to-end token traces
+materialization. It keeps no copy of the original K/V: instead, at every
+forward and layer, it runs two packed-prefix readers beside its own
+materialized reference.
+
+- **The timed path**, rebuilt and attended chunk by chunk and planned from the
+  scheduler bound exactly as in `INT4_CANVAS256`, is the one the gate holds to
+  the tolerances.
+- **The packed tiled reader**, an independent implementation of the same
+  attention, is compared under `legacy_` keys and gated alike.
+
+It also compares its current-token RoPE against vLLM's own rotation of the same
+K, and writes `reader_parity_attempt_NN.jsonl`. That is the numerical gate for
+the prefix read; the end-to-end token traces
 of the two modes are recorded but never compared as a gate, because the two
 readers accumulate in different orders and one flipped sampling decision
 changes every later canvas. Its latency and throughput are never included in
@@ -214,8 +246,10 @@ DGKV_INPUT_STAGING_AUTHORIZED=1 \
 ```
 
 `KV_BF16`, `INT4_DEQUANT_BF16_VALIDATE`, and `INT4_CANVAS256` all use eager
-execution in this formal experiment. The direct reader consumes GPU-resident
-`dgkv_committed_tokens`; it has no CPU commit-state mirror. A fresh artifact
+execution in this formal experiment. The prefix rebuild consumes GPU-resident
+`dgkv_committed_tokens`; it has no CPU commit-state mirror, and the backend reads
+per-request state with `index_select`, never by indexing with a 0-dim CUDA
+tensor, which would make PyTorch synchronize the host. A fresh artifact
 root uses schema-v2 and records image digest, source commit, config hash, plan
 hash, and a hash of every completed result. Resume rejects any identity
 mismatch.
@@ -252,9 +286,11 @@ The current repository contains:
   allocate half-width pages and GPU metadata, expose normalized pre-RoPE K,
   enforce the 512-token main-request EOS floor, limit causal writes at the first
   eligible EOS, and export schema-2 per-step/component telemetry;
-- `triton_kernels.py` and `vllm_backend.py`, which implement the packed writer,
-  complete-cache validation materialization, packed prefix attention, FA4 over
-  current tokens, and stable output/LSE merging;
+- `triton_kernels.py`, `prefix_attention.py` and `vllm_backend.py`, which
+  implement the packed writer, the once-per-step prefix rebuild and its chunked
+  FA4 attention, complete-cache validation materialization, the packed tiled
+  reader kept as the validation mode's second reader, FA4 over current tokens,
+  and stable output/LSE merging;
 - `experiment.py` and `experiment_worker.py`, which define the isolated process
   order, atomic resume state, full GSM8K output, memory/throughput tables,
   one diagnostic profile per mode with step/component CSVs and plots, and

@@ -4,8 +4,10 @@ Operational state of the experiment. `AGENTS.md` holds the invariants and
 `CLAUDE.md` the commands and architecture; this file holds what is true *right
 now* and what to do next. Update it when the state changes.
 
-Last updated: 2026-09-21, after smoke run 5 on image `ca2b50ea…` (commit
-`40e2c7a`), the first run with the spill-free reader and shape-stable kernels.
+Last updated: 2026-09-21. The prefix read is being replaced by a once-per-step
+rebuild attended with FA4; it is implemented and verified offline, and not yet
+built into an image. The last image is `ca2b50ea…` (commit `40e2c7a`), tested
+by smoke run 5.
 
 ## Where the experiment stands
 
@@ -14,7 +16,71 @@ Last updated: 2026-09-21, after smoke run 5 on image `ca2b50ea…` (commit
   verified locally.
 - INT4 went from 5.42× to 2.19× slower than `KV_BF16`.
 - Per-prompt recompiles are gone.
-- The formal run is next.
+- The kernel-level profile then showed two remaining INT4-only costs: the
+  packed reader, 36.8 of 53.2 ms of kernel time per step, and 90 host
+  synchronizations per step. Both are fixed in the tree (next section) and
+  need an image build and a smoke run before the formal run.
+
+## Prefix read rebuilt once per step (2026-09-21, in tree, no image yet)
+
+**Why.** The packed tiled reader dequantized and rotated every committed key
+once per query tile: 64 times per global layer and step, 16 times per sliding
+one. It took 36.8 ms of the 53.2 ms of INT4 kernel time per denoise step,
+against 2.27 ms for all of `KV_BF16`'s attention. Separately, three
+`state[slot]` reads per layer indexed GPU tensors with a 0-dim GPU tensor,
+which calls `.item()`: 90 host synchronizations per step, with the host blocked
+35.2 ms per step under the profiler. `KV_BF16` has none.
+
+**Options evaluated.**
+- *Rebuild once, attend with FA4* (chosen). It removes the 64×/16×
+  redundancy, takes the spilling reader off the timed path, and runs INT4
+  attention on the same FA4 kernels as `KV_BF16`. The stored bits, the writer
+  and the patches are unchanged.
+- *Store K after RoPE* (rejected). It breaks the scientific invariant
+  "quantize normalized K before RoPE". It changes the quantization error
+  itself, so every INT4 gate would have to be re-derived. It removes only the
+  RoPE share of the reader's work, about 1.1–1.4× (estimated, never
+  measured). After the rebuild, RoPE runs once per key per step and is worth
+  under 1 ms per step.
+
+**Go/no-go diagnostic on the unchanged image**
+(`diagnostics/prefix-rebuild-20260921T212257Z`, script `1a7b62e`). It used
+`materialize_prefix_dense` as the rebuild proxy, then FA4 and LSE merges. Times
+are per layer, in ms:
+
+| Geometry, prefix | Tiled reader | Rebuild (proxy) | FA4 + merges | Chunks |
+|---|---:|---:|---:|---:|
+| sliding, 4096 | 0.466 | 0.047 | 0.110 | 1 |
+| sliding, 4864 | 0.470 | 0.035 | 0.085 | 1 |
+| global, 4096 | 3.798 | 0.042 | 0.369 | 3 |
+| global, 4864 | 4.513 | 0.051 | 0.388 | 3 |
+
+- **Projection per step** (25 sliding + 5 global layers): 5.1–6.0 ms,
+  against 30.6–34.3 ms for the tiled reader on the same fixtures. Go.
+- **Edge cases.** On an empty key range, FA4 returns zeros and a −inf LSE.
+  NaN rows past the key length reach the output, so the workspace tail must
+  be rewritten. A `max_seqlen_k` above the real length gives bitwise-identical
+  results.
+- **First call.** FA4's first call per geometry in a fresh process compiles
+  for 4.6–7.9 s, so the backend now primes it at the first real forward.
+- **Invalid numbers.** That run's global-layer output differences are
+  meaningless: the script compared them after its timing loop had reused the
+  buffer. It is fixed; the LSE differences (1.9e-6) and all timings stand.
+
+**Implemented and verified offline.**
+- `rebuild_prefix_chunk` (Triton), `prefix_attention.py` (chunk loop, shared
+  FA4 call), `DGKVInt4Impl._direct_prefix`, the sync fix, and FA4 priming.
+- The validation mode now gates the timed path against its materialized
+  reference, and keeps the tiled reader as a second, `legacy_` comparison.
+- The stage-03 gate adds four cases: boundaries at 1/17/2047/2048/2049/4096/4864
+  keys with the bound one canvas ahead, a NaN-poisoned workspace, an empty
+  chunk, and a misplaced query.
+- `uv run pytest` passes, and the Triton interpreter passes every rebuild case
+  and all seven fault cases.
+- The sm_90a audit gives the rebuild 48 registers (sliding) and 64 (global),
+  with no local memory.
+- AGENTS.md now defines the one allowed dense state: a fixed 8 MiB staging
+  workspace, rebuilt every step.
 
 ## Smoke run 5 of 2026-09-21 (`h100-fp8-int4-smoke-20260921T164859280207Z`)
 
@@ -283,7 +349,7 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 | Source commit | `40e2c7aad25b08693646b4f9e038ec84668ec8e8` |
 | Image digest | `sha256:ca2b50eaf73ad56225d83a7cffac43ab36c7caef0554557a4d552e650eead5ef` |
 | Previous image | `sha256:b909d6e6a3d748bd58030ba51ec712197fe936f5f0aa7d18f6a78817c3a69dbe` (commit `0a6d6b3`), smoke run 4 |
-| Pod | `vtmo7ri0dawut2` (US-GA-2, volume `jyo5rzxwu0`), **stopped**; `vy2rkv05hlzmre` deleted 2026-09-21 |
+| Pod | `icl6dm2v9z3gv4` (US-GA-2, volume `jyo5rzxwu0`), **stopped**; `vtmo7ri0dawut2` also stopped (its host had no free GPU); `vy2rkv05hlzmre` deleted 2026-09-21 |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |
 
 The pod's own host had no free GPU for about eight minutes on 2026-09-19;
@@ -438,10 +504,16 @@ the manifest only when `config_contract_sha256` is the single differing field.
 
 ## Next actions
 
-1. Re-project the formal run from smoke run 5's per-example costs.
-2. Start pod `vtmo7ri0dawut2` and run `--all`. If its host has no free GPU,
-   create a new pod on the same volume, as on 2026-09-21. Retrieve the
-   artifacts, verify `SHA256SUMS` locally, and stop the pod.
+1. Build the image for the rebuilt prefix read: commit, push the build tag,
+   and record the digest in `configs/h100-fp8-int4-pod.example.json`.
+2. Run `--all --smoke` on it. Then run `scripts/profile_kernels.py` and check
+   the targets: INT4 `attention_core` at most ~5 ms per step (now 39.4), no
+   host synchronizations from `DGKVInt4Impl.forward`, and no multi-second first
+   step from an FA4 compile.
+3. Re-project the formal run from that smoke run, then run `--all`. The pod is
+   `icl6dm2v9z3gv4`; the old `vtmo7ri0dawut2` is stopped, and its host keeps
+   running out of GPUs. Retrieve the artifacts, verify `SHA256SUMS` locally,
+   and stop the pod as soon as the job ends.
 
 ## Measured timings
 

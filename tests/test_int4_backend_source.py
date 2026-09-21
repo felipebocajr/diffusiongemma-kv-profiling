@@ -31,12 +31,43 @@ def test_direct_backend_has_no_sdpa_or_alternate_cache_reader() -> None:
     assert "materialize_prefix_dense(" in source
     assert "current_output = torch.empty_like(query)" in source
     assert re.search(
-        r"merge_attn_states\(\s*output_view,\s*prefix_output,\s*prefix_lse,\s*current_output,",
+        r"merge_attn_states\(output_view, prefix\[0\], prefix\[1\], current_output, current_lse\)",
         source,
     )
     assert "self.mode == CACHE_MODE_VALIDATE" in source
-    assert "dynamic_causal=prefix_causal" in source
+    assert "prefix_causal=self._workspace.prefix_causal" in source
+    assert "flash_prefix_attention(\n                self.flash_attn_varlen_func," in source
     assert "scaled_dot_product_attention" not in source
+
+
+def test_timed_prefix_read_rebuilds_once_and_never_runs_the_legacy_reader() -> None:
+    """``INT4_CANVAS256`` attends a rebuilt prefix with FA4, as ``KV_BF16`` does.
+
+    The packed tiled reader dequantized and rotated each key once per query
+    tile, 64 times per global layer and step: 36.8 of the 53.2 ms of INT4
+    kernel time per step (diagnostics/kernel-profile-20260921T191900Z).
+    """
+    source = BACKEND.read_text(encoding="utf-8")
+    direct = source.split("    def _direct_prefix(", maxsplit=1)[1].split("    def forward(", maxsplit=1)[0]
+    packed = source.split("    def _packed_prefix(", maxsplit=1)[1].split("    def _prime_prefix_attention(", maxsplit=1)[0]
+    parity = source.split("    def _reader_parity(", maxsplit=1)[1].split("    def _write_parity(", maxsplit=1)[0]
+    constructor = source.split("    def __init__(\n", maxsplit=1)[1].split("    def _fail_attention", maxsplit=1)[0]
+    forward = source.split("    def forward(\n", maxsplit=1)[1]
+
+    assert "self._packed_prefix(layer, query, payload, metadata)" in direct
+    assert "direct_prefix_attention" not in direct
+    assert "packed_prefix_attention(" in packed
+    assert "self.rebuild_prefix_chunk," in packed
+    assert "merge=merge_attn_states," in packed
+    # Validation holds the timed path to the gate and keeps the tiled reader
+    # as an independent second comparison.
+    assert "self._packed_prefix(layer, query, payload, metadata)" in parity
+    assert "self.direct_prefix_attention(" in parity
+    assert '"legacy_"' in parity
+    assert "self._workspace = _prefix_workspace(" in constructor
+    assert forward.index("self._prime_prefix_attention(layer, query)") < forward.index(
+        "self._current_attention("
+    )
 
 
 def test_both_fa4_branches_record_and_fail_closed_on_an_attention_error() -> None:
@@ -78,7 +109,9 @@ def test_backend_resolves_flash_attn_varlen_only_after_gpu_availability_checks()
     assert "flash_attn_varlen_func" not in top_level_fa_imports
     assert "if not is_flash_attn_varlen_func_available():" in source
     assert "self.flash_attn_varlen_func = flash_attn_varlen_func" in source
-    assert source.count("self.flash_attn_varlen_func(") == 2
+    # The current canvas calls FA4 directly; every prefix call goes through
+    # prefix_attention.flash_prefix_attention.
+    assert source.count("self.flash_attn_varlen_func(") == 1
 
 
 def test_backend_resolves_triton_kernels_only_after_gpu_availability_checks() -> None:
@@ -103,6 +136,7 @@ def test_backend_resolves_triton_kernels_only_after_gpu_availability_checks() ->
         "direct_prefix_attention",
         "materialize_prefix_dense",
         "quantize_store_groups",
+        "rebuild_prefix_chunk",
     ):
         assert f"self.{entrypoint} = {entrypoint}" in constructor
 
@@ -168,10 +202,27 @@ def test_direct_reader_uses_only_gpu_committed_prefix_state() -> None:
         line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")
     )
 
-    assert "committed_len = layer.dgkv_committed_tokens[slot]" in backend
+    assert "committed_len = _request_state(layer.dgkv_committed_tokens, layer)" in backend
     assert "_dgkv_committed_tokens_cpu" not in backend
     assert "_dgkv_committed_tokens_cpu" not in added_lines
     assert ".cpu().numpy()" not in added_lines
+
+
+def test_timed_forward_never_indexes_gpu_state_with_a_gpu_scalar() -> None:
+    """``state[slot]`` with a 0-dim CUDA ``slot`` calls ``.item()``.
+
+    Three of them per layer blocked the host 35 ms per INT4 denoise step
+    (diagnostics/kernel-profile-20260921T191900Z): each one waited for the
+    GPU to drain, so the host could not queue the next layer meanwhile.
+    """
+    backend = BACKEND.read_text(encoding="utf-8")
+    forward = backend.split("    def forward(\n", maxsplit=1)[1]
+    helper = backend.split("def _request_state(", maxsplit=1)[1].split("\n\n\n", maxsplit=1)[0]
+
+    assert "state.index_select(0, layer.dgkv_request_slots[:1])[0]" in helper
+    assert "[slot]" not in forward
+    assert "dgkv_request_slots[0]" not in forward
+    assert ".item()" not in forward.split("if validating:", maxsplit=1)[0]
 
 
 def test_triton_kernels_use_constexpr_module_constants() -> None:
@@ -305,7 +356,16 @@ def test_validation_prefix_window_rejects_a_query_wider_than_the_window() -> Non
 # group count of a causal append, the committed prefix, strides that follow
 # them, and the page count of a cache allocation.
 PER_REQUEST_KERNEL_ARGUMENTS = frozenset(
-    {"num_tokens", "num_query_tokens", "num_groups", "prefix_len", "stride_lse_h", "num_blocks"}
+    {
+        "num_tokens",
+        "num_query_tokens",
+        "num_groups",
+        "prefix_len",
+        "stride_lse_h",
+        "num_blocks",
+        "chunk_index",
+        "num_chunks",
+    }
 )
 
 
@@ -348,7 +408,7 @@ def test_per_request_arguments_never_select_a_compiled_kernel_variant() -> None:
             annotation = ast.unparse(argument.annotation) if argument.annotation else ""
             assert annotation != "tl.constexpr", f"{name}.{argument.arg} is a constexpr"
             assert argument.arg in unspecialized, f"{name}.{argument.arg} is specialized"
-    assert len(checked) == 9, checked
+    assert len(checked) == 12, checked
 
 
 def test_direct_reader_launches_exactly_what_the_resource_audit_compiles() -> None:
@@ -369,10 +429,51 @@ def test_direct_reader_launches_exactly_what_the_resource_audit_compiles() -> No
     assert 'EXPECTED_TRITON = "3.6.0"' in audit
 
 
-def test_backend_reports_the_compiled_reader_once_per_head_size() -> None:
+def test_backend_reports_the_compiled_rebuild_once_per_head_size() -> None:
     backend = BACKEND.read_text(encoding="utf-8")
+    kernels = KERNELS.read_text(encoding="utf-8")
+    orchestrator = (ROOT / "src" / "dgkv" / "int4_runtime" / "prefix_attention.py").read_text(
+        encoding="utf-8"
+    )
 
     assert 'logger = init_logger("vllm.dgkv_int4")' in backend
-    assert backend.count("reader = self.direct_prefix_attention(") == 2
-    assert "_report_reader_resources(self.head_size, reader)" in backend
+    assert "_report_reader_resources(self.head_size, packed[2])" in backend
     assert '"n_regs"' in backend and '"n_spills"' in backend
+    assert "return _rebuild_prefix_chunk_kernel[" in kernels
+    assert "return accumulated, accumulated_lse, handle" in orchestrator
+
+
+def test_aggregate_requires_exactly_the_mechanism_cases_the_gate_emits() -> None:
+    """A case the gate adds but the aggregate does not expect fails the run at its end."""
+    gate = (ROOT / "src" / "dgkv" / "int4_runtime" / "gpu_validation.py").read_text(encoding="utf-8")
+    worker = WORKER.read_text(encoding="utf-8")
+    required_block = worker.split("required_mechanism_cases = {", maxsplit=1)[1].split("}", maxsplit=1)[0]
+
+    emitted = set(re.findall(r'"case": "([a-z0-9_]+)"', gate))
+    required = set(re.findall(r'"([a-z0-9_]+)"', required_block))
+
+    assert emitted == required
+    assert {
+        "rebuilt_prefix_boundaries",
+        "rebuilt_workspace_rewritten_every_call",
+        "fa4_zero_length_chunk",
+        "rebuilt_prefix_placement_fault",
+    } <= required
+
+
+def test_every_numerical_case_checks_the_rebuilt_prefix() -> None:
+    """numerical_error.csv takes its columns from the first row: all rows must match."""
+    gate = (ROOT / "src" / "dgkv" / "int4_runtime" / "gpu_validation.py").read_text(encoding="utf-8")
+    case = gate.split("def _validate_case(", maxsplit=1)[1].split("\ndef ", maxsplit=1)[0]
+    worker = WORKER.read_text(encoding="utf-8")
+
+    for field in (
+        "rebuilt_key_max_abs_error",
+        "rebuilt_value_max_abs_error",
+        "rebuilt_attention_max_abs_error",
+        "rebuilt_lse_max_abs_error",
+    ):
+        assert f'"{field}":' in case
+        assert f'"{field}",' in worker
+    # A single return statement builds every row.
+    assert case.count("    return {") == 1

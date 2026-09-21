@@ -19,8 +19,15 @@ image, whose bundled ``ptxas`` compiles every kernel there, and NumPy:
     ./.venv-triton36/bin/python scripts/audit_triton_kernel_resources.py
 
 ``--sweep`` prints alternative launch configurations without enforcing the
-budget.  On the H100, the backend logs the registers and local memory of the
-reader it actually loaded; ``local_words`` here must equal that line's value.
+budget.
+
+The timed path no longer runs this reader: ``INT4_CANVAS256`` rebuilds each
+committed key once per step with ``_rebuild_prefix_chunk_kernel`` and attends
+with FlashAttention-4, and the reader stays as the validation mode's second,
+independent implementation.  The audit therefore also compiles the rebuild,
+which must use no local memory at all.  On the H100, the backend logs the
+registers and local memory of the rebuild it actually loaded; they must equal
+the values printed here.
 """
 
 from __future__ import annotations
@@ -87,6 +94,12 @@ class ShapeOnly:
     def stride(self, dim: int) -> int:
         assert self.strides is not None
         return self.strides[dim]
+
+    def numel(self) -> int:
+        total = 1
+        for size in self.shape:
+            total *= size
+        return total
 
 
 def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -202,6 +215,66 @@ def _production_launch(kernels: Any, layout: Any, layer_index: int) -> tuple[Any
     return real, captured
 
 
+def _rebuild_launch(kernels: Any, layout: Any, layer_index: int) -> tuple[Any, dict[str, Any]]:
+    """Capture the prefix-rebuild launch the timed path issues for one geometry."""
+    geometry = layout.diffusion_gemma_layer_geometry(layer_index)
+    max_model_len = _pinned_runtime_value("max_model_len")
+    block_size = _pinned_runtime_value("block_size")
+    max_groups = (max_model_len + 255) // 256
+    kv_heads, head_dim = geometry.num_kv_heads, geometry.head_dim
+    layer = SimpleNamespace(
+        dgkv_token_to_group=ShapeOnly((1, max_model_len), "i32"),
+        dgkv_original_position=ShapeOnly((1, max_model_len), "i32"),
+        dgkv_committed_tokens=ShapeOnly((1,), "i32"),
+        dgkv_request_slots=ShapeOnly((1,), "i32"),
+        dgkv_group_state=ShapeOnly((1, max_groups), "u8"),
+        dgkv_group_start=ShapeOnly((1, max_groups), "i32"),
+        dgkv_scale_bank=ShapeOnly((2, 1, max_groups, kv_heads, head_dim), "fp16"),
+        dgkv_rope_cos_sin_cache=ShapeOnly((MAX_POSITION, head_dim), "bf16"),
+        dgkv_request_valid=ShapeOnly((1,), "i1"),
+        dgkv_runtime_counters=ShapeOnly((12,), "i64"),
+    )
+    bound = PREFIX_TOKENS + QUERY_TOKENS
+    metadata = SimpleNamespace(
+        positions=ShapeOnly((QUERY_TOKENS,), "i64"),
+        block_table=ShapeOnly((1, (max_model_len + block_size - 1) // block_size), "i32"),
+        prefix_len_cpu=bound,
+    )
+    payload_shape = (2, NUM_BLOCKS, block_size, kv_heads, head_dim // 2)
+    payload = ShapeOnly(payload_shape, "u8", _permuted_strides(payload_shape, KV_CACHE_STRIDE_ORDER))
+    rows = layout.prefix_rebuild_rows(geometry.sliding_window)
+    workspace = ShapeOnly((rows, kv_heads, head_dim), "bf16")
+
+    captured: dict[str, Any] = {}
+    real = kernels._rebuild_prefix_chunk_kernel
+
+    class _Capture:
+        def __getitem__(self, grid: tuple[int, ...]) -> Any:
+            def launch(*args: Any, **kwargs: Any) -> None:
+                captured.update(grid=grid, args=args, kwargs=kwargs)
+
+            return launch
+
+    kernels._rebuild_prefix_chunk_kernel = _Capture()
+    try:
+        kernels.rebuild_prefix_chunk(
+            layer,
+            metadata,
+            payload,
+            workspace,
+            ShapeOnly(workspace.shape, "bf16"),
+            ShapeOnly((2,), "i32"),
+            chunk_index=0,
+            num_chunks=layout.prefix_chunk_count(bound, geometry.sliding_window),
+            sliding_window=geometry.sliding_window,
+        )
+    finally:
+        kernels._rebuild_prefix_chunk_kernel = real
+    if not captured:
+        raise AuditError(f"layer {layer_index}: the rebuild wrapper issued no launch")
+    return real, captured
+
+
 def _compile(triton: Any, fn: Any, captured: dict[str, Any]) -> Any:
     """Compile one captured launch as ``JITFunction.run`` would specialize it."""
     from triton.backends.compiler import GPUTarget
@@ -261,6 +334,53 @@ def _tool(name: str) -> Path:
     if not path.is_file():
         raise AuditError(f"Triton's bundled {name} is missing at {path}")
     return path
+
+
+def _whole_kernel_resources(kernel: Any) -> dict[str, Any]:
+    """Registers, stack, and every local-memory access of a loop-free kernel."""
+    with tempfile.TemporaryDirectory() as scratch:
+        cubin = Path(scratch) / "kernel.cubin"
+        cubin.write_bytes(kernel.asm["cubin"])
+        usage = subprocess.run(
+            [_tool("cuobjdump"), "--dump-resource-usage", cubin],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        sass = subprocess.run(
+            [_tool("cuobjdump"), "-sass", cubin],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    registers = re.search(r"REG:(\d+)", usage)
+    stack = re.search(r"STACK:(\d+)", usage)
+    if registers is None or stack is None:
+        raise AuditError(f"unexpected cuobjdump resource report:\n{usage}")
+    return {
+        "registers": int(registers.group(1)),
+        "stack_bytes": int(stack.group(1)),
+        "local_words": int(stack.group(1)) // 4,
+        "spill_ops": len(re.findall(r"\b(?:LDL|STL)\b", sass)),
+    }
+
+
+def audit_rebuild(kernels: Any, layout: Any, triton: Any) -> list[dict[str, Any]]:
+    """The timed prefix rebuild: an elementwise kernel that must never spill."""
+    rows = []
+    for name, layer_index in GEOMETRY_LAYERS.items():
+        fn, captured = _rebuild_launch(kernels, layout, layer_index)
+        row = {
+            "geometry": name,
+            "layer": layer_index,
+            "grid": list(captured["grid"]),
+            "workspace_rows": captured["kwargs"]["workspace_rows"],
+            "block_tokens": captured["kwargs"]["block_tokens"],
+            "num_warps": captured["kwargs"].get("num_warps"),
+        }
+        row.update(_whole_kernel_resources(_compile(triton, fn, captured)))
+        rows.append(row)
+    return rows
 
 
 def _resources(kernel: Any, block_n: int) -> dict[str, Any]:
@@ -414,18 +534,42 @@ def main(argv: list[str] | None = None) -> int:
     except AuditError as error:
         print(f"audit failed: {error}", file=sys.stderr)
         return 2
+    if args.sweep:
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            _print_table(rows)
+        return 0
+    try:
+        rebuild_rows = audit_rebuild(kernels, layout, triton)
+    except AuditError as error:
+        print(f"audit failed: {error}", file=sys.stderr)
+        return 2
     if args.json:
-        print(json.dumps(rows, indent=2))
+        print(json.dumps({"packed_reader": rows, "prefix_rebuild": rebuild_rows}, indent=2))
     else:
         _print_table(rows)
-    if args.sweep:
-        return 0
+        print()
+        for row in rebuild_rows:
+            print(
+                f"prefix rebuild {row['geometry']}: {row['registers']} registers, "
+                f"{row['stack_bytes']}-byte stack, {row['spill_ops']} local-memory accesses"
+            )
     failures = _violations(rows)
+    # The rebuild runs once per key and step on the timed path: any local
+    # memory there is a regression.
+    failures += [
+        f"prefix rebuild {row['geometry']}: {row['stack_bytes']}-byte stack, "
+        f"{row['spill_ops']} local-memory accesses"
+        for row in rebuild_rows
+        if row["stack_bytes"] or row["spill_ops"]
+    ]
     for failure in failures:
         print(f"over budget: {failure}", file=sys.stderr)
     if failures:
         return 1
-    print("packed reader within its register budget")
+    if not args.json:
+        print("packed reader within its register budget; prefix rebuild spill-free")
     return 0
 
 

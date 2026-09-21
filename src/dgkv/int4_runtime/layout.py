@@ -285,3 +285,78 @@ def validation_prefix_length(committed_tokens: int, scheduler_upper_bound: int) 
             f"[0, {scheduler_upper_bound}]"
         )
     return committed_tokens
+
+
+# ``INT4_CANVAS256`` rebuilds the committed prefix of one layer at a time into
+# a BF16 staging workspace and attends with FlashAttention-4.  A global layer
+# rebuilds at most this many keys per chunk; a sliding layer rebuilds only its
+# window.  2048 keys x 2 heads x 512 channels is the size of one 1024-key
+# sliding window x 8 heads x 256 channels, so one workspace serves every layer
+# at any context length.
+PREFIX_REBUILD_CHUNK_KEYS = 2048
+
+
+def prefix_rebuild_rows(sliding_window: int | None) -> int:
+    """Workspace rows one layer uses: its whole window, or one chunk."""
+    return PREFIX_REBUILD_CHUNK_KEYS if sliding_window is None else sliding_window
+
+
+def prefix_rebuild_workspace_elements() -> int:
+    """Elements of the shared K (and, separately, V) staging workspace."""
+    return max(
+        prefix_rebuild_rows(geometry.sliding_window) * geometry.num_kv_heads * geometry.head_dim
+        for geometry in map(diffusion_gemma_layer_geometry, range(NUM_TEXT_LAYERS))
+    )
+
+
+def prefix_chunk_count(prefix_upper_bound: int, sliding_window: int | None) -> int:
+    """How many chunks rebuild one layer's prefix, from the scheduler bound alone.
+
+    The bound may run one canvas ahead of the committed prefix, which only the
+    GPU knows exactly; the rebuild kernel splits the real prefix evenly over
+    this many chunks, so none is empty.  A zero bound -- vLLM's dummy forward,
+    warmup, and every prompt prefill -- has no prefix to read.
+    """
+    if prefix_upper_bound < 0:
+        raise LayoutError(f"scheduler prefix bound {prefix_upper_bound} is negative")
+    if prefix_upper_bound == 0:
+        return 0
+    if sliding_window is not None:
+        return 1
+    return -(-prefix_upper_bound // PREFIX_REBUILD_CHUNK_KEYS)
+
+
+def prefix_chunk_bounds(
+    committed: int,
+    first_query_position: int,
+    num_chunks: int,
+    sliding_window: int | None,
+) -> list[tuple[int, int]]:
+    """The logical key range each chunk rebuilds; the rebuild kernel's oracle.
+
+    Chunks cover the needed keys exactly once, in order: every committed key
+    for a global layer, the last ``sliding_window - 1`` for a sliding one.
+    They end at the committed prefix, where FlashAttention's bottom-right
+    window alignment puts the queries, so the rebuild kernel invalidates the
+    request unless the first query sits right after the prefix.  Raises where
+    the kernel invalidates.
+    """
+    if num_chunks <= 0:
+        return []
+    if first_query_position != committed:
+        raise LayoutError(
+            f"first query position {first_query_position} does not follow the "
+            f"committed prefix {committed}"
+        )
+    lo = 0 if sliding_window is None else max(0, committed - (sliding_window - 1))
+    total = committed - lo
+    if total > num_chunks * prefix_rebuild_rows(sliding_window):
+        raise LayoutError(
+            f"{total} keys do not fit {num_chunks} chunks of "
+            f"{prefix_rebuild_rows(sliding_window)} rows"
+        )
+    length = -(-total // num_chunks)
+    return [
+        (min(committed, lo + index * length), min(committed, lo + (index + 1) * length))
+        for index in range(num_chunks)
+    ]

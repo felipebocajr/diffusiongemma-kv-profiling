@@ -1329,3 +1329,324 @@ def materialize_prefix_dense(
         block_dim=block_dim,
         num_warps=8,
     )
+
+
+# Workspace rows each rebuild program writes.  The workspace row counts,
+# 2048 and 1024, are multiples of it.
+REBUILD_BLOCK_TOKENS = 8
+
+
+@triton.jit(do_not_specialize=["num_blocks", "chunk_index", "num_chunks"])
+def _rebuild_prefix_chunk_kernel(
+    block_table_ptr,
+    request_slots_ptr,
+    committed_tokens_ptr,
+    query_positions_ptr,
+    token_to_group_ptr,
+    original_position_ptr,
+    group_state_ptr,
+    scale_ptr,
+    payload_ptr,
+    cos_sin_ptr,
+    request_valid_ptr,
+    runtime_counters_ptr,
+    key_output_ptr,
+    value_output_ptr,
+    key_count_ptr,
+    chunk_index,
+    num_chunks,
+    stride_bt_row: tl.constexpr,
+    stride_bt_block: tl.constexpr,
+    stride_p_kind: tl.constexpr,
+    stride_p_block: tl.constexpr,
+    stride_p_token: tl.constexpr,
+    stride_p_head: tl.constexpr,
+    stride_p_pair: tl.constexpr,
+    stride_s_kind: tl.constexpr,
+    stride_s_slot: tl.constexpr,
+    stride_s_group: tl.constexpr,
+    stride_s_head: tl.constexpr,
+    stride_s_dim: tl.constexpr,
+    stride_cs_p: tl.constexpr,
+    stride_cs_d: tl.constexpr,
+    stride_o_t: tl.constexpr,
+    stride_o_h: tl.constexpr,
+    stride_o_d: tl.constexpr,
+    max_groups: tl.constexpr,
+    max_model_len: tl.constexpr,
+    num_blocks,
+    max_position: tl.constexpr,
+    block_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    sliding_window: tl.constexpr,
+    workspace_rows: tl.constexpr,
+    block_tokens: tl.constexpr,
+):
+    # One program owns ``block_tokens`` workspace rows of one KV head and
+    # writes every one of them on every call: rebuilt keys below the chunk
+    # length, zeros above it.  FlashAttention-4 reads whole key tiles past the
+    # length it is given, and one workspace serves all 30 layers, so no row
+    # may keep another chunk's or another layer's values.
+    row_block = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    activation = key_output_ptr.dtype.element_ty
+    row = row_block * block_tokens + tl.arange(0, block_tokens)
+    in_workspace = row < workspace_rows
+    low = tl.arange(0, head_dim // 2)
+    high = low + head_dim // 2
+    channel = tl.arange(0, head_dim)
+
+    # The chunk range comes from the GPU commit count, never from a host
+    # mirror: the needed keys -- all committed keys, or a sliding layer's
+    # window -- split evenly over ``num_chunks`` so that no chunk is empty.
+    slot = tl.load(request_slots_ptr)
+    committed = tl.load(committed_tokens_ptr + slot)
+    prefix_in_bounds = (committed >= 0) & (committed <= max_model_len)
+    committed = tl.minimum(tl.maximum(committed, 0), max_model_len)
+    lo = tl.maximum(committed - (sliding_window - 1), 0) if sliding_window > 0 else committed * 0
+    total = committed - lo
+    length = (total + num_chunks - 1) // num_chunks
+    begin = tl.minimum(lo + chunk_index * length, committed)
+    end = tl.minimum(begin + length, committed)
+    count = end - begin
+    # FlashAttention aligns a window to the end of the keys, so the chunks
+    # must end where the queries begin; and they must hold every needed key.
+    first_query_position = tl.load(query_positions_ptr)
+    placement_valid = (
+        prefix_in_bounds
+        & (first_query_position == committed)
+        & (total <= num_chunks * workspace_rows)
+    )
+    if not placement_valid:
+        tl.store(request_valid_ptr + slot, 0)
+    if (row_block == 0) & (kv_head == 0):
+        tl.store(key_count_ptr, count * 0)
+        tl.store(key_count_ptr + 1, count)
+
+    active = row < count
+    logical = begin + row
+    group_id = tl.load(
+        token_to_group_ptr + slot * max_model_len + logical,
+        mask=active,
+        other=-1,
+    )
+    group_in_range = (group_id >= 0) & (group_id < max_groups)
+    safe_group = tl.minimum(tl.maximum(group_id, 0), max_groups - 1)
+    state = tl.load(
+        group_state_ptr + slot * max_groups + safe_group,
+        mask=active & group_in_range,
+        other=FREE,
+    )
+    position = tl.load(
+        original_position_ptr + slot * max_model_len + logical,
+        mask=active,
+        other=-1,
+    )
+    position_in_range = (position >= 0) & (position < max_position)
+    metadata_valid = group_in_range & (state == COMMITTED) & position_in_range
+    physical_block_raw = tl.load(
+        block_table_ptr + slot * stride_bt_row + (logical // block_size) * stride_bt_block,
+        mask=active & metadata_valid,
+        other=0,
+    )
+    block_in_range = (physical_block_raw >= 0) & (physical_block_raw < num_blocks)
+    key_valid = active & metadata_valid & block_in_range
+    physical_block = tl.minimum(tl.maximum(physical_block_raw, 0), num_blocks - 1)
+    block_offset = logical % block_size
+    load_mask = key_valid[:, None]
+    key_low = _load_signed_nibble(
+        payload_ptr,
+        physical_block[:, None],
+        block_offset[:, None],
+        kv_head,
+        low[None, :],
+        load_mask,
+        stride_p_kind,
+        stride_p_block,
+        stride_p_token,
+        stride_p_head,
+        stride_p_pair,
+        kind=0,
+    )
+    key_high = _load_signed_nibble(
+        payload_ptr,
+        physical_block[:, None],
+        block_offset[:, None],
+        kv_head,
+        high[None, :],
+        load_mask,
+        stride_p_kind,
+        stride_p_block,
+        stride_p_token,
+        stride_p_head,
+        stride_p_pair,
+        kind=0,
+    )
+    signed_v = _load_signed_nibble(
+        payload_ptr,
+        physical_block[:, None],
+        block_offset[:, None],
+        kv_head,
+        channel[None, :],
+        load_mask,
+        stride_p_kind,
+        stride_p_block,
+        stride_p_token,
+        stride_p_head,
+        stride_p_pair,
+        kind=1,
+    )
+    scale_base = slot * stride_s_slot + safe_group[:, None] * stride_s_group + kv_head * stride_s_head
+    scale_low = tl.load(
+        scale_ptr + scale_base + low[None, :] * stride_s_dim, mask=load_mask, other=0.0
+    ).to(tl.float32)
+    scale_high = tl.load(
+        scale_ptr + scale_base + high[None, :] * stride_s_dim, mask=load_mask, other=0.0
+    ).to(tl.float32)
+    scale_v = tl.load(
+        scale_ptr + stride_s_kind + scale_base + channel[None, :] * stride_s_dim,
+        mask=load_mask,
+        other=0.0,
+    ).to(tl.float32)
+    # The same arithmetic as the packed reader and the materialized reference:
+    # round the dequantized value to the activation dtype, rotate in fp32, and
+    # round the rotated key.
+    key_value_low = (key_low.to(tl.float32) * scale_low).to(activation).to(tl.float32)
+    key_value_high = (key_high.to(tl.float32) * scale_high).to(activation).to(tl.float32)
+    rope_row = cos_sin_ptr + position[:, None] * stride_cs_p
+    cos = tl.load(rope_row + low[None, :] * stride_cs_d, mask=load_mask, other=0.0).to(tl.float32)
+    sin = tl.load(rope_row + high[None, :] * stride_cs_d, mask=load_mask, other=0.0).to(tl.float32)
+    key_rotated_low = (key_value_low * cos - key_value_high * sin).to(activation)
+    key_rotated_high = (key_value_high * cos + key_value_low * sin).to(activation)
+    values = (signed_v.to(tl.float32) * scale_v).to(activation)
+
+    bad_metadata = active & ~key_valid
+    if tl.max(bad_metadata.to(tl.int32), axis=0) > 0:
+        tl.store(request_valid_ptr + slot, 0)
+    code_invalid = key_valid & (
+        (tl.max(((key_low == -8) | (key_high == -8)).to(tl.int32), axis=1) > 0)
+        | (tl.max((signed_v == -8).to(tl.int32), axis=1) > 0)
+    )
+    # Counted once per program that read an invalid code, as in the reader.
+    if tl.max(code_invalid.to(tl.int32), axis=0) > 0:
+        tl.atomic_add(runtime_counters_ptr + COUNTER_INVALID_NIBBLE_CODES, 1)
+        tl.store(request_valid_ptr + slot, 0)
+    # An invalid request attends to NaN keys, so its output is NaN, as the
+    # packed reader's was; it must never look like a valid result.
+    request_valid = tl.load(request_valid_ptr + slot).to(tl.int1)
+    poison = (active & ~key_valid) | (active & ~request_valid)
+    poison |= code_invalid
+    keep = active & ~poison
+    key_low_out = tl.where(
+        poison[:, None],
+        float("nan"),
+        tl.where(keep[:, None], key_rotated_low.to(tl.float32), 0.0),
+    )
+    key_high_out = tl.where(
+        poison[:, None],
+        float("nan"),
+        tl.where(keep[:, None], key_rotated_high.to(tl.float32), 0.0),
+    )
+    value_out = tl.where(
+        poison[:, None],
+        float("nan"),
+        tl.where(keep[:, None], values.to(tl.float32), 0.0),
+    )
+    output_row = row[:, None] * stride_o_t + kv_head * stride_o_h
+    store_mask = in_workspace[:, None]
+    tl.store(
+        key_output_ptr + output_row + low[None, :] * stride_o_d,
+        key_low_out.to(activation),
+        mask=store_mask,
+    )
+    tl.store(
+        key_output_ptr + output_row + high[None, :] * stride_o_d,
+        key_high_out.to(activation),
+        mask=store_mask,
+    )
+    tl.store(
+        value_output_ptr + output_row + channel[None, :] * stride_o_d,
+        value_out.to(activation),
+        mask=store_mask,
+    )
+
+
+def rebuild_prefix_chunk(
+    layer: object,
+    metadata: object,
+    payload: torch.Tensor,
+    key_workspace: torch.Tensor,
+    value_workspace: torch.Tensor,
+    key_count: torch.Tensor,
+    *,
+    chunk_index: int,
+    num_chunks: int,
+    sliding_window: int | None,
+) -> object | None:
+    """Rebuild one chunk of the committed prefix into the BF16 workspace.
+
+    Writes every workspace row -- the chunk's rotated K and V, then zeros --
+    and ``key_count = [0, rows rebuilt]`` for FlashAttention's
+    ``cu_seqlens_k``.  The chunk range is computed on the GPU from the commit
+    count; ``num_chunks`` comes from ``layout.prefix_chunk_count``.  Returns
+    Triton's compiled-kernel handle, or ``None`` when there is nothing to do.
+    """
+    if num_chunks <= 0 or metadata.positions.numel() <= 0:
+        return None
+    max_model_len = int(layer.dgkv_token_to_group.shape[1])
+    if not 0 <= int(metadata.prefix_len_cpu) <= max_model_len:
+        raise ValueError(
+            f"DIRECT scheduler prefix length {metadata.prefix_len_cpu} exceeds "
+            f"max_model_len {max_model_len}"
+        )
+    if not 0 <= chunk_index < num_chunks:
+        raise ValueError(f"chunk {chunk_index} is outside [0, {num_chunks})")
+    rows, num_kv_heads, head_dim = key_workspace.shape
+    if value_workspace.shape != key_workspace.shape or rows % REBUILD_BLOCK_TOKENS:
+        raise ValueError("K and V workspaces must match and hold whole row blocks")
+    return _rebuild_prefix_chunk_kernel[(rows // REBUILD_BLOCK_TOKENS, num_kv_heads)](
+        metadata.block_table,
+        layer.dgkv_request_slots,
+        layer.dgkv_committed_tokens,
+        metadata.positions,
+        layer.dgkv_token_to_group,
+        layer.dgkv_original_position,
+        layer.dgkv_group_state,
+        layer.dgkv_scale_bank,
+        payload,
+        layer.dgkv_rope_cos_sin_cache,
+        layer.dgkv_request_valid,
+        layer.dgkv_runtime_counters,
+        key_workspace,
+        value_workspace,
+        key_count,
+        chunk_index,
+        num_chunks,
+        stride_bt_row=metadata.block_table.stride(0),
+        stride_bt_block=metadata.block_table.stride(1),
+        stride_p_kind=payload.stride(0),
+        stride_p_block=payload.stride(1),
+        stride_p_token=payload.stride(2),
+        stride_p_head=payload.stride(3),
+        stride_p_pair=payload.stride(4),
+        stride_s_kind=layer.dgkv_scale_bank.stride(0),
+        stride_s_slot=layer.dgkv_scale_bank.stride(1),
+        stride_s_group=layer.dgkv_scale_bank.stride(2),
+        stride_s_head=layer.dgkv_scale_bank.stride(3),
+        stride_s_dim=layer.dgkv_scale_bank.stride(4),
+        stride_cs_p=layer.dgkv_rope_cos_sin_cache.stride(0),
+        stride_cs_d=layer.dgkv_rope_cos_sin_cache.stride(1),
+        stride_o_t=key_workspace.stride(0),
+        stride_o_h=key_workspace.stride(1),
+        stride_o_d=key_workspace.stride(2),
+        max_groups=layer.dgkv_group_start.shape[1],
+        max_model_len=max_model_len,
+        num_blocks=payload.shape[1],
+        max_position=layer.dgkv_rope_cos_sin_cache.shape[0],
+        block_size=payload.shape[2],
+        head_dim=head_dim,
+        sliding_window=sliding_window or 0,
+        workspace_rows=rows,
+        block_tokens=REBUILD_BLOCK_TOKENS,
+        num_warps=8,
+    )

@@ -1,12 +1,18 @@
-"""Time the packed INT4 reader on the H100 without loading the model.
+"""Time the INT4 prefix reads on the H100 without loading the model.
 
 For each attention geometry this commits a prompt-sized prefix with the real
-writer, laid out as vLLM lays out the paged cache, then times
-``direct_prefix_attention`` for one 256-token canvas with CUDA events.  It
-runs the pinned launch configuration and a grid of alternatives, and records
-what the compiler gave each: ``n_regs`` and ``n_spills`` (local memory in
-4-byte words), which ``scripts/audit_triton_kernel_resources.py`` predicts
-offline for the pinned one.
+writer, laid out as vLLM lays out the paged cache, then times two reads for
+one 256-token canvas with CUDA events:
+
+- the timed path, which rebuilds each committed key once and attends with
+  FlashAttention-4, at a scheduler bound one canvas ahead of the prefix, as
+  while a canvas is denoised; it is checked against the validation mode's
+  materialized reference;
+- the packed tiled reader ``direct_prefix_attention``, now the validation
+  mode's second reader, in its pinned launch configuration and a grid of
+  alternatives, with what the compiler gave each: ``n_regs`` and
+  ``n_spills`` (local memory in 4-byte words), which
+  ``scripts/audit_triton_kernel_resources.py`` predicts offline.
 
 It is a tuning diagnostic, never a result: the reported per-layer times come
 from the profile stage of a full run.  Run it inside the H100 image:
@@ -36,13 +42,23 @@ import numpy as np
 import torch
 
 from dgkv.int4_runtime import triton_kernels
-from dgkv.int4_runtime.gpu_validation import _bf16_normal, _layer_state, _rope_cache, _to_bf16
-from dgkv.int4_runtime.layout import diffusion_gemma_layer_geometry
+from dgkv.int4_runtime.gpu_validation import (
+    _bf16_normal,
+    _layer_state,
+    _materialized_prefix,
+    _rebuilt_prefix,
+    _rope_cache,
+    _to_bf16,
+)
+from dgkv.int4_runtime.layout import diffusion_gemma_layer_geometry, prefix_chunk_count
+from dgkv.int4_runtime.prefix_attention import PrefixWorkspace, allocate_prefix_workspace
 
 MAX_MODEL_LEN = 5120
 BLOCK_SIZE = 16
 CANVAS_TOKENS = 256
 PREFIXES = (4096, 4864)
+# 4352 is where a global layer first needs three 2048-key chunks.
+REBUILT_PREFIXES = (4096, 4352, 4864)
 GEOMETRY_LAYERS = {"sliding": 14, "global": 29}
 # Gemma 4's RoPE table length; it only bounds position loads, and matching it
 # compiles the same reader variant the engine uses.
@@ -217,6 +233,59 @@ def _benchmark_prefix(
     return rows
 
 
+def _benchmark_rebuilt(
+    geometry_name: str,
+    layer_index: int,
+    prefix: int,
+    rng: np.random.Generator,
+    repeats: int,
+    warmup: int,
+    workspace: PrefixWorkspace,
+) -> dict[str, Any]:
+    """Time the timed path; compare it with the materialized reference."""
+    layer, metadata, (payload, query, geometry) = _committed_layer(layer_index, prefix, rng)
+    metadata.query_start_loc = torch.tensor([0, CANVAS_TOKENS], dtype=torch.int32, device="cuda")
+    bound = prefix + CANVAS_TOKENS
+    handles: list[Any] = []
+
+    def read() -> None:
+        handles.append(
+            _rebuilt_prefix(torch, layer, metadata, payload, query, geometry, workspace, bound=bound)
+        )
+
+    times = _time(read, repeats, warmup)
+    output, lse, rebuild = _rebuilt_prefix(
+        torch, layer, metadata, payload, query, geometry, workspace, bound=bound
+    )
+    reference, reference_lse = _materialized_prefix(
+        torch, layer, metadata, payload, query, geometry, workspace, length=prefix
+    )
+    torch.cuda.synchronize()
+    if not bool(layer.dgkv_request_valid.item()):
+        raise RuntimeError(f"{geometry_name} {prefix}: the rebuilt path invalidated the request")
+    row = {
+        "geometry": geometry_name,
+        "layer": layer_index,
+        "prefix_tokens": prefix,
+        "scheduler_bound": bound,
+        "chunks": prefix_chunk_count(bound, geometry.sliding_window),
+        "median_ms": statistics.median(times),
+        "p10_ms": times[len(times) // 10],
+        "p90_ms": times[(len(times) * 9) // 10],
+        "rebuild_n_regs": getattr(rebuild, "n_regs", None),
+        "rebuild_n_spills": getattr(rebuild, "n_spills", None),
+        "max_abs_diff_vs_materialized_fa": float((output.float() - reference.float()).abs().max()),
+        "max_lse_diff_vs_materialized_fa": float((lse - reference_lse).abs().max()),
+    }
+    print(
+        f"{geometry_name:7s} prefix={prefix} rebuilt chunks={row['chunks']} "
+        f"median={row['median_ms']:.3f} ms p90={row['p90_ms']:.3f} ms "
+        f"diff={row['max_abs_diff_vs_materialized_fa']:.4g}",
+        flush=True,
+    )
+    return row
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--output", type=Path)
@@ -240,6 +309,13 @@ def main(argv: list[str] | None = None) -> int:
     import triton
 
     rng = np.random.default_rng(42)
+    workspace = allocate_prefix_workspace(torch, "cuda", torch.bfloat16)
+    rebuilt_rows = [
+        _benchmark_rebuilt(name, layer_index, prefix, rng, args.repeats, args.warmup, workspace)
+        for name, layer_index in GEOMETRY_LAYERS.items()
+        for prefix in REBUILT_PREFIXES
+    ]
+    torch.cuda.empty_cache()
     rows = []
     for geometry_name, layer_index in GEOMETRY_LAYERS.items():
         for prefix in PREFIXES:
@@ -267,6 +343,8 @@ def main(argv: list[str] | None = None) -> int:
         "canvas_tokens": CANVAS_TOKENS,
         "repeats": args.repeats,
         "warmup": args.warmup,
+        "rebuild_workspace_bytes": workspace.nbytes,
+        "rebuilt_rows": rebuilt_rows,
         "rows": rows,
     }
     destination = output / "packed_reader_benchmark.json"

@@ -61,11 +61,12 @@ Two interpreter quirks are load-bearing and documented in that script: `tl.dot`
 returns garbage for bfloat16, so the tiled reader is checked in float16, and
 float32-to-bfloat16 conversion truncates instead of rounding to nearest even.
 
-The interpreter proves numerics, not speed. How many registers the packed reader
-gets is decided by the compiler, so the reader is also compiled for sm_90a on
-CPU. This uses Triton pinned to the image's 3.6.0, whose bundled `ptxas` is the
-one the pod uses. The audit fails when the key-tile loop spills beyond budget;
-`--sweep` compares alternative launch configurations:
+The interpreter proves numerics, not speed. Register allocation is decided by
+the compiler, so the kernels are also compiled for sm_90a on CPU. This uses
+Triton pinned to the image's 3.6.0, whose bundled `ptxas` is the one the pod
+uses. The audit fails when the tiled reader's key loop spills beyond budget or
+when the timed path's prefix rebuild uses any local memory; `--sweep` compares
+alternative reader launch configurations:
 
 ```bash
 uv venv .venv-triton36
@@ -73,8 +74,17 @@ VIRTUAL_ENV=.venv-triton36 uv pip install triton==3.6.0 numpy
 ./.venv-triton36/bin/python scripts/audit_triton_kernel_resources.py
 ```
 
-On a pod, `python3 /opt/dgkv/scripts/bench_packed_reader.py` times the reader
-without loading the model. It is a tuning diagnostic, not a result.
+On a pod, `python3 /opt/dgkv/scripts/bench_packed_reader.py` times both prefix
+reads without loading the model: the timed rebuilt path against the
+materialized reference, and the tiled reader's launch grid. It is a tuning
+diagnostic, not a result. `scripts/bench_prefix_rebuild.py` is the go/no-go
+diagnostic that projected the rebuilt path on the older image.
+
+The timed prefix read lives in three places: `rebuild_prefix_chunk` in
+`triton_kernels.py`, the chunk loop in `prefix_attention.py`, and
+`DGKVInt4Impl._direct_prefix` in `vllm_backend.py`. `layout.py` holds the
+chunk planning and its pure-Python oracle, which `tests/test_prefix_attention.py`
+checks against dense attention with FlashAttention's window alignment emulated.
 
 Where a denoise step's GPU time goes, per component, comes from a torch-profiler
 trace. The capture script is committed and copied to the pod, not baked into the

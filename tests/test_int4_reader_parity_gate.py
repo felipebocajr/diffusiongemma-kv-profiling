@@ -56,8 +56,14 @@ def _write(
     lse_finiteness_mismatches: int = 0,
     rope_max_abs_error: float = 0.0,
     layers: int = LAYERS,
+    readers: tuple[str, ...] = ("", "legacy_"),
+    clean_readers: tuple[str, ...] = (),
 ) -> Path:
-    """Write evidence shaped like a real validation run."""
+    """Write evidence shaped like a real validation run.
+
+    ``readers`` get the requested disagreement; ``clean_readers`` agree
+    closely with the reference.
+    """
     rows: list[dict[str, Any]] = []
     remaining = violations_total
     for layer in range(layers):
@@ -76,17 +82,35 @@ def _write(
                     "scheduler_prefix_upper_bound": 768,
                     "rope_max_abs_error": rope_max_abs_error,
                     "rope_reference_max_abs": 1.0,
-                    "output_elements": ELEMENTS_PER_FORWARD,
-                    "output_max_abs_error": 0.0625,
-                    "output_max_tolerance_ratio": max_tolerance_ratio if share else 0.5,
-                    "output_violations": share,
-                    "output_nonfinite": nonfinite if (layer == 0 and forward == 0) else 0,
-                    "lse_max_abs_error": lse_max_abs_error,
-                    "lse_finiteness_mismatches": (
-                        lse_finiteness_mismatches if (layer == 0 and forward == 0) else 0
-                    ),
                 }
             )
+            comparison = {
+                "output_elements": ELEMENTS_PER_FORWARD,
+                "output_max_abs_error": 0.0625,
+                "output_max_tolerance_ratio": max_tolerance_ratio if share else 0.5,
+                "output_violations": share,
+                "output_nonfinite": nonfinite if (layer == 0 and forward == 0) else 0,
+                "lse_max_abs_error": lse_max_abs_error,
+                "lse_finiteness_mismatches": (
+                    lse_finiteness_mismatches if (layer == 0 and forward == 0) else 0
+                ),
+            }
+            # Both packed-prefix readers are compared with the reference: the
+            # timed path unprefixed, the legacy tiled reader under legacy_.
+            for prefix in readers:
+                rows[-1].update({prefix + name: value for name, value in comparison.items()})
+            for prefix in clean_readers:
+                rows[-1].update(
+                    {
+                        prefix + "output_elements": ELEMENTS_PER_FORWARD,
+                        prefix + "output_max_abs_error": 0.0078125,
+                        prefix + "output_max_tolerance_ratio": 0.4,
+                        prefix + "output_violations": 0,
+                        prefix + "output_nonfinite": 0,
+                        prefix + "lse_max_abs_error": 1e-6,
+                        prefix + "lse_finiteness_mismatches": 0,
+                    }
+                )
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
     return path
 
@@ -212,3 +236,38 @@ def test_empty_evidence_is_refused(tmp_path: Path, config: Any) -> None:
 
     with pytest.raises(ExperimentWorkerError):
         _reader_parity_summary(empty, config)
+
+
+@pytest.mark.parametrize(
+    ("defective", "clean", "reader"),
+    [("", "legacy_", "timed prefix read"), ("legacy_", "", "legacy tiled reader")],
+)
+def test_either_reader_alone_fails_the_gate(
+    tmp_path: Path, config: Any, defective: str, clean: str, reader: str
+) -> None:
+    """The timed path is the gated one; the tiled reader is a second witness."""
+    evidence = _write(
+        tmp_path / "parity.jsonl",
+        violations_total=1,
+        max_tolerance_ratio=READER_PARITY_MAX_TOLERANCE_RATIO + 1.0,
+        readers=(defective,),
+        clean_readers=(clean,),
+    )
+
+    summary = _reader_parity_summary(evidence, config)
+
+    assert not summary["passed"]
+    assert [failure for failure in summary["failures"] if "of the allowed tolerance" in failure] == [
+        f"{reader} differs from the materialized reference by "
+        f"{READER_PARITY_MAX_TOLERANCE_RATIO + 1.0:.4g} of the allowed tolerance"
+    ]
+
+
+def test_evidence_without_the_legacy_comparison_is_refused(tmp_path: Path, config: Any) -> None:
+    evidence = _write(tmp_path / "parity.jsonl", readers=("",))
+
+    summary = _reader_parity_summary(evidence, config)
+
+    assert not summary["passed"]
+    assert any("legacy tiled reader" in failure for failure in summary["failures"])
+    assert summary["legacy_reader"]["output_elements"] == 0
