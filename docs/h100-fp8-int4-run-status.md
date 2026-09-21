@@ -283,7 +283,7 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 | Source commit | `40e2c7aad25b08693646b4f9e038ec84668ec8e8` |
 | Image digest | `sha256:ca2b50eaf73ad56225d83a7cffac43ab36c7caef0554557a4d552e650eead5ef` |
 | Previous image | `sha256:b909d6e6a3d748bd58030ba51ec712197fe936f5f0aa7d18f6a78817c3a69dbe` (commit `0a6d6b3`), smoke run 4 |
-| Pod | `vy2rkv05hlzmre`, **stopped** |
+| Pod | `vtmo7ri0dawut2` (US-GA-2, volume `jyo5rzxwu0`), **stopped**; `vy2rkv05hlzmre` deleted 2026-09-21 |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |
 
 The pod's own host had no free GPU for about eight minutes on 2026-09-19;
@@ -439,7 +439,7 @@ the manifest only when `config_contract_sha256` is the single differing field.
 ## Next actions
 
 1. Re-project the formal run from smoke run 5's per-example costs.
-2. Start pod `vy2rkv05hlzmre` and run `--all`. If its host has no free GPU,
+2. Start pod `vtmo7ri0dawut2` and run `--all`. If its host has no free GPU,
    create a new pod on the same volume, as on 2026-09-21. Retrieve the
    artifacts, verify `SHA256SUMS` locally, and stop the pod.
 
