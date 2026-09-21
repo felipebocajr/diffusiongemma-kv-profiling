@@ -232,6 +232,16 @@ def _measure_prefix(
     torch.cuda.synchronize()
     legacy()
     torch.cuda.synchronize()
+    # Compare before timing: the timing loop below reuses these buffers.  The
+    # first run of this script (prefix-rebuild-20260921T212257Z) compared
+    # afterwards, so its global-layer output differences are meaningless;
+    # its LSE differences and every timing stand.
+    differences = {
+        "max_abs_diff_planned_vs_whole_fa": float((planned_out.float() - whole_out.float()).abs().max()),
+        "max_abs_diff_lse_planned_vs_whole_fa": float((planned_lse - whole_lse).abs().max()),
+        "max_abs_diff_legacy_vs_whole_fa": float((legacy_out.float() - whole_out.float()).abs().max()),
+        "max_abs_diff_lse_legacy_vs_whole_fa": float((legacy_lse - whole_lse).abs().max()),
+    }
 
     rebuild_keys = prefix - lo
     rebuild_k = torch.empty(rebuild_keys, heads, head_dim, dtype=torch.bfloat16, device="cuda")
@@ -260,10 +270,7 @@ def _measure_prefix(
         "attention_and_merges_ms": _median(_time(attend_only, repeats, warmup)),
         "whole_prefix_fa_ms": _median(_time(attend_whole, repeats, warmup)),
         "first_call_ms": {"whole_prefix_fa": whole_first_ms, "planned_path": planned_first_ms},
-        "max_abs_diff_planned_vs_whole_fa": float((planned_out.float() - whole_out.float()).abs().max()),
-        "max_abs_diff_lse_planned_vs_whole_fa": float((planned_lse - whole_lse).abs().max()),
-        "max_abs_diff_legacy_vs_whole_fa": float((legacy_out.float() - whole_out.float()).abs().max()),
-        "max_abs_diff_lse_legacy_vs_whole_fa": float((legacy_lse - whole_lse).abs().max()),
+        **differences,
     }
     row["planned_ms"] = row["rebuild_proxy_ms"] + row["attention_and_merges_ms"]
     print(json.dumps(row), flush=True)
