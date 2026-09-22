@@ -218,20 +218,21 @@ def _report_method_throughput(out: list[str], root: Path) -> None:
         + " | Mean TPF | **TPS, report method** | Report |",
         "|---|---:|" + "---:|" * len(names) + "---:|---:|---:|",
     ]
-    for mode, seconds, tpf, pooled, _, _ in table:
+    for mode, seconds, tpf, _, per_request, _ in table:
         out.append(
             f"| `{mode}` | {seconds * 1000:.1f} ms | "
-            + " | ".join(f"{tpf[name][0]:.2f}" for name in names)
-            + f" | {pooled:.2f} | **{pooled / seconds:.0f}** | {REPORT_TPS} |"
+            + " | ".join(f"{tpf[name][1]:.2f}" for name in names)
+            + f" | {per_request:.2f} | **{per_request / seconds:.0f}** | {REPORT_TPS} |"
         )
     out += [
         "",
-        "Each benchmark's TPF is pooled — all its tokens over all its forwards, the rate a "
-        "server would see. Averaging per-request TPF instead weights short answers, which "
-        "unmask more tokens per step: "
+        "As in the report's Table 4, each benchmark's TPF is the mean over its requests "
+        "(there, GSM8K's 298 mean tokens over 13.2 mean forwards is 22.6, but its TPF is "
+        "24.1), and benchmarks are then averaged. Pooling all tokens over all forwards "
+        "weights long answers, which unmask fewer tokens per step: "
         + ", ".join(
-            f"`{mode}` mean TPF {per_request:.2f}, {per_request / seconds:.0f} TPS"
-            for mode, seconds, _, _, per_request, _ in table
+            f"`{mode}` pooled TPF {pooled:.2f}, {pooled / seconds:.0f} TPS"
+            for mode, seconds, _, pooled, _, _ in table
         )
         + ".",
         "",
@@ -239,7 +240,7 @@ def _report_method_throughput(out: list[str], root: Path) -> None:
         "4,096-token prompt, so no single request runs at this rate: on the throughput "
         "stage's own long-form prompt TPF is "
         + ", ".join(f"{same_task:.2f} (`{mode}`)" for mode, _, _, _, _, same_task in table)
-        + ". And the remaining gap to the report is t_fwd alone: its step spends 12.63 ms "
+        + ". And most of the remaining gap to the report is t_fwd: its step spends 12.63 ms "
         "on the GPU and 13.56 ms end to end, while this configuration runs eager, without "
         "CUDA graphs, and idles the GPU between launches.",
     ]
