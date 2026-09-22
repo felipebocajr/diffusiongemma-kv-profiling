@@ -24,6 +24,13 @@ from typing import Any
 
 BF16 = "KV_BF16"
 INT4 = "INT4_CANVAS256"
+BENCHMARKS = (("gsm8k", "GSM8K"), ("humaneval", "HumanEval"))
+# The DiffusionGemma technical report's batch-1 decode throughput: one
+# denoising step timed with 4096 input and 1024 output tokens, times the
+# average TPF of its seven benchmarks.
+REPORT_T_FWD_MS = 13.56
+REPORT_TPF = 19.74
+REPORT_TPS = 1456
 
 
 def _load(path: Path) -> Any:
@@ -135,6 +142,107 @@ def _throughput(out: list[str], summary: dict[str, Any], root: Path) -> None:
             "diffusion trajectory; differing values within a mode mean it is not "
             "run-to-run deterministic.",
         ]
+
+
+def _benchmark_tpf(process_dir: Path) -> tuple[float, float] | None:
+    """Pooled and per-request mean TPF of one quality stage, or None if incomplete.
+
+    TPF is ``finalized_tokens / (denoising_forwards + canvases - 1)``, as in
+    the throughput stage.  vLLM suffixes the telemetry's request ids, so each
+    example is matched on the id before the last ``-``.
+    """
+    examples_path = process_dir / "per_example.jsonl"
+    if not examples_path.is_file():
+        return None
+    examples = [
+        json.loads(line)
+        for line in examples_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    telemetry: dict[str, dict[str, Any]] = {}
+    # A resumed stage writes later attempts; the last record of a request wins.
+    for path in sorted(process_dir.glob("quality_telemetry_attempt_*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                record = json.loads(line)
+                telemetry[str(record["request_id"]).rsplit("-", 1)[0]] = record
+    rows = [telemetry.get(str(example["telemetry_request_id"])) for example in examples]
+    if not rows or any(row is None for row in rows):
+        return None
+    tokens = [int(row["finalized_tokens"]) for row in rows]
+    forwards = [
+        int(row["denoising_forwards"]) + int(row["causal_encoder_forwards"]) - 1 for row in rows
+    ]
+    if min(forwards) <= 0:
+        return None
+    per_request = [t / f for t, f in zip(tokens, forwards, strict=True)]
+    return sum(tokens) / sum(forwards), sum(per_request) / len(per_request)
+
+
+def _report_method_throughput(out: list[str], root: Path) -> None:
+    """Decode throughput computed the way the technical report computes it."""
+    t_fwd: dict[str, list[float]] = {}
+    tpf_same_task: dict[str, list[float]] = {}
+    for row in _csv_rows(root / "results" / "throughput.csv"):
+        t_fwd.setdefault(row["mode"], []).append(float(row["t_fwd_denoise_seconds"]))
+        tpf_same_task.setdefault(row["mode"], []).append(float(row["tpf"]))
+    table = []
+    for mode in (BF16, INT4):
+        if not t_fwd.get(mode):
+            continue
+        tpf = {}
+        for slug, name in BENCHMARKS:
+            matches = sorted((root / "processes").glob(f"*-quality-{slug}-{mode.lower()}"))
+            measured = _benchmark_tpf(matches[-1]) if matches else None
+            if measured is None:
+                return
+            tpf[name] = measured
+        seconds = sum(t_fwd[mode]) / len(t_fwd[mode])
+        pooled = sum(value[0] for value in tpf.values()) / len(tpf)
+        per_request = sum(value[1] for value in tpf.values()) / len(tpf)
+        same_task = sum(tpf_same_task[mode]) / len(tpf_same_task[mode])
+        table.append((mode, seconds, tpf, pooled, per_request, same_task))
+    if not table:
+        return
+    _section(out, "Decode throughput — the technical report's method")
+    names = [name for _, name in BENCHMARKS]
+    out += [
+        f"The DiffusionGemma report times one denoising step with 4,096 input and 1,024 output "
+        f"tokens (t_fwd = {REPORT_T_FWD_MS} ms) and divides the average TPF of its seven "
+        f"benchmarks by it: {REPORT_TPF} / {REPORT_T_FWD_MS} ms = **{REPORT_TPS} TPS**. "
+        "The same here: t_fwd from the throughput stage, which uses the same shape, and TPF "
+        f"from every request of the {' and '.join(names)} stages.",
+        "",
+        "| Mode | t_fwd (4,096 in / 1,024 out) | "
+        + " | ".join(f"TPF {name}" for name in names)
+        + " | Mean TPF | **TPS, report method** | Report |",
+        "|---|---:|" + "---:|" * len(names) + "---:|---:|---:|",
+    ]
+    for mode, seconds, tpf, pooled, _, _ in table:
+        out.append(
+            f"| `{mode}` | {seconds * 1000:.1f} ms | "
+            + " | ".join(f"{tpf[name][0]:.2f}" for name in names)
+            + f" | {pooled:.2f} | **{pooled / seconds:.0f}** | {REPORT_TPS} |"
+        )
+    out += [
+        "",
+        "Each benchmark's TPF is pooled — all its tokens over all its forwards, the rate a "
+        "server would see. Averaging per-request TPF instead weights short answers, which "
+        "unmask more tokens per step: "
+        + ", ".join(
+            f"`{mode}` mean TPF {per_request:.2f}, {per_request / seconds:.0f} TPS"
+            for mode, seconds, _, _, per_request, _ in table
+        )
+        + ".",
+        "",
+        "Two cautions. The TPF comes from short benchmark prompts and the t_fwd from a "
+        "4,096-token prompt, so no single request runs at this rate: on the throughput "
+        "stage's own long-form prompt TPF is "
+        + ", ".join(f"{same_task:.2f} (`{mode}`)" for mode, _, _, _, _, same_task in table)
+        + ". And the remaining gap to the report is t_fwd alone: its step spends 12.63 ms "
+        "on the GPU and 13.56 ms end to end, while this configuration runs eager, without "
+        "CUDA graphs, and idles the GPU between launches.",
+    ]
 
 
 def _correctness(out: list[str], summary: dict[str, Any]) -> None:
@@ -291,6 +399,7 @@ def render(root: Path) -> str:
     _header(out, root, summary)
     _memory(out, root)
     _throughput(out, summary, root)
+    _report_method_throughput(out, root)
     _correctness(out, summary)
     _quality(out, summary)
     _numerics(out, summary)
