@@ -4,10 +4,58 @@ Operational state of the experiment. `AGENTS.md` holds the invariants and
 `CLAUDE.md` the commands and architecture; this file holds what is true *right
 now* and what to do next. Update it when the state changes.
 
-Last updated: 2026-09-22. Smoke run 7 (image `bac44eaa…`) passed every stage
-except the two INT4 quality stages, whose EOS-terminated requests tripped the
-rebuild's placement check on a discarded step. The cause is found and fixed in
-the tree (next section); a new image and smoke run are next.
+Last updated: 2026-09-22. **Smoke run 8 on image `19345fd1…` (commit
+`a7e5689`) passed all 30 processes**, and its kernel profile met every target.
+The formal `--all` run is next and needs the user's go-ahead.
+
+## Smoke run 8 of 2026-09-22: all 30 processes pass
+
+Root `h100-fp8-int4-smoke-20260922T112643590884Z`, image `19345fd1…`, pod
+`icl6dm2v9z3gv4`, 11:26–11:58 UTC (31.5 min); kernel profile 11:58–12:03.
+`SHA256SUMS` verifies locally, and `report.md` sits beside the root.
+**Nothing here is a result.**
+
+- **Quality.** 8/8 GSM8K and 4/4 HumanEval in both modes, with **0 INT4
+  contract violations**. The first two INT4 GSM8K requests, which smoke run 7
+  invalidated, are valid and exact.
+- **Parity (stage 04).** 91 of 5.03e9 elements past tolerance (rate 1.8e-8),
+  worst 1.57× of 4.0, LSE 7.6e-6. RoPE is bit-identical.
+- **Throughput (smoke).** `KV_BF16` median 155.3 TPS (138.7–161.8),
+  `INT4_CANVAS256` 114.0 (111.1–123.4): **1.36× slower**. It was 2.19× in
+  smoke run 5 and 1.61× in smoke run 7.
+  - `KV_BF16` itself ran 155 here against 188 in smoke run 7, on the same
+    pod. Both modes are host-bound in eager mode, so the host varies the
+    ratio. The formal run's medians of three are the numbers that count.
+- **Kernel profile** (`diagnostics/kernel-profile-20260922T115823Z`, script
+  `d287f8a`; GPU kernel time per denoise step):
+
+  | | `KV_BF16` | INT4, smoke run 5 image | INT4 now |
+  |---|---:|---:|---:|
+  | Attention (`attention_core`) | 2.27 | 39.41 | **4.75** |
+  | Kernel total | 16.35 | 53.24 | **18.73** |
+  | Host syncs per step from the INT4 backend | 0 | 90 | **0** |
+
+  - INT4 attention by kernel:
+    - rebuild 0.56 ms per step over 40 launches;
+    - prefix FA4 0.49 + 0.79 ms;
+    - current-canvas FA4 0.32 ms;
+    - writer 0.85 ms.
+  - 0% of kernel time is unattributed.
+- **Host overhead is now the INT4 cost.**
+  - INT4 steps take 55–65 ms, against 18.7 ms of kernels; `KV_BF16` takes
+    37–45 ms, against 16.4.
+  - INT4 issues more launches per layer: rebuild and FA4 per chunk, merges,
+    current FA4, RoPE, the writer, and counter updates. Per-process means
+    vary: 54.5–74.6 ms for INT4 across smoke runs 7 and 8.
+  - The profile harness's first request ran its first canvas at about 108 ms
+    per step before dropping to 57 ms. The pipeline's own profile stages
+    never showed that, so read the harness's "unprofiled step" for INT4 with
+    care.
+- **Formal-run projection.** Only the quality stages grow; the other 26
+  processes run as in the smoke run. GSM8K takes 0.77 s per request for
+  `KV_BF16` and 1.22 s for INT4; HumanEval 0.60 and 1.03 s. That adds about
+  48 minutes to the smoke's 31.5: **about 80–95 minutes, roughly $5–5.50 at
+  $3.49/h.**
 
 ## Smoke run 7 of 2026-09-22: every stage but INT4 quality passed
 
@@ -127,15 +175,17 @@ classifier until you approved it explicitly. The pod's host had no free GPU at
 
 ## Where the experiment stands
 
-**Smoke run 5 passed all 30 processes, and no formal result exists.**
-- It ran on image `ca2b50ea…`, with all gates passing and `SHA256SUMS`
-  verified locally.
-- INT4 went from 5.42× to 2.19× slower than `KV_BF16`.
-- Per-prompt recompiles are gone.
-- The kernel-level profile then showed two remaining INT4-only costs: the
-  packed reader, 36.8 of 53.2 ms of kernel time per step, and 90 host
-  synchronizations per step. Both are fixed in the tree (next section) and
-  need an image build and a smoke run before the formal run.
+**Smoke run 8 passed all 30 processes on the rebuilt prefix read, and no
+formal result exists.**
+- Image `19345fd1…` (commit `a7e5689`); all gates pass, and `SHA256SUMS`
+  verifies locally.
+- INT4 attention kernels fell from 39.4 to 4.75 ms per step, and the INT4
+  backend makes no host syncs. INT4 was 1.36× slower than `KV_BF16` at smoke
+  scale, against 2.19× on the smoke run 5 image.
+- Two defects surfaced on the way and are fixed. FA4 silently drops NaN keys
+  (smoke run 6), and vLLM runs a discarded step after an EOS-truncated canvas
+  (smoke run 7). The sections above give both.
+- Next: the formal `--all`, once the user confirms.
 
 ## Prefix read rebuilt once per step (2026-09-21, in tree, no image yet)
 
@@ -623,13 +673,15 @@ the manifest only when `config_contract_sha256` is the single differing field.
 1. ~~Build the image~~: `19345fd1…` from `a7e5689`, recorded in
    `configs/h100-fp8-int4-pod.example.json`. (`bac44eaa…` failed smoke run 7
    at INT4 quality, `f3aec573…` smoke run 6 at stage 03; see above.)
-2. Run `--all --smoke` on it. Then run `scripts/profile_kernels.py` and check
-   the targets: INT4 `attention_core` at most ~5 ms per step (now 39.4), no
-   host synchronizations from `DGKVInt4Impl.forward`, and no multi-second first
-   step from an FA4 compile.
-3. Re-project the formal run from that smoke run, then run `--all`. The pod is
-   `icl6dm2v9z3gv4`. Retrieve the artifacts, verify `SHA256SUMS` locally,
-   and stop the pod as soon as the job ends.
+2. ~~Run `--all --smoke` and the kernel profile~~: smoke run 8 passed all 30
+   processes; INT4 `attention_core` is 4.75 ms per step and the INT4 backend
+   makes no host syncs (see above).
+3. Run the formal `--all` on image `19345fd1…` once the user confirms: about
+   80–95 minutes. The pod is `icl6dm2v9z3gv4`. Retrieve the artifacts,
+   verify `SHA256SUMS` locally, and stop the pod as soon as the job ends.
+4. Optional, for throughput: cut INT4's host overhead, which is now its main
+   cost. For example, attend the prefix and the current canvas in one FA4
+   call, as `KV_BF16` does, rather than two calls and a merge.
 
 ## Measured timings
 

@@ -114,9 +114,11 @@ def _throughput(out: list[str], summary: dict[str, Any], root: Path) -> None:
         out += [
             "",
             f"INT4 runs at {ratio * 100:.1f}% of dense throughput — **{1 / ratio:.2f}x slower**. "
-            "Dense hands its cache straight to FlashAttention; INT4 must unpack 4-bit values "
-            "and re-apply positional rotation on every read. This is a statement about this "
-            "implementation, not about INT4 caching in principle.",
+            "Dense hands its cache straight to FlashAttention in one call per layer; each step, "
+            "INT4 first rebuilds its committed prefix from 4-bit values and scales into a "
+            "BF16 staging workspace, re-applying positional rotation, then attends it and the "
+            "current canvas in separate FlashAttention calls and merges them. This is a "
+            "statement about this implementation, not about INT4 caching in principle.",
         ]
     forwards = [
         (row["mode"], int(round(int(row["finalized_output_tokens"]) / float(row["tpf"]))))
