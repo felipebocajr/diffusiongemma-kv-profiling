@@ -462,9 +462,9 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 | | |
 |---|---|
 | Branch | `experiment/h100-fp8-int4` |
-| Source commit | `8aa84063c751852ea675e1806c23d5132fbe5bca` (rebuilt prefix read, poison in V) |
-| Image digest | `sha256:bac44eaa5ba7cbf90da537fb5231de4de6195fcd778c69c1331ff09fa3be692a` (build tag `build-h100-fp8-int4-8aa8406`) |
-| Previous images | `sha256:f3aec573…` (commit `86400d8`), failed smoke run 6 at stage 03; `sha256:ca2b50ea…` (commit `40e2c7a`), smoke run 5 |
+| Source commit | `a7e56899572ed0fed50aa4270c7915fb79705530` (rebuilt prefix read, poison in V, post-EOS step) |
+| Image digest | `sha256:19345fd1c8d9cd4ac675212e683a432acadc6cfb0be4b423fb776ce727e118ce` (build tag `build-h100-fp8-int4-a7e5689`) |
+| Previous images | `sha256:bac44eaa…` (commit `8aa8406`), smoke run 7 failed INT4 quality; `sha256:f3aec573…` (commit `86400d8`), smoke run 6 failed stage 03; `sha256:ca2b50ea…` (commit `40e2c7a`), smoke run 5 |
 | Pod | `icl6dm2v9z3gv4` (US-GA-2, volume `jyo5rzxwu0`), **stopped**; `vtmo7ri0dawut2` and `vy2rkv05hlzmre` deleted 2026-09-21 |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |
 
@@ -620,9 +620,9 @@ the manifest only when `config_contract_sha256` is the single differing field.
 
 ## Next actions
 
-1. ~~Build the image~~: `bac44eaa…` from `8aa8406`, recorded in
-   `configs/h100-fp8-int4-pod.example.json`. (`f3aec573…` from `86400d8`
-   failed smoke run 6 at stage 03; see above.)
+1. ~~Build the image~~: `19345fd1…` from `a7e5689`, recorded in
+   `configs/h100-fp8-int4-pod.example.json`. (`bac44eaa…` failed smoke run 7
+   at INT4 quality, `f3aec573…` smoke run 6 at stage 03; see above.)
 2. Run `--all --smoke` on it. Then run `scripts/profile_kernels.py` and check
    the targets: INT4 `attention_core` at most ~5 ms per step (now 39.4), no
    host synchronizations from `DGKVInt4Impl.forward`, and no multi-second first
