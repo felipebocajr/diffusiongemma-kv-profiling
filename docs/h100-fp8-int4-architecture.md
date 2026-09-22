@@ -73,6 +73,12 @@ scheduler's host-side bound.
   a split whose softmax sum is NaN an LSE of −inf and drops it when combining
   splits, so a NaN key vanishes with its neighbours; a NaN value reaches the
   output at any split count (`diagnostics/prefix-fail-closed-20260922T095413Z`).
+- **Placed at the commit count.** Chunks end at the committed prefix, where
+  the queries begin; otherwise the request fails closed. The one exception is
+  the step vLLM schedules after a canvas that stopped at EOS: its queries
+  start one canvas after that canvas began, its output is discarded, and it
+  attends the committed prefix as if it followed it
+  (`diagnostics/quality-invalidation-20260922T105628Z`).
 - **Once per key.** The packed tiled reader this replaced dequantized and
   rotated each key once per query tile: 64 times per global layer and step,
   36.8 of the 53.2 ms of INT4 kernel time per denoise step

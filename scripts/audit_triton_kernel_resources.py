@@ -229,6 +229,7 @@ def _rebuild_launch(kernels: Any, layout: Any, layer_index: int) -> tuple[Any, d
         dgkv_request_slots=ShapeOnly((1,), "i32"),
         dgkv_group_state=ShapeOnly((1, max_groups), "u8"),
         dgkv_group_start=ShapeOnly((1, max_groups), "i32"),
+        dgkv_group_count=ShapeOnly((1,), "i32"),
         dgkv_scale_bank=ShapeOnly((2, 1, max_groups, kv_heads, head_dim), "fp16"),
         dgkv_rope_cos_sin_cache=ShapeOnly((MAX_POSITION, head_dim), "bf16"),
         dgkv_request_valid=ShapeOnly((1,), "i1"),

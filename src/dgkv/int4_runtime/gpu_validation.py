@@ -1167,6 +1167,7 @@ def _validate_rebuilt_prefix_cases(
     if not bool(torch.isnan(rebuilt_value[:300].float()).all()) or bool(rebuilt_key[:300].any()):
         raise GPUValidationError("a placement fault left a rebuilt row unpoisoned")
     cases.append({"case": "rebuilt_prefix_placement_fault", "passed": True})
+    cases.append(_after_eos_step_case(torch, config, workspace, rng))
 
     cases.append(
         {
@@ -1213,6 +1214,77 @@ def _validate_rebuilt_prefix_cases(
         raise GPUValidationError(f"too few chunks did not fail closed within the workspace: {key_count}")
     cases.append({"case": "rebuilt_prefix_too_few_chunks_fault", "passed": True, "key_count": key_count})
     return cases
+
+
+def _after_eos_step_case(
+    torch: Any, config: H100INT4Config, workspace: PrefixWorkspace, rng: np.random.Generator
+) -> dict[str, Any]:
+    """vLLM's step after an EOS-truncated canvas is no fault; a lookalike is.
+
+    vLLM schedules the next canvas's first denoise step before it learns that
+    the canvas just committed stopped at EOS, so the step's queries start one
+    canvas after the truncated canvas began.  Every INT4 GSM8K and HumanEval
+    request of smoke run h100-fp8-int4-smoke-20260922T102120230213Z was
+    invalidated there (diagnostics/quality-invalidation-20260922T105628Z).
+    """
+    prompt, eos_valid = 1500, 42
+    layer, metadata, payload, query, geometry = _committed_fixture(
+        torch, config, layer_index=14, length=prompt, queries=CANVAS_TOKENS, rng=rng
+    )
+    block_table, slot_mapping = _noncontiguous_mapping(
+        capacity=config.max_model_len,
+        block_size=config.block_size,
+        logical_start=prompt,
+        count=eos_valid,
+    )
+    canvas = SimpleNamespace(
+        causal=torch.ones(1, dtype=torch.bool, device="cuda"),
+        positions=torch.arange(prompt, prompt + eos_valid, dtype=torch.int64, device="cuda"),
+        seq_lens=torch.tensor([prompt + eos_valid], dtype=torch.int32, device="cuda"),
+        query_start_loc=torch.tensor([0, eos_valid], dtype=torch.int32, device="cuda"),
+        slot_mapping=torch.from_numpy(slot_mapping).cuda(),
+        block_table=torch.from_numpy(block_table).cuda(),
+    )
+    shape = (eos_valid, geometry.num_kv_heads, geometry.head_dim)
+    layer.dgkv_pending_valid_tokens.fill_(eos_valid)
+    begin_causal_groups(layer, canvas, eos_valid)
+    layer.dgkv_layer_write_mask.fill_((1 << 29) - 1)
+    quantize_store_groups(
+        layer, canvas, _to_bf16(torch, _bf16_normal(rng, shape)), _to_bf16(torch, _bf16_normal(rng, shape)), payload
+    )
+    torch.cuda.synchronize()
+    committed = prompt + eos_valid
+    if not bool(layer.dgkv_request_valid.item()) or int(layer.dgkv_committed_tokens.item()) != committed:
+        raise GPUValidationError("the EOS-truncated canvas did not commit")
+
+    def attend(first_query: int) -> tuple[bool, Any, Any]:
+        layer.dgkv_request_valid.fill_(True)
+        metadata.positions = torch.arange(
+            first_query, first_query + CANVAS_TOKENS, dtype=torch.int64, device="cuda"
+        )
+        rebuilt = _rebuilt_prefix(
+            torch, layer, metadata, payload, query, geometry, workspace, bound=first_query
+        )
+        torch.cuda.synchronize()
+        if rebuilt is None:
+            raise GPUValidationError(f"queries at {first_query} attended no prefix")
+        return bool(layer.dgkv_request_valid.item()), rebuilt[0].clone(), rebuilt[1].clone()
+
+    follows_valid, follows_output, follows_lse = attend(committed)
+    after_valid, after_output, after_lse = attend(prompt + CANVAS_TOKENS)
+    lookalike_valid, lookalike_output, _ = attend(prompt + CANVAS_TOKENS + 1)
+    if not follows_valid or not after_valid:
+        raise GPUValidationError("the step after an EOS-truncated canvas invalidated the request")
+    if not (torch.equal(after_output, follows_output) and torch.equal(after_lse, follows_lse)):
+        raise GPUValidationError("the step after an EOS-truncated canvas read another prefix")
+    if lookalike_valid or bool(torch.isfinite(lookalike_output).all()):
+        raise GPUValidationError("queries one position past the next canvas did not fail closed")
+    return {
+        "case": "rebuilt_prefix_after_eos_step",
+        "passed": True,
+        "committed_tokens": committed,
+        "next_canvas_first_query": prompt + CANVAS_TOKENS,
+    }
 
 
 def _invalid_code_reaches_output(

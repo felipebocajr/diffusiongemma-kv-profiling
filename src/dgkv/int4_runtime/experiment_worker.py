@@ -2935,6 +2935,7 @@ def _aggregate(
         "rebuilt_workspace_rewritten_every_call",
         "fa4_zero_length_chunk",
         "rebuilt_prefix_placement_fault",
+        "rebuilt_prefix_after_eos_step",
         "rebuilt_prefix_invalid_code_reaches_output",
         "rebuilt_prefix_too_few_chunks_fault",
     }

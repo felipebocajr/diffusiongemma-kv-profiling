@@ -1336,7 +1336,7 @@ def materialize_prefix_dense(
 REBUILD_BLOCK_TOKENS = 8
 
 
-@triton.jit(do_not_specialize=["num_blocks", "chunk_index", "num_chunks"])
+@triton.jit(do_not_specialize=["num_blocks", "chunk_index", "num_chunks", "num_query_tokens"])
 def _rebuild_prefix_chunk_kernel(
     block_table_ptr,
     request_slots_ptr,
@@ -1345,6 +1345,8 @@ def _rebuild_prefix_chunk_kernel(
     token_to_group_ptr,
     original_position_ptr,
     group_state_ptr,
+    group_start_ptr,
+    group_count_ptr,
     scale_ptr,
     payload_ptr,
     cos_sin_ptr,
@@ -1355,6 +1357,7 @@ def _rebuild_prefix_chunk_kernel(
     key_count_ptr,
     chunk_index,
     num_chunks,
+    num_query_tokens,
     stride_bt_row: tl.constexpr,
     stride_bt_block: tl.constexpr,
     stride_p_kind: tl.constexpr,
@@ -1412,9 +1415,24 @@ def _rebuild_prefix_chunk_kernel(
     # FlashAttention aligns a window to the end of the keys, so the chunks
     # must end where the queries begin; and they must hold every needed key.
     first_query_position = tl.load(query_positions_ptr)
+    # One exception, and it is not a fault: vLLM schedules the next canvas's
+    # first denoise step before it learns that the canvas just committed
+    # stopped at EOS.  That step's queries begin one canvas after the
+    # truncated canvas -- the last committed group -- began, past the
+    # committed prefix, and its output is discarded
+    # (diagnostics/quality-invalidation-20260922T105628Z).  It attends the
+    # committed prefix as a step that followed it would.
+    last_group = tl.load(group_count_ptr + slot) - 1
+    last_group_start = tl.load(group_start_ptr + slot * max_groups + tl.maximum(last_group, 0))
+    after_eos = (
+        (last_group >= 0)
+        & (committed > last_group_start)
+        & (first_query_position > committed)
+        & (first_query_position - num_query_tokens == last_group_start)
+    )
     placement_valid = (
         prefix_in_bounds
-        & (first_query_position == committed)
+        & ((first_query_position == committed) | after_eos)
         & (total <= num_chunks * workspace_rows)
     )
     if not placement_valid:
@@ -1613,6 +1631,8 @@ def rebuild_prefix_chunk(
         layer.dgkv_token_to_group,
         layer.dgkv_original_position,
         layer.dgkv_group_state,
+        layer.dgkv_group_start,
+        layer.dgkv_group_count,
         layer.dgkv_scale_bank,
         payload,
         layer.dgkv_rope_cos_sin_cache,
@@ -1623,6 +1643,7 @@ def rebuild_prefix_chunk(
         key_count,
         chunk_index,
         num_chunks,
+        int(metadata.positions.numel()),
         stride_bt_row=metadata.block_table.stride(0),
         stride_bt_block=metadata.block_table.stride(1),
         stride_p_kind=payload.stride(0),

@@ -408,7 +408,7 @@ def test_per_request_arguments_never_select_a_compiled_kernel_variant() -> None:
             annotation = ast.unparse(argument.annotation) if argument.annotation else ""
             assert annotation != "tl.constexpr", f"{name}.{argument.arg} is a constexpr"
             assert argument.arg in unspecialized, f"{name}.{argument.arg} is specialized"
-    assert len(checked) == 12, checked
+    assert len(checked) == 13, checked
 
 
 def test_direct_reader_launches_exactly_what_the_resource_audit_compiles() -> None:
@@ -463,6 +463,23 @@ def test_rebuild_poisons_values_only_and_decides_placement_itself() -> None:
     assert "tl.store(key_count_ptr + 1, tl.minimum(count, workspace_rows))" in kernel
 
 
+def test_rebuild_exempts_only_the_step_after_an_eos_truncated_canvas() -> None:
+    """vLLM's discarded step after an EOS canvas invalidated every quality request.
+
+    diagnostics/quality-invalidation-20260922T105628Z: queries at 366 after a
+    110-token prompt whose first canvas committed 214 tokens.
+    """
+    source = KERNELS.read_text(encoding="utf-8")
+    kernel = source.split("def _rebuild_prefix_chunk_kernel(", maxsplit=1)[1].split("\ndef ", maxsplit=1)[0]
+
+    assert "(first_query_position - num_query_tokens == last_group_start)" in kernel
+    assert "(committed > last_group_start)" in kernel
+    assert "(first_query_position > committed)" in kernel
+    assert "& ((first_query_position == committed) | after_eos)" in kernel
+    wrapper = source.split("def rebuild_prefix_chunk(", maxsplit=1)[1].split("\n\n\n", maxsplit=1)[0]
+    assert "int(metadata.positions.numel())," in wrapper
+
+
 def test_aggregate_requires_exactly_the_mechanism_cases_the_gate_emits() -> None:
     """A case the gate adds but the aggregate does not expect fails the run at its end."""
     gate = (ROOT / "src" / "dgkv" / "int4_runtime" / "gpu_validation.py").read_text(encoding="utf-8")
@@ -478,6 +495,7 @@ def test_aggregate_requires_exactly_the_mechanism_cases_the_gate_emits() -> None
         "rebuilt_workspace_rewritten_every_call",
         "fa4_zero_length_chunk",
         "rebuilt_prefix_placement_fault",
+        "rebuilt_prefix_after_eos_step",
         "rebuilt_prefix_invalid_code_reaches_output",
         "rebuilt_prefix_too_few_chunks_fault",
     } <= required

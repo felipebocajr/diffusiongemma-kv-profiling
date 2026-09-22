@@ -4,9 +4,71 @@ Operational state of the experiment. `AGENTS.md` holds the invariants and
 `CLAUDE.md` the commands and architecture; this file holds what is true *right
 now* and what to do next. Update it when the state changes.
 
-Last updated: 2026-09-22. The once-per-step rebuild (image `f3aec573…`) failed
-smoke run 6 at stage 03 on a fail-closed check. The cause is found and fixed
-in the tree (next section); a new image and smoke run are next.
+Last updated: 2026-09-22. Smoke run 7 (image `bac44eaa…`) passed every stage
+except the two INT4 quality stages, whose EOS-terminated requests tripped the
+rebuild's placement check on a discarded step. The cause is found and fixed in
+the tree (next section); a new image and smoke run are next.
+
+## Smoke run 7 of 2026-09-22: every stage but INT4 quality passed
+
+Root `h100-fp8-int4-smoke-20260922T102120230213Z`, image `bac44eaa…` (commit
+`8aa8406`), pod `icl6dm2v9z3gv4`, 10:21–10:48 UTC. **27 processes passed.
+`26-quality-gsm8k-int4_canvas256` and `28-quality-humaneval-int4_canvas256`
+failed, so `29-aggregate` was skipped** and the kernel profile did not run.
+**Nothing here is a result.**
+
+- **Stage 03 passed all 15 mechanism cases.**
+  - The fail-closed cases now reach the output: an invalid code at the canvas
+    shape made every output of its KV group NaN, before and after the merge,
+    on a 1-chunk sliding and a 2-chunk global layer.
+  - Too few chunks clamped `key_count` to `[0, 2048]`.
+  - 28 boundary comparisons: max output error 0.00195, LSE 4.1e-5, 0
+    violations.
+- **Stage 04 passed.**
+  - The timed path against the materialized reference: worst 1.44× of
+    tolerance, 103 violations in 5.69e9 elements, LSE 7.6e-6.
+  - The legacy tiled reader: 1.30×, 39 violations, LSE 1.1e-5.
+- **Throughput (smoke).**
+  - `KV_BF16` 190.2, 182.3, 187.6 TPS; `INT4_CANVAS256` 81.6, 127.2, 116.3.
+    Medians 187.6 and 116.3: **INT4 is 1.61× slower**, down from 2.19×.
+  - The first INT4 timed process is an outlier: 75 ms per denoise step
+    against 55–62 ms, and 158 forwards against 132–138. Its prefill shows no
+    compile.
+  - INT4 forward counts vary between processes, as in smoke run 5; `KV_BF16`
+    is always 135.
+- **Profile stage** (CUDA events, launch gaps included).
+  - INT4 `packed_prefix_attention`: 8.42 ms per step (41.7 in smoke run 5).
+  - INT4 attention total: 28.2 ms per step, against 7.2 for `KV_BF16`.
+- **INT4 quality failed.**
+  - Every request ended with `request_valid` false and all fault counters at
+    zero; 3 per stage exceeded the limit of 2.
+  - The answers themselves were right (GSM8K exact matches, HumanEval passes).
+- **Diagnosis** (`diagnostics/quality-invalidation-20260922T105628Z`, script
+  `0a2310f`, same image, 3.5 minutes of pod time). The engine core ran in
+  process with the kernel entry points wrapped.
+  - GSM8K row 0 has a 110-token prompt, and its first canvas stopped at EOS,
+    so the causal append committed 324 tokens.
+  - vLLM had already scheduled the next canvas's first denoise step, at
+    positions 366–621 (110 + 256). The rebuild's placement check (first query
+    position = commit count) invalidated the request there.
+  - Every per-key metadata check passed, and the step's output is discarded.
+  - The legacy reader had no placement check, which is why smoke run 5 passed.
+  - PG-19 generations stop at the token limit on a canvas boundary and never
+    truncate a canvas.
+- **Fix.**
+  - The rebuild recognizes exactly this signature: the last committed group
+    starts at the first query position minus the query count, and the commit
+    count lies strictly between the two. It attends the committed prefix as
+    if the queries followed it.
+  - Any other misplacement, including one position later or a different
+    canvas length, still fails closed.
+  - New stage-03 case `rebuilt_prefix_after_eos_step`, and an interpreter
+    case built with the real writer.
+- **Residual risk.** On that discarded step, a sliding layer's window is
+  aligned as if the queries followed the prefix. In the validation mode, the
+  tiled reader, which uses absolute positions, would disagree with the
+  reference there. Stage 04's PG-19 generation has always stopped at the token
+  limit, so it has never reached such a step.
 
 ## Smoke run 6 of 2026-09-22: stage 03 caught NaN keys vanishing in FA4
 

@@ -426,6 +426,87 @@ def run_rebuild_fault_case(fault: str) -> None:
     print(f"ok rebuild fault={fault} invalid_nibble_codes={invalid_codes}")
 
 
+def run_after_eos_case() -> None:
+    """vLLM's step after an EOS-truncated canvas is no fault; a lookalike is.
+
+    A 40-token prompt commits, then a 64-token canvas commits only its first 9
+    tokens because it stopped at EOS.  vLLM has already scheduled the next
+    canvas, whose queries start at 40 + 64, past the 49 committed tokens.  The
+    rebuild must keep the request valid and write exactly what a step that
+    followed the prefix would; one position later, or a canvas of another
+    length, is a placement fault.
+    """
+    prompt, canvas, eos_valid, kv_heads, head_dim = 40, 64, 9, 2, 512
+    dtype = torch.float16
+    rng = np.random.default_rng(29)
+    # Two groups need two group slots: one per 256 tokens of capacity.
+    capacity = 512
+    num_blocks = capacity // BLOCK
+    layer = layer_state(prompt, kv_heads, head_dim, rope_cache(capacity + canvas + 8, head_dim), capacity)
+    payload = torch.zeros(2, num_blocks, BLOCK, kv_heads, head_dim // 2, dtype=torch.uint8)
+    block_table = torch.arange(num_blocks, dtype=torch.int32).reshape(1, -1)
+
+    def commit(start: int, count: int) -> None:
+        positions = torch.arange(start, start + count, dtype=torch.int64)
+        metadata = types.SimpleNamespace(
+            causal=torch.ones(1, dtype=torch.bool),
+            positions=positions,
+            slot_mapping=positions.clone(),
+            block_table=block_table,
+            query_start_loc=torch.tensor([0, count], dtype=torch.int32),
+            seq_lens=torch.tensor([start + count], dtype=torch.int32),
+        )
+        shape = (count, kv_heads, head_dim)
+        key = quantize_dtype(rng.normal(size=shape).astype(np.float32), dtype)
+        value = quantize_dtype(rng.normal(size=shape).astype(np.float32), dtype)
+        layer.dgkv_pending_valid_tokens.fill_(count)
+        K.begin_causal_groups(layer, metadata, count)
+        layer.dgkv_layer_write_mask.fill_((1 << 29) - 1)
+        K.quantize_store_groups(layer, metadata, to_gpu(key, dtype), to_gpu(value, dtype), payload)
+
+    commit(0, prompt)
+    commit(prompt, eos_valid)
+    committed = prompt + eos_valid
+    assert int(layer.dgkv_committed_tokens.item()) == committed
+    assert int(layer.dgkv_group_count.item()) == 2
+    assert bool(layer.dgkv_request_valid.item()), "the EOS-truncated canvas invalidated the request"
+
+    def rebuild(first_query: int, queries: int) -> tuple[bool, torch.Tensor, torch.Tensor, list[int]]:
+        layer.dgkv_request_valid.fill_(True)
+        metadata = types.SimpleNamespace(
+            positions=torch.arange(first_query, first_query + queries, dtype=torch.int64),
+            block_table=block_table,
+            prefix_len_cpu=first_query,
+        )
+        key_ws = torch.full((canvas, kv_heads, head_dim), float("nan"), dtype=dtype)
+        value_ws = torch.full_like(key_ws, float("nan"))
+        key_count = torch.zeros(2, dtype=torch.int32)
+        K.rebuild_prefix_chunk(
+            layer,
+            metadata,
+            payload,
+            key_ws,
+            value_ws,
+            key_count,
+            chunk_index=0,
+            num_chunks=1,
+            sliding_window=None,
+        )
+        return bool(layer.dgkv_request_valid.item()), key_ws, value_ws, key_count.tolist()
+
+    valid, follow_key, follow_value, follow_count = rebuild(committed, canvas)
+    assert valid and follow_count == [0, committed], "a step that follows the prefix failed"
+    valid, key_ws, value_ws, key_count = rebuild(prompt + canvas, canvas)
+    assert valid, "the step after an EOS-truncated canvas invalidated the request"
+    assert key_count == follow_count
+    assert torch.equal(key_ws, follow_key) and torch.equal(value_ws, follow_value)
+    for first_query, queries in ((prompt + canvas + 1, canvas), (prompt + canvas, canvas - 1)):
+        valid, _, value_ws, _ = rebuild(first_query, queries)
+        assert not valid, f"queries at {first_query} x {queries} did not fail closed"
+        assert bool(torch.isnan(value_ws[:committed].float()).all())
+    print(f"ok rebuild after an EOS-truncated canvas: {committed} committed keys, lookalikes fail closed")
+
+
 if __name__ == "__main__":
     # Sliding geometry (8 KV heads x 256) and global geometry (2 x 512, K=V).
     for dtype in (torch.float16, torch.bfloat16):
@@ -441,4 +522,5 @@ if __name__ == "__main__":
         run_fault_case(fault)
     for fault in REBUILD_FAULTS:
         run_rebuild_fault_case(fault)
+    run_after_eos_case()
     print("ALL KERNEL CASES PASSED")
