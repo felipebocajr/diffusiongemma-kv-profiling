@@ -43,6 +43,34 @@ unchanged. `scripts/report_bf16_default_mode.py` renders `report.md` beside it.
   - The eager control ran 5.9% faster than the formal run (37.5 against
     39.9 ms) on GPU `GPU-278db85e…`; the formal run's GPU UUID was not recorded.
 
+## Is the RedHat FP8 checkpoint the report's? (desk check, 2026-09-22)
+
+No pod time; sources read on 2026-09-22.
+- **Which FP8.** The report says only "H100, FP8 precision". The vLLM blog it
+  cites for serving details (`vllm.ai/blog/2026-06-10-diffusion-gemma`, written
+  with Google DeepMind) names the FP8 checkpoints as LLM Compressor
+  compressed-tensors, RedHat's `FP8-dynamic` among them. Its H100 benchmark
+  (gist `LucasWilkinson/89185e4d…`) served `gg-hf-st/test-checkpoint-26B-RC1-FP8-CT`,
+  a private compressed-tensors FP8 checkpoint in Google's staging org, and
+  measured 1,008 generation tok/s at batch 1 (random 1,024/1,024 tokens,
+  EOS ignored, at most 16 denoising steps). Google publishes only BF16 weights
+  (`google/diffusiongemma-26B-A4B-it`, 51.7 GB, not gated).
+- **Quality.** Report Table 4, no-think: GSM8K 95.8, HumanEval 92.7. The formal
+  run on RedHat's checkpoint: 95.5 and 94.5, both within one standard error.
+- **Same inputs.** RedHat's `tokenizer.json` and `generation_config.json` equal
+  Google's byte for byte. The chat templates differ (Google's is a 2026-07-09
+  revision fixing tool calls and turn closures), but both render the GSM8K and
+  HumanEval user turns identically.
+- **Same sampler.** vLLM's `_compiled_sample_step` matches transformers'
+  `generation_diffusion_gemma.py`: temperature 0.8→0.4 over N steps, stopping
+  on mean entropy of the temperature-scaled logits below 0.005 plus a stable
+  argmax. The transformers reference computes TPF as tokens over denoising
+  passes only, without the report's K − 1 appends (Eq. 10).
+- **MoE kernel.** vLLM picked `VLLM_CUTLASS` for RedHat's per-channel weights and
+  per-token activations. On H100 the only other kernel for that scheme is
+  `TRITON` (`moe_backend="triton"`). vLLM's online FP8 on Google's BF16 weights
+  would land on the same two, so the base model opens no new MoE path.
+
 ## Formal run of 2026-09-22: all 30 processes pass
 
 Root `h100-fp8-int4-20260922T154223818859Z`, image `19345fd1…`, pod
