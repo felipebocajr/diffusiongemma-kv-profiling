@@ -960,9 +960,21 @@ def _validate_direct_mechanism_cases(
     torch.cuda.synchronize()
     if bool(nibble_layer.dgkv_request_valid.item()) or int(nibble_layer.dgkv_runtime_counters[9].item()) <= 0:
         raise GPUValidationError("invalid signed nibble did not fail closed")
+    # The corrupted byte is in physical block 0, offset 0, KV head 0.  Its row
+    # must hold a zero key and a NaN value: FA4 drops a split whose softmax
+    # sum is NaN, so a NaN key would vanish instead of poisoning the output.
+    geometry = diffusion_gemma_layer_geometry(14)
+    poisoned_token = int((nibble_metadata.block_table[0] == 0).nonzero()[0].item()) * config.block_size
+    rebuilt_key, rebuilt_value = workspace.views(
+        prefix_rebuild_rows(geometry.sliding_window), geometry.num_kv_heads, geometry.head_dim
+    )
+    if not bool(torch.isnan(rebuilt_value[poisoned_token, 0].float()).all()) or bool(
+        rebuilt_key[poisoned_token, 0].any()
+    ):
+        raise GPUValidationError("invalid signed nibble did not rebuild a zero key and a NaN value")
     if nibble_output is None or bool(torch.isfinite(nibble_output[0]).all()):
         raise GPUValidationError("invalid signed nibble left the prefix attention finite")
-    cases.append({"case": "invalid_nibble_fault", "passed": True})
+    cases.append({"case": "invalid_nibble_fault", "passed": True, "poisoned_token": poisoned_token})
 
     rewrite_layer, rewrite_metadata, _, _ = _direct_fixture_without_shadow(torch, config)
     rewrite_layer.dgkv_group_count.zero_()
@@ -1148,8 +1160,116 @@ def _validate_rebuilt_prefix_cases(
         torch.isfinite(misplaced[0]).all()
     ):
         raise GPUValidationError("queries that do not follow the prefix did not fail closed")
+    # Every program finds a placement fault itself, so every row is poisoned.
+    rebuilt_key, rebuilt_value = workspace.views(
+        prefix_rebuild_rows(geometry.sliding_window), geometry.num_kv_heads, geometry.head_dim
+    )
+    if not bool(torch.isnan(rebuilt_value[:300].float()).all()) or bool(rebuilt_key[:300].any()):
+        raise GPUValidationError("a placement fault left a rebuilt row unpoisoned")
     cases.append({"case": "rebuilt_prefix_placement_fault", "passed": True})
+
+    cases.append(
+        {
+            "case": "rebuilt_prefix_invalid_code_reaches_output",
+            "passed": True,
+            "comparisons": [
+                # Inside a trimmed sliding window, and in the first of two
+                # global chunks, so the NaN also crosses a chunk merge.
+                _invalid_code_reaches_output(
+                    torch, config, workspace, layer_index=14, length=1500, token=1200, rng=rng
+                ),
+                _invalid_code_reaches_output(
+                    torch, config, workspace, layer_index=29, length=3000, token=700, rng=rng
+                ),
+            ],
+        }
+    )
+
+    # Too few chunks for the committed keys: the request fails closed, and
+    # FlashAttention is never told to read past the workspace.
+    layer, metadata, payload, _, geometry = _committed_fixture(
+        torch, config, layer_index=29, length=3000, queries=8, rng=rng
+    )
+    rows = prefix_rebuild_rows(geometry.sliding_window)
+    rebuilt_key, rebuilt_value = workspace.views(rows, geometry.num_kv_heads, geometry.head_dim)
+    rebuild_prefix_chunk(
+        layer,
+        metadata,
+        payload,
+        rebuilt_key,
+        rebuilt_value,
+        workspace.key_count,
+        chunk_index=0,
+        num_chunks=1,
+        sliding_window=geometry.sliding_window,
+    )
+    torch.cuda.synchronize()
+    key_count = workspace.key_count.cpu().tolist()
+    if (
+        bool(layer.dgkv_request_valid.item())
+        or key_count != [0, rows]
+        or not bool(torch.isnan(rebuilt_value.float()).all())
+    ):
+        raise GPUValidationError(f"too few chunks did not fail closed within the workspace: {key_count}")
+    cases.append({"case": "rebuilt_prefix_too_few_chunks_fault", "passed": True, "key_count": key_count})
     return cases
+
+
+def _invalid_code_reaches_output(
+    torch: Any,
+    config: H100INT4Config,
+    workspace: PrefixWorkspace,
+    *,
+    layer_index: int,
+    length: int,
+    token: int,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Corrupt one committed key at the canvas shape and follow it to the layer output.
+
+    FlashAttention-4 splits the keys at this shape, which is where a NaN key
+    vanished; the value must survive the chunk merges and the final merge
+    with the current canvas.
+    """
+    from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+
+    layer, metadata, payload, query, geometry = _committed_fixture(
+        torch, config, layer_index=layer_index, length=length, queries=CANVAS_TOKENS, rng=rng
+    )
+    block = int(metadata.block_table[0, token // config.block_size].item())
+    offset = token % config.block_size
+    byte = int(payload[0, block, offset, 0, 0].item())
+    payload[0, block, offset, 0, 0] = (byte & 0xF0) | 0x08
+    bound = min(length + CANVAS_TOKENS, config.max_model_len)
+    rebuilt = _rebuilt_prefix(torch, layer, metadata, payload, query, geometry, workspace, bound=bound)
+    if rebuilt is None:
+        raise GPUValidationError(f"layer {layer_index} attended no prefix of {length} keys")
+    current = _to_bf16(torch, _bf16_normal(rng, tuple(query.shape)))
+    current_lse = torch.full(
+        (geometry.num_query_heads, CANVAS_TOKENS), 4.0, dtype=torch.float32, device="cuda"
+    )
+    merged = torch.empty_like(query)
+    merge_attn_states(merged, rebuilt[0], rebuilt[1], current, current_lse)
+    torch.cuda.synchronize()
+    row = {
+        "layer": layer_index,
+        "prefix_tokens": length,
+        "scheduler_bound": bound,
+        "chunks": prefix_chunk_count(bound, geometry.sliding_window),
+        "corrupted_token": token,
+        "request_valid": bool(layer.dgkv_request_valid.item()),
+        "invalid_nibble_codes": int(layer.dgkv_runtime_counters[9].item()),
+        "nonfinite_prefix_outputs": int((~torch.isfinite(rebuilt[0].float())).sum()),
+        "nonfinite_merged_outputs": int((~torch.isfinite(merged.float())).sum()),
+    }
+    if (
+        row["request_valid"]
+        or row["invalid_nibble_codes"] <= 0
+        or not row["nonfinite_prefix_outputs"]
+        or not row["nonfinite_merged_outputs"]
+    ):
+        raise GPUValidationError(f"an invalid code did not reach the attention output: {row}")
+    return row
 
 
 def run_gpu_kernel_validation(config: H100INT4Config) -> dict[str, Any]:

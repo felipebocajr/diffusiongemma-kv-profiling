@@ -199,6 +199,77 @@ def test_chunked_attention_equals_dense_attention_over_the_whole_prefix(
     np.testing.assert_allclose(merged_lse.T, expected_lse, rtol=1e-5, atol=1e-5)
 
 
+def _fa4_split_kv(query: np.ndarray, key: np.ndarray, value: np.ndarray, splits: int, scale: float):
+    """FlashAttention-4 with its keys split ``splits`` ways, as its source reads.
+
+    Each split finalizes a softmax sum that is zero or NaN as LSE -inf
+    (``softmax.py``), its row maximum ignoring NaN like ``fmax``; the combine
+    gives -inf splits no weight and never reads their partial output
+    (``flash_fwd_combine.py``).  One split skips the combine.  Sources and
+    measurements: diagnostics/prefix-fail-closed-20260922T095413Z.
+    """
+    group = query.shape[1] // key.shape[1]
+    parts = []
+    with np.errstate(invalid="ignore"):
+        for keys, values in zip(np.array_split(key, splits), np.array_split(value, splits), strict=True):
+            logits = np.einsum("qhd,khd->qhk", query, np.repeat(keys, group, axis=1)) * scale
+            maximum = np.nanmax(logits, axis=-1)
+            weights = np.exp(logits - maximum[..., None])
+            total = weights.sum(axis=-1)
+            dropped = (total == 0) | np.isnan(total)
+            output = np.einsum("qhk,khd->qhd", weights, np.repeat(values, group, axis=1))
+            output /= np.where(dropped, 1.0, total)[..., None]
+            parts.append((output, np.where(dropped, -np.inf, maximum + np.log(np.where(dropped, 1.0, total)))))
+        if splits == 1:
+            return parts[0]
+        lses = np.stack([lse for _, lse in parts])
+        kept = lses != -np.inf
+        lse_max = np.where(kept.any(axis=0), np.where(kept, lses, -np.inf).max(axis=0), 0.0)
+        weights = np.where(kept, np.exp(lses - lse_max), 0.0)
+        total = weights.sum(axis=0)
+        output = sum(
+            np.where(kept[s][..., None], weights[s][..., None] * parts[s][0], 0.0) for s in range(splits)
+        ) / np.where(total > 0, total, 1.0)[..., None]
+        return output, np.where(total > 0, lse_max + np.log(np.where(total > 0, total, 1.0)), -np.inf)
+
+
+@pytest.mark.parametrize("splits", [1, 4])
+def test_a_poisoned_row_reaches_fa4_output_only_as_a_nan_value(splits: int) -> None:
+    """Why the rebuild writes a failed key as a zero K row and a NaN V row.
+
+    Stage 03 of smoke run h100-fp8-int4-smoke-20260922T020328062992Z caught
+    NaN keys vanishing with their split, leaving a finite, plausible output.
+    """
+    rng = np.random.default_rng(splits)
+    heads, kv_heads, head_dim, keys, queries, poisoned = 4, 2, 8, 12, 3, 5
+    scale = 1.0 / np.sqrt(head_dim)
+    query = rng.normal(size=(queries, heads, head_dim))
+    key = rng.normal(size=(keys, kv_heads, head_dim))
+    value = rng.normal(size=(keys, kv_heads, head_dim))
+    group_zero = slice(0, heads // kv_heads)
+    clean, _ = _fa4_split_kv(query, key, value, 1, scale)
+    np.testing.assert_allclose(_fa4_split_kv(query, key, value, splits, scale)[0], clean, rtol=1e-6)
+
+    nan_key = key.copy()
+    nan_key[poisoned, 0] = np.nan
+    output, lse = _fa4_split_kv(query, nan_key, value, splits, scale)
+    if splits == 1:
+        assert np.isnan(output[:, group_zero]).all() and (lse[:, group_zero] == -np.inf).all()
+    else:
+        # The split holding the NaN key is dropped with its neighbours.
+        assert np.isfinite(output).all() and np.isfinite(lse).all()
+        assert not np.allclose(output[:, group_zero], clean[:, group_zero])
+
+    zero_key, nan_value = key.copy(), value.copy()
+    zero_key[poisoned, 0] = 0.0
+    nan_value[poisoned, 0] = np.nan
+    output, lse = _fa4_split_kv(query, zero_key, nan_value, splits, scale)
+    assert np.isnan(output[:, group_zero]).all() and np.isfinite(lse).all()
+    assert np.isfinite(output[:, heads // kv_heads :]).all()
+    merged, _ = merge_attention_states(output, lse, clean, np.zeros_like(lse))
+    assert np.isnan(merged[:, group_zero]).all()
+
+
 def test_a_zero_bound_attends_to_nothing() -> None:
     metadata = type("Metadata", (), {"prefix_len_cpu": 0, "max_query_len": 5120})
 

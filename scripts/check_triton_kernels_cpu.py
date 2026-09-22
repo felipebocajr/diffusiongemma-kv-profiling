@@ -387,7 +387,11 @@ def run_fault_case(fault: str) -> None:
 
 
 def run_rebuild_fault_case(fault: str) -> None:
-    """The rebuild must fail closed: invalidate, and leave NaN keys to attend."""
+    """The rebuild must fail closed: invalidate, and leave NaN values to attend.
+
+    Poisoned rows keep a zero key: FlashAttention-4 drops a split whose
+    softmax sum is NaN, so only a NaN value reaches its output.
+    """
     layer, metadata, payload, _, head_dim = fault_fixture(fault)
     rows = 32 if fault == "chunks_too_small" else 64
     key_ws = torch.zeros(rows, 2, head_dim, dtype=torch.float16)
@@ -406,7 +410,14 @@ def run_rebuild_fault_case(fault: str) -> None:
     )
     assert not bool(layer.dgkv_request_valid.item()), f"{fault} did not invalidate the request"
     written = int(key_count[1])
-    assert torch.isnan(key_ws[:written].float()).any(), f"{fault} left every rebuilt key finite"
+    assert written <= rows, f"{fault} reported {written} keys for a {rows}-row workspace"
+    assert torch.isnan(value_ws[:written].float()).any(), f"{fault} left every rebuilt value finite"
+    assert torch.isfinite(key_ws[:written].float()).all(), f"{fault} wrote a non-finite key"
+    poisoned = torch.isnan(value_ws[:written].float()).all(dim=-1)
+    if fault in ("misplaced_query", "chunks_too_small"):
+        # A placement fault is found by every program, so every row is poisoned.
+        assert bool(poisoned.all()), f"{fault} left an active row unpoisoned"
+        assert not bool(key_ws[:written].any()), f"{fault} kept a rebuilt key"
     invalid_codes = int(layer.dgkv_runtime_counters[9].item())
     if fault.endswith("_nibble"):
         assert invalid_codes > 0, f"{fault} was not counted as an invalid code"

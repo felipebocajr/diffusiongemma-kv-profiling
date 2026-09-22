@@ -1421,7 +1421,9 @@ def _rebuild_prefix_chunk_kernel(
         tl.store(request_valid_ptr + slot, 0)
     if (row_block == 0) & (kv_head == 0):
         tl.store(key_count_ptr, count * 0)
-        tl.store(key_count_ptr + 1, count)
+        # Too few chunks make ``count`` exceed the workspace; FlashAttention
+        # would read past it, so the invalidated request attends what exists.
+        tl.store(key_count_ptr + 1, tl.minimum(count, workspace_rows))
 
     active = row < count
     logical = begin + row
@@ -1531,22 +1533,19 @@ def _rebuild_prefix_chunk_kernel(
     if tl.max(code_invalid.to(tl.int32), axis=0) > 0:
         tl.atomic_add(runtime_counters_ptr + COUNTER_INVALID_NIBBLE_CODES, 1)
         tl.store(request_valid_ptr + slot, 0)
-    # An invalid request attends to NaN keys, so its output is NaN, as the
-    # packed reader's was; it must never look like a valid result.
+    # An invalid request must never look like a valid result, so its rows
+    # carry NaN -- in V only, with a zero key.  FlashAttention-4 finalizes a
+    # split whose softmax sum is NaN with LSE -inf and its combine drops that
+    # split, so a NaN key silently removes every key beside it; a NaN value
+    # behind a finite key reaches the output through P @ V with any split
+    # count (diagnostics/prefix-fail-closed-20260922T095413Z).  Placement is
+    # this program's own result: another thread's store to ``request_valid``
+    # is not ordered before this load, which only adds faults found earlier.
     request_valid = tl.load(request_valid_ptr + slot).to(tl.int1)
-    poison = (active & ~key_valid) | (active & ~request_valid)
-    poison |= code_invalid
+    poison = active & (~key_valid | code_invalid | ~placement_valid | ~request_valid)
     keep = active & ~poison
-    key_low_out = tl.where(
-        poison[:, None],
-        float("nan"),
-        tl.where(keep[:, None], key_rotated_low.to(tl.float32), 0.0),
-    )
-    key_high_out = tl.where(
-        poison[:, None],
-        float("nan"),
-        tl.where(keep[:, None], key_rotated_high.to(tl.float32), 0.0),
-    )
+    key_low_out = tl.where(keep[:, None], key_rotated_low.to(tl.float32), 0.0)
+    key_high_out = tl.where(keep[:, None], key_rotated_high.to(tl.float32), 0.0)
     value_out = tl.where(
         poison[:, None],
         float("nan"),
@@ -1587,9 +1586,11 @@ def rebuild_prefix_chunk(
 
     Writes every workspace row -- the chunk's rotated K and V, then zeros --
     and ``key_count = [0, rows rebuilt]`` for FlashAttention's
-    ``cu_seqlens_k``.  The chunk range is computed on the GPU from the commit
-    count; ``num_chunks`` comes from ``layout.prefix_chunk_count``.  Returns
-    Triton's compiled-kernel handle, or ``None`` when there is nothing to do.
+    ``cu_seqlens_k``.  A key that fails validation, and every key of an
+    invalidated request, is written as a zero K row and a NaN V row.  The
+    chunk range is computed on the GPU from the commit count; ``num_chunks``
+    comes from ``layout.prefix_chunk_count``.  Returns Triton's
+    compiled-kernel handle, or ``None`` when there is nothing to do.
     """
     if num_chunks <= 0 or metadata.positions.numel() <= 0:
         return None

@@ -443,6 +443,26 @@ def test_backend_reports_the_compiled_rebuild_once_per_head_size() -> None:
     assert "return accumulated, accumulated_lse, handle" in orchestrator
 
 
+def test_rebuild_poisons_values_only_and_decides_placement_itself() -> None:
+    """FA4 drops a split whose softmax sum is NaN, so NaN must travel in V.
+
+    Smoke run h100-fp8-int4-smoke-20260922T020328062992Z failed stage 03 because
+    NaN keys vanished with their split; diagnostics/prefix-fail-closed-20260922T095413Z
+    showed a NaN value behind a finite key reaching the output with any split count.
+    """
+    source = KERNELS.read_text(encoding="utf-8")
+    kernel = source.split("def _rebuild_prefix_chunk_kernel(", maxsplit=1)[1].split("\ndef ", maxsplit=1)[0]
+    body = kernel.split("request_valid = tl.load(request_valid_ptr + slot)", maxsplit=1)[1]
+
+    assert "poison = active & (~key_valid | code_invalid | ~placement_valid | ~request_valid)" in body
+    assert "key_low_out = tl.where(keep[:, None], key_rotated_low.to(tl.float32), 0.0)" in body
+    assert "key_high_out = tl.where(keep[:, None], key_rotated_high.to(tl.float32), 0.0)" in body
+    key_outputs = body.split("value_out = tl.where(", maxsplit=1)[0]
+    assert 'float("nan")' not in key_outputs
+    assert 'float("nan")' in body.split("value_out = tl.where(", maxsplit=1)[1]
+    assert "tl.store(key_count_ptr + 1, tl.minimum(count, workspace_rows))" in kernel
+
+
 def test_aggregate_requires_exactly_the_mechanism_cases_the_gate_emits() -> None:
     """A case the gate adds but the aggregate does not expect fails the run at its end."""
     gate = (ROOT / "src" / "dgkv" / "int4_runtime" / "gpu_validation.py").read_text(encoding="utf-8")
@@ -458,6 +478,8 @@ def test_aggregate_requires_exactly_the_mechanism_cases_the_gate_emits() -> None
         "rebuilt_workspace_rewritten_every_call",
         "fa4_zero_length_chunk",
         "rebuilt_prefix_placement_fault",
+        "rebuilt_prefix_invalid_code_reaches_output",
+        "rebuilt_prefix_too_few_chunks_fault",
     } <= required
 
 

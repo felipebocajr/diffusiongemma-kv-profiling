@@ -4,10 +4,64 @@ Operational state of the experiment. `AGENTS.md` holds the invariants and
 `CLAUDE.md` the commands and architecture; this file holds what is true *right
 now* and what to do next. Update it when the state changes.
 
-Last updated: 2026-09-21. The prefix read is being replaced by a once-per-step
-rebuild attended with FA4; it is implemented and verified offline, and not yet
-built into an image. The last image is `ca2b50ea…` (commit `40e2c7a`), tested
-by smoke run 5.
+Last updated: 2026-09-22. The once-per-step rebuild (image `f3aec573…`) failed
+smoke run 6 at stage 03 on a fail-closed check. The cause is found and fixed
+in the tree (next section); a new image and smoke run are next.
+
+## Smoke run 6 of 2026-09-22: stage 03 caught NaN keys vanishing in FA4
+
+Root `h100-fp8-int4-smoke-20260922T020328062992Z`, image `f3aec573…` (commit
+`86400d8`), pod `icl6dm2v9z3gv4`, 02:03–02:13 UTC. **10 processes passed,
+`03-kernel-validation` failed, and the 19 processes after it were skipped**,
+including every later INT4 stage. The kernel profile did not run.
+
+**Error.** `GPUValidationError: invalid signed nibble left the prefix attention
+finite` (`invalid_nibble_fault`). The rebuild did invalidate the request and
+count the invalid code. Only the NaN output, the second line of defence, was
+missing. No result could have been contaminated:
+`_assert_int4_runtime_contract` fails any request whose `request_valid` is
+false or whose `invalid_nibble_codes` is above zero.
+
+**Diagnosis** (`diagnostics/prefix-fail-closed-20260922T095413Z`, script
+`1cabbec`, same image, 2 minutes of pod time):
+
+- **The rebuild wrote the poison.** Workspace row 16, KV head 0 (the corrupted
+  token) held NaN in both K and V.
+- **FA4 dropped it.**
+  - With its default split count, NaN keys left the output finite at every
+    shape tried: 1 and 256 queries, 17–2048 keys, both geometries.
+  - At 17 keys the LSE became −inf. From 300 keys on, the output and the LSE
+    both stayed finite: the split with the NaN key vanished with every key
+    beside it.
+  - With `num_splits=1` the same input produced NaN.
+  - FA4's own source, copied beside the report, explains it: `softmax.py`
+    finalizes a NaN or zero sum as LSE −inf, and `flash_fwd_combine.py` gives
+    such a split no weight.
+- **NaN values survive.** A NaN value behind a finite (or zero) key made the
+  output NaN at every shape and split count, and after `merge_attn_states`
+  with a current-canvas result.
+- **Placement faults poisoned every row** in 20 of 20 trials per geometry. The
+  cross-thread flag reload is racy in principle only.
+- **Too few chunks** reported `key_count = [0, 3000]` for a 2048-row
+  workspace, so FA4 would have read past it.
+- **No FA4 recompiles.** FA4 compiled once per geometry (8.3 s sliding, 5.1 s
+  global), then never again for other query lengths (1, 16, 256) or
+  `max_seqlen_k`. Priming on the first forward is sufficient.
+
+**Fix.**
+- `_rebuild_prefix_chunk_kernel` writes a poisoned key as a zero K row and a
+  NaN V row.
+- It decides placement faults from the program's own values.
+- It clamps `key_count` to the workspace.
+- Stage 03 now reads the poisoned rows back, follows an invalid code to the
+  merged output at the canvas shape on both geometries, and adds a
+  too-few-chunks case.
+- The Triton interpreter, the sm_90a audit (47/64 registers, no local memory)
+  and `uv run pytest` pass.
+
+**Pod notes.** `runpodctl pod start` was blocked by Claude Code's auto-mode
+classifier until you approved it explicitly. The pod's host had no free GPU at
+22:12–22:14 UTC on 2026-09-21, then started first try at 01:56 and 09:53 UTC.
 
 ## Where the experiment stands
 
@@ -77,7 +131,7 @@ are per layer, in ms:
   chunk, and a misplaced query.
 - `uv run pytest` passes, and the Triton interpreter passes every rebuild case
   and all seven fault cases.
-- The sm_90a audit gives the rebuild 48 registers (sliding) and 64 (global),
+- The sm_90a audit gives the rebuild 47 registers (sliding) and 64 (global),
   with no local memory.
 - AGENTS.md now defines the one allowed dense state: a fixed 8 MiB staging
   workspace, rebuilt every step.

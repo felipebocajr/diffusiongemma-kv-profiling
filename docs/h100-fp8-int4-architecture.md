@@ -68,6 +68,11 @@ scheduler's host-side bound.
   from, including zeros past the chunk, so nothing dense persists across
   chunks, layers, or steps. FA4 reads whole key tiles past the length it is
   given, so a stale or NaN row there would reach the output.
+- **Fails closed in V.** A key that fails validation, and every key of an
+  invalidated request, is rebuilt as a zero K row and a NaN V row. FA4 gives
+  a split whose softmax sum is NaN an LSE of −inf and drops it when combining
+  splits, so a NaN key vanishes with its neighbours; a NaN value reaches the
+  output at any split count (`diagnostics/prefix-fail-closed-20260922T095413Z`).
 - **Once per key.** The packed tiled reader this replaced dequantized and
   rotated each key once per query tile: 64 times per global layer and step,
   36.8 of the 53.2 ms of INT4 kernel time per denoise step

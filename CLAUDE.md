@@ -78,7 +78,9 @@ On a pod, `python3 /opt/dgkv/scripts/bench_packed_reader.py` times both prefix
 reads without loading the model: the timed rebuilt path against the
 materialized reference, and the tiled reader's launch grid. It is a tuning
 diagnostic, not a result. `scripts/bench_prefix_rebuild.py` is the go/no-go
-diagnostic that projected the rebuilt path on the older image.
+diagnostic that projected the rebuilt path on the older image, and
+`scripts/probe_prefix_fail_closed.py` measured why a poisoned row must carry
+its NaN in V: FA4 drops a split whose softmax sum is NaN.
 
 The timed prefix read lives in three places: `rebuild_prefix_chunk` in
 `triton_kernels.py`, the chunk loop in `prefix_attention.py`, and

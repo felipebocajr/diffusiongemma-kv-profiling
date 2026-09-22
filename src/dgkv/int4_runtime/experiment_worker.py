@@ -2935,6 +2935,8 @@ def _aggregate(
         "rebuilt_workspace_rewritten_every_call",
         "fa4_zero_length_chunk",
         "rebuilt_prefix_placement_fault",
+        "rebuilt_prefix_invalid_code_reaches_output",
+        "rebuilt_prefix_too_few_chunks_fault",
     }
     if not isinstance(mechanism_cases, list) or {
         case.get("case") for case in mechanism_cases if isinstance(case, Mapping)
