@@ -95,7 +95,10 @@
 - The 1K/16K/64K/128K memory experiment reserves cache capacity only. It does not construct a long prompt and excludes activations, CUDA workspaces, allocator overhead, and fragmentation.
 - Memory `total_bytes` is the exact logical tensor sum. Record `torch.cuda.memory_allocated()` and its non-negative allocator overhead separately; never require allocator-accounted bytes to equal the logical contract exactly.
 - `dgkv_committed_tokens` is persistent reader metadata and belongs in the INT4 logical-capacity contract.
-- The formal comparison runs eager in both `KV_BF16` and `INT4_CANVAS256`; CUDA Graph measurements, if added, are a separate operational study.
+- The formal comparison runs eager in both `KV_BF16` and `INT4_CANVAS256`; CUDA Graph measurements are a separate operational study, reported beside the formal comparison and never inside `summary.json`.
+  - `scripts/measure_bf16_default_mode.py` measures `KV_BF16` alone with `enforce_eager=False` and every other engine argument unchanged (Inductor, `FULL_AND_PIECEWISE`; each 256-token step replays one full graph), on the PG-19 prompt and every fourth GSM8K and HumanEval example; `scripts/report_bf16_default_mode.py` pairs it with the formal run. Time forwards from the request clock less prefill: under async scheduling nothing guarantees the telemetry's host window covers a graph-replayed step.
+  - Never run an INT4 mode with CUDA graphs. `DGKVInt4MetadataBuilder` declares `UNIFORM_BATCH` graph support, but the prefix read plans its chunk loop on the host from `prefix_len_cpu`, so a captured graph would replay the chunk count it saw at capture.
+  - The same seed does not give the same text twice in one engine: sampler state carries across requests. Only a fresh process's first request reproduces an earlier run's output.
 - `INT4_CANVAS256` must keep committed-prefix state on GPU throughout the timed loop. CPU mirrors/readbacks of commit state, host synchronization in the attention path, dense K/V state beyond the bounded staging workspace above, dense shadows, attention fallback, and denoiser persistent writes make throughput ineligible. The validation mode is never timed, so it may read `dgkv_committed_tokens` back to the host.
 
 ## Final measurement protocol

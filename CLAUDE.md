@@ -99,6 +99,15 @@ python3 /workspace/dgkv-data/diagnostics/profile_kernels.py --script-commit <sha
 uv run python -m dgkv.int4_runtime.kernel_profile <kernel-profile-dir> --markdown out.md
 ```
 
+`KV_BF16` in vLLM's default compile-and-graph mode is an operational study beside
+the formal eager comparison, never part of it. The capture script is copied to the
+pod like the profiler; the report pairs it with the formal run locally:
+
+```bash
+python3 /workspace/dgkv-data/diagnostics/measure_bf16_default_mode.py --script-commit <sha>
+uv run python scripts/report_bf16_default_mode.py <bf16-default-mode-dir> --formal-root <formal-root>
+```
+
 CPU diagnostics that need neither GPU nor model:
 
 ```bash

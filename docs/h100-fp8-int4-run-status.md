@@ -8,6 +8,41 @@ Last updated: 2026-09-22. **The formal `--all` run on image `19345fd1…`
 (commit `a7e5689`) passed all 30 processes.** Its results are the
 experiment's first formal numbers.
 
+## `KV_BF16` in vLLM's default mode, 2026-09-22 (operational study)
+
+`diagnostics/bf16-default-mode-20260922T231008Z`, script commit `48d4c51`,
+image `19345fd1…`, pod `icl6dm2v9z3gv4`, 23:09–23:18 UTC (about 10 min and
+$0.60 of pod time; the pod waited ~55 min for a free GPU first). Not a formal
+result: `KV_BF16` alone, `enforce_eager=False`, every other engine argument
+unchanged. `scripts/report_bf16_default_mode.py` renders `report.md` beside it.
+
+- **Mode.** Inductor compile 31 s, one full CUDA graph (256 tokens) plus two
+  piecewise graphs captured in 14 s; engine start 223 s.
+- **PG-19 forward time.** 16.3 ms end to end (GPU window 15.8 ms), against
+  39.9 ms in the formal eager run and 37.5 ms in this session's eager control:
+  **2.30× faster** same-session (2.44× against the formal run). TPS observed
+  438.8 against 182.1.
+- **Throughput by the report's method** (mean per-request TPF of the two
+  subsets / PG-19 t_fwd): **1,245 TPS** default against 513 eager; the report
+  gives ~1,970 for these two benchmarks. The remaining gap is 1.20× in forward
+  time (GPU step 15.8 ms against the report's 12.63 ms) and 1.19× in TPF.
+- **Quality, every fourth example, paired with the formal run.** GSM8K (330)
+  0.9485 against 0.9636, McNemar p = 0.23, 95% CI [−0.036, +0.003]; HumanEval
+  (41) 0.9024 against 0.9512, 2 eager-only and 0 default-only, p = 0.5. Neither
+  difference is significant; both point down, and the subsets cannot say more.
+  TPF is unchanged (GSM8K 17.90 against 17.71, HumanEval 22.76 against 23.19).
+- **Findings that corrected the plan.**
+  - The host window did not collapse under full graphs: 14.7 ms against a
+    15.8 ms GPU step, so something in the window still waits on the GPU. The
+    request clock (16.3 ms) and CUDA Events agree; the window is shown only
+    beside them.
+  - One engine does not repeat its own text under seed 42: its PG-19 repeats
+    all differ, in both modes. A fresh eager process's first generation
+    reproduced the formal run's token hash `37e1bc…` exactly. Outputs therefore
+    pair by prompt, not by random stream (1 of 330 GSM8K outputs identical).
+  - The eager control ran 5.9% faster than the formal run (37.5 against
+    39.9 ms) on GPU `GPU-278db85e…`; the formal run's GPU UUID was not recorded.
+
 ## Formal run of 2026-09-22: all 30 processes pass
 
 Root `h100-fp8-int4-20260922T154223818859Z`, image `19345fd1…`, pod
@@ -214,6 +249,8 @@ cache memory, 1.52× lower throughput.
 - Two defects surfaced on the way and are fixed. FA4 silently drops NaN keys
   (smoke run 6), and vLLM runs a discarded step after an EOS-truncated canvas
   (smoke run 7). The sections above give both.
+- `KV_BF16` in vLLM's default compile-and-graph mode is 2.30× faster than
+  eager (operational study above); INT4 cannot run with graphs as built.
 - Next: optional host-overhead reduction (see next actions).
 
 ## Prefix read rebuilt once per step (2026-09-21, in tree, no image yet)

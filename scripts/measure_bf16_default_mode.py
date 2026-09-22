@@ -16,8 +16,9 @@ stages:
   showing this session reproduces the formal run's timing.
 
 Telemetry records per-step CUDA Events (``DGKV_V1_TELEMETRY_PROFILE=1``).
-Under full graphs a step's host window only launches work, so a forward's time
-must come from the request clock or those events, never from the host window.
+Under full graphs and async scheduling nothing guarantees a step's host
+window covers the step, so a forward's time comes from the request clock,
+with those events beside it.
 ``scripts/report_bf16_default_mode.py`` does that analysis locally.
 
 It runs on an unchanged image: copy the committed script to the pod and pass

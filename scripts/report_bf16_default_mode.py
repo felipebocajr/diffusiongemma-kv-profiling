@@ -11,9 +11,10 @@ comparison, never part of it.
     uv run python scripts/report_bf16_default_mode.py <diagnostic-dir> \
         --formal-root <formal-artifact-root> [--markdown out.md]
 
-Forward time comes from the request clock, never from the telemetry's host
-window: under full CUDA graphs the host only launches a step, then waits for
-its output outside the window.
+Forward time comes from the request clock, which covers every step in both
+modes.  The telemetry's host window is shown beside it: under async
+scheduling nothing guarantees it covers a graph-replayed step, although in
+the 2026-09-22 measurement it stayed within 7% of the GPU step.
 """
 
 from __future__ import annotations
@@ -368,12 +369,18 @@ def sanity(analysis: dict[str, Any]) -> list[str]:
         verdict = "ok" if abs(drift) <= EAGER_CONTROL_TOLERANCE else "FAIL"
         lines.append(f"{verdict}: eager control forward time {drift:+.1%} from the formal run "
                      f"(tolerance ±{EAGER_CONTROL_TOLERANCE:.0%}).")
+        if analysis["pg19"]["default"] is not None:
+            lines.append(f"info: same-session speedup, eager control over default mode: "
+                         f"{control['t_fwd_e2e'] / analysis['pg19']['default']['t_fwd_e2e']:.2f}×.")
+    full = any("Capturing CUDA graphs (FULL)" in line for line in analysis["engine_log"])
+    lines.append(f"{'ok' if full else 'FAIL'}: the engine log "
+                 f"{'shows' if full else 'does not show'} a full CUDA graph capture.")
     default = analysis["pg19"]["default"]
     if default is not None and "t_fwd_gpu" in default:
-        ratio = default["host_window"] / default["t_fwd_gpu"]
-        verdict = "ok" if ratio < 0.5 else "FAIL"
-        lines.append(f"{verdict}: default-mode host window is {ratio:.2f} of the GPU step "
-                     "(graph replay launches a step in far less time than it runs).")
+        lines.append(f"info: default-mode step is {default['t_fwd_e2e'] / default['t_fwd_gpu']:.2f}× its "
+                     f"GPU window end to end; host window {default['host_window'] / default['t_fwd_gpu']:.2f}×.")
+    lines.append("info: repeats in one engine generate different text under the same seed (sampler "
+                 "state carries across requests), so outputs pair by prompt, not by random stream.")
     for slug, name, _ in BENCHMARKS:
         outliers = analysis["benchmarks"][slug]["outliers"]
         verdict = "ok" if not outliers else "check"
