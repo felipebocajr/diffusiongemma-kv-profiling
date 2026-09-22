@@ -4,9 +4,35 @@ Operational state of the experiment. `AGENTS.md` holds the invariants and
 `CLAUDE.md` the commands and architecture; this file holds what is true *right
 now* and what to do next. Update it when the state changes.
 
-Last updated: 2026-09-22. **Smoke run 8 on image `19345fd1…` (commit
-`a7e5689`) passed all 30 processes**, and its kernel profile met every target.
-The formal `--all` run is next and needs the user's go-ahead.
+Last updated: 2026-09-22. **The formal `--all` run on image `19345fd1…`
+(commit `a7e5689`) passed all 30 processes.** Its results are the
+experiment's first formal numbers.
+
+## Formal run of 2026-09-22: all 30 processes pass
+
+Root `h100-fp8-int4-20260922T154223818859Z`, image `19345fd1…`, pod
+`icl6dm2v9z3gv4`, 15:42–17:04 UTC (80.6 min of run wall time; about 84 min
+and $4.90 of pod time). `SHA256SUMS` verifies locally; `report.md` sits beside
+the root. The pod waited about 2 hours for a free H100 on its host before it
+started; the data lives on network volume `jyo5rzxwu0` (US-GA-2), so nothing
+needed migrating.
+
+- **Memory.** INT4 stores the cache in 3.938× less memory at every capacity
+  (1,024–131,072 tokens); the shortfall from 4× is the scale factors.
+- **Throughput.** `KV_BF16` median 182.1 TPS (178.6–185.7), `INT4_CANVAS256`
+  119.5 (117.5–127.1): **INT4 is 1.52× slower** in this implementation. The
+  cost is host launch overhead, not GPU work (see smoke run 8's profile).
+- **Quality.** No detectable loss:
+  - GSM8K (1,319): `KV_BF16` 0.9553, INT4 0.9583; difference +0.0030,
+    95% CI [−0.0045, +0.0106], McNemar p = 0.54 (10 baseline-only, 14
+    INT4-only).
+  - HumanEval (164): `KV_BF16` 0.9451, INT4 0.9634; difference +0.0183,
+    95% CI [−0.0122, +0.0488], McNemar p = 0.45 (2 baseline-only, 5
+    INT4-only).
+  - 0 INT4 contract violations on either benchmark.
+- **Parity (stage 04).** 111 of 5.21e9 elements past tolerance (rate
+  2.1e-8), worst 1.59× of 4.0, LSE 7.6e-6; RoPE bit-identical.
+- **Forwards per generation.** `KV_BF16` 138; INT4 140, 148, 150.
 
 ## Smoke run 8 of 2026-09-22: all 30 processes pass
 
@@ -172,11 +198,14 @@ false or whose `invalid_nibble_codes` is above zero.
 **Pod notes.** `runpodctl pod start` was blocked by Claude Code's auto-mode
 classifier until you approved it explicitly. The pod's host had no free GPU at
 22:12–22:14 UTC on 2026-09-21, then started first try at 01:56 and 09:53 UTC.
+On 2026-09-22 it had none from about 13:40 to 15:41 UTC (started on the 55th
+two-minute retry); US-GA-2 showed no H100 SXM stock in that window.
 
 ## Where the experiment stands
 
-**Smoke run 8 passed all 30 processes on the rebuilt prefix read, and no
-formal result exists.**
+**The formal run passed all 30 processes on the rebuilt prefix read** (see
+the formal-run section at the top): no detectable quality loss, 3.938× less
+cache memory, 1.52× lower throughput.
 - Image `19345fd1…` (commit `a7e5689`); all gates pass, and `SHA256SUMS`
   verifies locally.
 - INT4 attention kernels fell from 39.4 to 4.75 ms per step, and the INT4
@@ -185,7 +214,7 @@ formal result exists.**
 - Two defects surfaced on the way and are fixed. FA4 silently drops NaN keys
   (smoke run 6), and vLLM runs a discarded step after an EOS-truncated canvas
   (smoke run 7). The sections above give both.
-- Next: the formal `--all`, once the user confirms.
+- Next: optional host-overhead reduction (see next actions).
 
 ## Prefix read rebuilt once per step (2026-09-21, in tree, no image yet)
 
@@ -676,9 +705,8 @@ the manifest only when `config_contract_sha256` is the single differing field.
 2. ~~Run `--all --smoke` and the kernel profile~~: smoke run 8 passed all 30
    processes; INT4 `attention_core` is 4.75 ms per step and the INT4 backend
    makes no host syncs (see above).
-3. Run the formal `--all` on image `19345fd1…` once the user confirms: about
-   80–95 minutes. The pod is `icl6dm2v9z3gv4`. Retrieve the artifacts,
-   verify `SHA256SUMS` locally, and stop the pod as soon as the job ends.
+3. ~~Run the formal `--all`~~: passed all 30 processes in 80.6 min
+   (root `h100-fp8-int4-20260922T154223818859Z`).
 4. Optional, for throughput: cut INT4's host overhead, which is now its main
    cost. For example, attend the prefix and the current canvas in one FA4
    call, as `KV_BF16` does, rather than two calls and a merge.
