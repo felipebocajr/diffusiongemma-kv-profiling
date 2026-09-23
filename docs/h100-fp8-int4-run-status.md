@@ -3,6 +3,8 @@
 Operational state of the experiment. `AGENTS.md` holds the invariants and
 `CLAUDE.md` the commands and architecture; this file holds what is true *right
 now* and what to do next. Update it when the state changes.
+[`throughput-metrics-and-results.md`](throughput-metrics-and-results.md)
+gathers every throughput number, its method, and how it maps to the report.
 
 Last updated: 2026-09-22. **The formal `--all` run on image `19345fd1…`
 (commit `a7e5689`) passed all 30 processes.** Its results are the
