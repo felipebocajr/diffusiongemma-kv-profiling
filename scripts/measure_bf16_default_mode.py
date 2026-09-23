@@ -13,7 +13,10 @@ stages:
 - ``default``: the pinned PG-19 generation, one warmup and three timed
   repeats, then every fourth GSM8K and HumanEval example in the same engine;
 - ``eager``: the formal configuration on the same PG-19 generation, a control
-  showing this session reproduces the formal run's timing.
+  showing this session reproduces the formal run's timing;
+- ``default-control``: vLLM's default mode with its automatic MoE kernel, on
+  the PG-19 generation only, the same-session control when ``--moe-backend``
+  forces another MoE kernel on ``default``.
 
 Telemetry records per-step CUDA Events (``DGKV_V1_TELEMETRY_PROFILE=1``).
 Under full graphs and async scheduling nothing guarantees a step's host
@@ -48,12 +51,13 @@ CONFIG = Path("/opt/dgkv/configs/h100_fp8_int4.yaml")
 MODE = "KV_BF16"
 # The default execution runs first: it is the one that has never run, so a
 # failure there ends the study before the control spends any pod time.
-EXECUTIONS = ("default", "eager")
+EXECUTIONS = ("default", "eager", "default-control")
+DEFAULT_EXECUTIONS = ("default", "eager")
 PG19_WARMUPS = 1
 PG19_REPEATS = 3
 # 25% of each benchmark: every fourth example, spread over the whole split.
 SUBSET_STRIDE = 4
-CHILD_TIMEOUT_SECONDS = {"default": 40 * 60, "eager": 15 * 60}
+CHILD_TIMEOUT_SECONDS = {"default": 40 * 60, "eager": 15 * 60, "default-control": 20 * 60}
 GPU_RELEASE_TIMEOUT_SECONDS = 180
 PROGRESS_INTERVAL = 25
 
@@ -77,17 +81,20 @@ def require_bf16(mode: str) -> None:
         )
 
 
-def default_mode_llm(llm_class: Any) -> Any:
+def default_mode_llm(llm_class: Any, moe_backend: str = "auto") -> Any:
     """Wrap ``vllm.LLM`` so the worker's engine runs in vLLM's default mode.
 
     Every other engine argument stays exactly as the formal configuration
-    builds it; only the eager policy the configuration forces is lifted.
+    builds it; only the eager policy the configuration forces is lifted, and
+    the MoE kernel is forced only when ``moe_backend`` names one.
     """
 
     def build(*args: Any, **kwargs: Any) -> Any:
         if kwargs.get("enforce_eager") is not True:
             raise RuntimeError("expected the formal engine arguments, which force eager")
         kwargs["enforce_eager"] = False
+        if moe_backend != "auto":
+            kwargs["moe_backend"] = moe_backend
         return llm_class(*args, **kwargs)
 
     return build
@@ -245,7 +252,7 @@ def _run_benchmark(
     }
 
 
-def _measure(execution: str, output: Path, script_commit: str) -> dict[str, Any]:
+def _measure(execution: str, output: Path, script_commit: str, moe_backend: str) -> dict[str, Any]:
     sys.path.insert(0, "/opt/dgkv/src")
     output.mkdir(parents=True, exist_ok=True)
     telemetry_path = output / "vllm_telemetry.jsonl"
@@ -262,9 +269,11 @@ def _measure(execution: str, output: Path, script_commit: str) -> dict[str, Any]
     from dgkv.int4_runtime.config import load_h100_int4_config
 
     config = load_h100_int4_config(CONFIG)
-    if execution == "default":
+    if execution != "eager":
         # ``_initialize_engine`` imports ``LLM`` from vllm when it is called.
-        vllm.LLM = default_mode_llm(vllm.LLM)
+        vllm.LLM = default_mode_llm(
+            vllm.LLM, moe_backend if execution == "default" else "auto"
+        )
     started = time.monotonic()
     initialized = worker._initialize_engine(
         config, MODE, output, min_output_tokens=config.min_output_tokens
@@ -285,6 +294,7 @@ def _measure(execution: str, output: Path, script_commit: str) -> dict[str, Any]
         "script_commit": script_commit,
         "script_sha256": _sha256(Path(__file__).resolve()),
         "engine_init_seconds": init_seconds,
+        "moe_backend": moe_backend if execution == "default" else "auto",
         "compilation": compilation,
         "runtime": runtime,
         "telemetry_file": telemetry_path.name,
@@ -364,7 +374,7 @@ def _wait_for_idle_gpu() -> None:
     raise RuntimeError("the GPU still has compute processes after the previous execution")
 
 
-def _run_child(execution: str, output: Path, script_commit: str) -> int | str:
+def _run_child(execution: str, output: Path, script_commit: str, moe_backend: str) -> int | str:
     child_output = output / f"{MODE}-{execution}"
     child_output.mkdir(parents=True, exist_ok=True)
     with (child_output / "child.log").open("w", encoding="utf-8") as log:
@@ -376,6 +386,8 @@ def _run_child(execution: str, output: Path, script_commit: str) -> int | str:
                 script_commit,
                 "--child-execution",
                 execution,
+                "--moe-backend",
+                moe_backend,
                 "--output",
                 str(child_output),
             ],
@@ -399,6 +411,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--script-commit", required=True)
     parser.add_argument("--mode", default=MODE)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--executions", default=",".join(DEFAULT_EXECUTIONS))
+    parser.add_argument(
+        "--moe-backend",
+        default="auto",
+        help="MoE kernel for the default execution; the controls keep vLLM's choice",
+    )
     parser.add_argument("--child-execution", choices=EXECUTIONS, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
@@ -410,7 +428,7 @@ def main(argv: list[str] | None = None) -> int:
         # Leave without interpreter finalization: the live engine otherwise
         # hangs teardown with the GPU still held.
         try:
-            _measure(args.child_execution, args.output, args.script_commit)
+            _measure(args.child_execution, args.output, args.script_commit, args.moe_backend)
         except Exception:
             traceback.print_exc()
             sys.stdout.flush()
@@ -419,6 +437,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.flush()
         os._exit(0)
 
+    executions = [name.strip() for name in args.executions.split(",") if name.strip()]
+    unknown = sorted(set(executions) - set(EXECUTIONS))
+    if unknown:
+        parser.error(f"unsupported executions: {unknown}")
     output = args.output
     if output is None:
         root = os.environ.get("DGKV_PERSISTENT_ROOT")
@@ -438,17 +460,18 @@ def main(argv: list[str] | None = None) -> int:
         "source_commit": os.environ.get("DGKV_SOURCE_COMMIT"),
         "gpu": _gpu_identity(),
         "mode": MODE,
-        "executions": list(EXECUTIONS),
+        "executions": executions,
+        "moe_backend": args.moe_backend,
         "pg19": {"warmups": PG19_WARMUPS, "timed_repeats": PG19_REPEATS},
         "subset_stride": SUBSET_STRIDE,
         "exits": {},
     }
     (output / "run.json").write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
     failed = False
-    for execution in EXECUTIONS:
+    for execution in executions:
         _wait_for_idle_gpu()
         print(f"== {execution} {datetime.now(UTC).isoformat()}", flush=True)
-        returncode = _run_child(execution, output, args.script_commit)
+        returncode = _run_child(execution, output, args.script_commit, args.moe_backend)
         print(f"== {execution} exit={returncode}", flush=True)
         run["exits"][execution] = returncode
         (output / "run.json").write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
