@@ -7,17 +7,18 @@ file only explains what each number means.
 
 ## Which number to cite
 
-| Question | Number | Source |
-|---|---|---|
-| Does INT4 cost quality? | No detectable loss: GSM8K 0.9553 → 0.9583, HumanEval 0.9451 → 0.9634 | Formal run, full sets |
-| How much memory does INT4 save? | 3.938× less KV cache at every capacity | Formal run |
-| How much speed does INT4 cost? | **1.52× slower**: 521 → 358 TPS by the report's method | Formal run, both modes eager |
-| How fast is BF16 as vLLM deploys it? | **1,302 TPS** by the report's method | Operational study, BF16 only |
-| How fast does the report say it is? | 1,456 TPS (7 benchmarks); ~1,974 for GSM8K and HumanEval | Report, Section 6 and Table 4 |
+| Question | Number | How it was measured | Details |
+|---|---|---|---|
+| Does INT4 lose quality? | No detectable loss. GSM8K 0.9553 (BF16) against 0.9583 (INT4), McNemar p = 0.54. HumanEval 0.9451 against 0.9634, p = 0.45. | All 1,319 GSM8K and 164 HumanEval test examples, generated once per cache mode by the formal run of 2026-09-22 | §3.A |
+| How much KV-cache memory does INT4 save? | 3.938× less at every capacity from 1,024 to 131,072 tokens | Exact byte count of the cache tensors each mode allocates (the formal run's memory stages) | §3.A |
+| How much decode speed does INT4 cost? | 1.46× slower: 521 → 358 TPS by the report's method (TPF / t_fwd). Measured directly on the PG-19 prompt, prefill included, it is 1.52× (182.1 → 119.5 tokens per second). | Formal run. Both modes run in eager mode, vLLM's mode with CUDA graphs and torch.compile disabled, so the cache is the only difference. TPF from all GSM8K and HumanEval examples; t_fwd from the 4,096-token PG-19 prompt. | §2, §3.A |
+| How fast is BF16 when vLLM runs it as deployed? | 1,302 TPS by the report's method | BF16 only, with CUDA graphs and torch.compile on (vLLM's default) and vLLM's Triton kernel for the mixture-of-experts layers. TPF from every fourth GSM8K and HumanEval example; t_fwd from the same PG-19 prompt. | §3.C, §3.D |
+| What does the technical report claim? | 1,456 TPS averaged over seven benchmarks; ~1,974 TPS for GSM8K and HumanEval alone | Report, Section 6 (formula and t_fwd = 13.56 ms) and Table 4 (per-benchmark TPF and TPS, no thinking) | §1 |
 
-The BF16-against-INT4 comparison is the formal run's. The BF16-only studies
-explain the distance to the report and are never mixed into that comparison
-(AGENTS.md).
+Only the formal run compares BF16 with INT4. INT4 cannot run with CUDA graphs
+as built, so the 1,302 TPS row is BF16 alone. It measures how much of the
+distance to the report comes from the execution mode, and it is never used as
+INT4's baseline (AGENTS.md).
 
 ## 1. The report's metrics
 
