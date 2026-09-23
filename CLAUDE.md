@@ -108,6 +108,20 @@ python3 /workspace/dgkv-data/diagnostics/measure_bf16_default_mode.py --script-c
 uv run python scripts/report_bf16_default_mode.py <bf16-default-mode-dir> --formal-root <formal-root>
 ```
 
+The research's final result comes from a separate committed script copied to the pod, not from
+the 30-process plan. It runs thinking-mode GSM8K and HumanEval in full, in three configurations,
+behind an INT4 reader-parity gate. It is resumable: a rerun with `--resume <root>` skips finished
+executions and recorded examples. The report renders Table 4 locally:
+
+```bash
+# On the pod, detached. Progress goes to /workspace/dgkv-data/diagnostics/final-run.status:
+SCRIPT_COMMIT=<sha> setsid nohup bash /workspace/dgkv-data/diagnostics/final_run_on_pod.sh \
+  [--resume <root>] >/dev/null 2>&1 </dev/null &
+# Locally, after scripts/fetch_h100_artifacts.sh:
+uv run python scripts/report_final_run.py <final-run-root> --formal-root <formal-root> \
+  --markdown report.md --csv-dir results/
+```
+
 CPU diagnostics that need neither GPU nor model:
 
 ```bash

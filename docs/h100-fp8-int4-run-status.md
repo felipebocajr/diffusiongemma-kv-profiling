@@ -6,9 +6,48 @@ now* and what to do next. Update it when the state changes.
 [`throughput-metrics-and-results.md`](throughput-metrics-and-results.md)
 gathers every throughput number, its method, and how it maps to the report.
 
-Last updated: 2026-09-22. **The formal `--all` run on image `19345fd1…`
-(commit `a7e5689`) passed all 30 processes.** Its results are the
-experiment's first formal numbers.
+Last updated: 2026-09-23. **The final run is prepared and waits for the pod.**
+The formal `--all` run on image `19345fd1…` (commit `a7e5689`) passed all 30
+processes; its memory, numerics and gates stand, and the final run replaces its
+no-think throughput and quality numbers.
+
+## Final run: prepared, not yet run (2026-09-23)
+
+The research's final result. `scripts/run_final_benchmarks.py`, started on the
+pod by `scripts/final_run_on_pod.sh`, runs on the unchanged image `19345fd1…`;
+`scripts/report_final_run.py` renders it locally in the layout of the report's
+Table 4.
+
+- **Protocol.**
+  - Thinking on: `enable_thinking=True` adds `<|think|>` in a system turn.
+  - GSM8K (1,319) and HumanEval (164) run complete, up to 8,192 output
+    tokens, `max_model_len` 9,216.
+  - Three configurations: `KV_BF16` default mode, `KV_BF16` eager, and
+    `INT4_CANVAS256` eager.
+  - All three force vLLM's Triton MoE kernel, so each pair differs in one
+    factor.
+  - t_fwd is timed on the pinned PG-19 prompt (4,096 tokens, no thinking)
+    with 2,048 forced output tokens.
+  - The pinned YAML is untouched: the script applies its departures with
+    `dataclasses.replace` and records them in `run.json`.
+- **Gate.** `INT4_DEQUANT_BF16_VALIDATE` on PG-19 with 5,120 forced output
+  tokens proves reader parity up to the full 9,216-token context. The formal
+  gates stopped at 5,120. No INT4 number stands without the gate.
+- **Answers.**
+  - The answer is the token ids after the last `<channel|>` (101).
+  - vLLM's decoded text drops both channel markers and fuses the thought
+    with the answer.
+  - A thought that never closes counts as no answer.
+- **TPF correction.** Every EOS-terminated request runs exactly one discarded
+  post-EOS denoise step, and `denoising_forwards` counts it.
+  - The report's Σ N_k covers committed canvases only, so the final report
+    takes N_k from each commit step's `step_in_canvas`.
+  - On the 2026-09-23 study's subsets this moves TPF from 18.21 to 19.76
+    (GSM8K) and from 21.97 to 25.84 (HumanEval).
+  - Every earlier TPF in this repository includes the discarded step.
+- **Estimate.** ~3.6 h at $3.49/h, about $12.5, with a $20 ceiling.
+  - Balance on 2026-09-23: $3.32.
+  - Next step: top up, then start pod `icl6dm2v9z3gv4` when the user says so.
 
 ## Triton MoE kernel in `KV_BF16` default mode, 2026-09-23 (operational study)
 
@@ -307,7 +346,7 @@ cache memory, 1.52× lower throughput.
   eager (operational study above); INT4 cannot run with graphs as built.
 - Forcing vLLM's Triton MoE kernel (`moe_backend="triton"`) makes it 1.06×
   faster still: 1,302 TPS by the report's method (study above).
-- Next: optional host-overhead reduction (see next actions).
+- Next: the final run (top section), then the cleanup.
 
 ## Prefix read rebuilt once per step (2026-09-21, in tree, no image yet)
 
@@ -800,7 +839,10 @@ the manifest only when `config_contract_sha256` is the single differing field.
    makes no host syncs (see above).
 3. ~~Run the formal `--all`~~: passed all 30 processes in 80.6 min
    (root `h100-fp8-int4-20260922T154223818859Z`).
-4. Optional, for throughput: cut INT4's host overhead, which is now its main
+4. Run the final benchmarks (top section) once the balance is topped up and
+   the user says to start the pod; then write `docs/final-results.md`, the
+   README, and the cleanup.
+5. Optional, for throughput: cut INT4's host overhead, which is now its main
    cost. For example, attend the prefix and the current canvas in one FA4
    call, as `KV_BF16` does, rather than two calls and a merge.
 

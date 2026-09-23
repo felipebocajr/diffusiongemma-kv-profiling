@@ -99,13 +99,37 @@
   - `scripts/measure_bf16_default_mode.py` measures `KV_BF16` alone with `enforce_eager=False` and every other engine argument unchanged (Inductor, `FULL_AND_PIECEWISE`; each 256-token step replays one full graph), on the PG-19 prompt and every fourth GSM8K and HumanEval example; `scripts/report_bf16_default_mode.py` pairs it with the formal run. `--moe-backend triton` forces vLLM's Triton MoE kernel, 1.06× faster per forward than the automatic `VLLM_CUTLASS` on H100 (2026-09-23); the `default-control` execution times vLLM's own kernel in the same session. Time forwards from the request clock less prefill: under async scheduling nothing guarantees the telemetry's host window covers a graph-replayed step.
   - Never run an INT4 mode with CUDA graphs. `DGKVInt4MetadataBuilder` declares `UNIFORM_BATCH` graph support, but the prefix read plans its chunk loop on the host from `prefix_len_cpu`, so a captured graph would replay the chunk count it saw at capture.
   - The same seed does not give the same text twice in one engine: sampler state carries across requests. Only a fresh process's first request reproduces an earlier run's output.
+- The research's final result is the final run, not the 30-process plan. That plan's formal run remains the validated evidence for memory, numerics, and the INT4 gates up to 5,120 tokens.
+  - `scripts/run_final_benchmarks.py` runs on the unchanged image and edits nothing pinned. Its departures are `dataclasses.replace` overrides, recorded in `run.json`:
+    - thinking on (`enable_thinking=True`);
+    - complete GSM8K and HumanEval, up to 8,192 output tokens, at `max_model_len` = `max_num_batched_tokens` = 9,216;
+    - vLLM's Triton MoE kernel;
+    - t_fwd on the pinned PG-19 prompt (4,096 tokens, no thinking) with 2,048 forced output tokens.
+  - It runs three configurations: `KV_BF16` in default mode, `KV_BF16` eager, and `INT4_CANVAS256` eager.
+  - An `INT4_DEQUANT_BF16_VALIDATE` reader-parity gate at the full 9,216-token context runs first. No INT4 number stands without it.
+  - `scripts/report_final_run.py` renders the run in the layout of the report's Table 4.
+- Thinking output is `<|channel>thought…<channel|>answer`. Both markers (ids 100 and 101) are special tokens, so vLLM's decoded text drops them and fuses the thought with the answer. Score only the ids after the last `<channel|>`. A thought that never closes is no answer.
+- TPF counts committed canvases only.
+  - vLLM's async scheduler runs one denoise step past every canvas that ends at EOS and discards it. `denoising_forwards` includes that step.
+  - So each N_k must come from its commit step's `step_in_canvas`, which only profiled telemetry (`DGKV_V1_TELEMETRY_PROFILE=1`) records.
+  - Counting the discarded step lowered TPF from 19.76 to 18.21 (GSM8K) and from 25.84 to 21.97 (HumanEval) in the 2026-09-23 study. Every TPF before the final run includes it.
+  - PG-19 at a forced length has no such step.
+  - Forward time still divides by every forward that ran.
 - `INT4_CANVAS256` must keep committed-prefix state on GPU throughout the timed loop. CPU mirrors/readbacks of commit state, host synchronization in the attention path, dense K/V state beyond the bounded staging workspace above, dense shadows, attention fallback, and denoiser persistent writes make throughput ineligible. The validation mode is never timed, so it may read `dgkv_committed_tokens` back to the host.
 
 ## Final measurement protocol
 
 - Complete the work in this order: validated H100/FP8 v1-test benchmark; a `KV_BF16` baseline generation that proves the default model runs in this runtime; INT4 numerical validation with complete committed-cache dequantization before attention; an INT4 attention/read implementation that rebuilds K/V from packed INT4 payloads and F16 scales every step through at most the bounded staging workspace; then the final memory, throughput, numerical-error, and quality comparison.
 - Throughput uses excluded F16 and INT4 warmups, followed by `F16, INT4, INT4, F16, F16, INT4` in independent sequential processes on the same Pod. The input prompt is a pinned 4,096-token instruction-framed PG-19 excerpt (`prompts/pg19_instruct_4096_redhat_fp8.json`) requesting a multi-section academic essay to exercise multi-canvas generation. EOS is honored; record finalized token counts and require the same termination contract for both modes rather than silently forcing 1,024 tokens. The *contract* is the sampling configuration — `min_tokens`, `max_tokens`, `ignore_eos`, `stop_token_ids` — and `_validate_main_generation_result` enforces it per result, fatally. Where each mode actually stops is a *result*: quantization changes the logits, so once EOS becomes eligible at `min_output_tokens` the two modes may legitimately terminate differently. `_termination_classes` records the observed kinds per mode and a `*_termination_diverged` flag in `summary.json` instead of aborting; it stays fatal only when a required mode has no termination evidence at all. Aborting on divergence used to discard a complete run at stage 28 over a result the experiment exists to measure.
-- Report observed request throughput separately from derived throughput. Use `TPS_observed = finalized_output_tokens / generation_wall_time`; label `TPF / t_fwd_denoise` as derived TPS, not observed TPS. For report-style TPF, use `finalized_output_tokens / (denoising_forwards + canvases - 1)`.
+- Final results use the report's metrics only. Each is averaged per sample, as Table 4 does:
+  - accuracy;
+  - TPF (Eq. 10) over committed canvases;
+  - TPS = TPF / t_fwd (Eq. 12);
+  - effective DNS (Eq. 9);
+  - forwards and tokens;
+  - E2E time excluding prefill.
+
+  t_fwd is the request clock less prefill, divided by every forward that ran. `TPS_observed` and the telemetry's host-window `t_fwd_denoise` are retired. The formal run's `summary.json` still carries them, but they are never cited.
 - Detailed profiling must be separate from the six timed throughput processes. Add CUDA Events or NVTX only when needed to attribute kernel overhead; keep synchronization outside timed regions.
 - Run exactly one schema-2 CUDA Event profile per mode after formal throughput, followed by the CPU-only `profile-report` stage so its CSVs and plots exist before quality runs. Canonical component times are `kv_attention_total`, `current_rope`, `current_fa4`, `packed_prefix_attention`, `attention_merge`, phase-classified INT4 writer time, and residual `step_other`; NVTX is auxiliary. Schema-1 telemetry remains readable only for archived results.
 - Schema-2 CUDA Events time a step's window, including the GPU idling between eager launches; they cannot say which kernels a step spends its time in. Per-kernel and per-component GPU time comes from the torch-profiler diagnostic: `scripts/profile_kernels.py` captures a trace, and `python3 -m dgkv.int4_runtime.kernel_profile` attributes each kernel to a component through the Python frames open when it launched. It reports kernel-busy time beside the unprofiled step time; never read kernel time as step time, or profiled step times as unprofiled ones.
@@ -145,4 +169,5 @@ uv run pytest
 - If off-pod debugging, local patch development, or an image build/publish cycle is required, proactively warn the user about running GPU costs and request authorization to stop the Pod rather than letting it idle during development.
 - GPU fixes belong in this repository and require a new image. Do not leave manual patches only on a Pod.
 - A diagnostic may run on an unchanged image as a committed script copied to the volume (`/workspace/dgkv-data/diagnostics/`). It records its git commit and sha256 in its output, only reads the image's code, and never changes image code, the pinned config, the inputs manifest, or the 30-process plan. Its output is never a result.
+  - The one exception is the final run: `scripts/run_final_benchmarks.py`, started by `scripts/final_run_on_pod.sh`. It obeys the same rules, and its output is the research's final result.
 - Before terminating a Pod, retrieve every artifact, verify checksums locally, and confirm that the only copy is not on ephemeral storage.
