@@ -8,6 +8,30 @@ Last updated: 2026-09-22. **The formal `--all` run on image `19345fd1…`
 (commit `a7e5689`) passed all 30 processes.** Its results are the
 experiment's first formal numbers.
 
+## Triton MoE kernel in `KV_BF16` default mode, 2026-09-23 (operational study)
+
+`diagnostics/bf16-default-mode-20260923T000821Z`, script commit `850ef73`,
+image `19345fd1…`, pod `icl6dm2v9z3gv4`, 00:07–00:17 UTC (about 10 min and
+$0.60; the pod started on the first try). Local copies of both default-mode
+diagnostics live in `artifacts/h100-fp8-int4/diagnostics/`, each with its
+`report.md`. Not a formal result.
+
+- **Change.** Only `moe_backend="triton"` on top of the default mode. The log
+  confirms `TRITON` in place of vLLM's automatic `VLLM_CUTLASS`, which vLLM picks
+  from a fixed priority order, not from a measurement. vLLM ships a Triton
+  config tuned for this exact MoE (`E=128,N=704,…H100_80GB_HBM3,dtype=fp8_w8a8`).
+- **Same-session control.** Automatic kernel, PG-19 only: 16.35 ms per
+  forward, matching the previous session's 16.33 ms.
+- **Result.** Triton is **1.060× faster** per forward. PG-19: 15.43 ms end to
+  end, 14.89 ms GPU (control 15.70 ms), so 0.81 ms per step comes from the MoE.
+  GSM8K subset 13.76 ms (was 14.54), HumanEval subset 13.59 ms (was 14.09).
+- **Throughput by the report's method:** 1,302 TPS, against 1,245 with the
+  automatic kernel and 513 eager. The remaining gap to the report is 1.14× in
+  forward time (GPU 1.18× its 12.63 ms) and 1.20× in TPF.
+- **Quality, paired with the formal run.** GSM8K 0.9606 against 0.9636
+  (p = 1). HumanEval 0.9024 against 0.9512 (2 eager-only, p = 0.5), the same
+  score the automatic kernel gave.
+
 ## `KV_BF16` in vLLM's default mode, 2026-09-22 (operational study)
 
 `diagnostics/bf16-default-mode-20260922T231008Z`, script commit `48d4c51`,
@@ -279,6 +303,8 @@ cache memory, 1.52× lower throughput.
   (smoke run 7). The sections above give both.
 - `KV_BF16` in vLLM's default compile-and-graph mode is 2.30× faster than
   eager (operational study above); INT4 cannot run with graphs as built.
+- Forcing vLLM's Triton MoE kernel (`moe_backend="triton"`) makes it 1.06×
+  faster still: 1,302 TPS by the report's method (study above).
 - Next: optional host-overhead reduction (see next actions).
 
 ## Prefix read rebuilt once per step (2026-09-21, in tree, no image yet)

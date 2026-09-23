@@ -233,6 +233,9 @@ def analyze(diagnostic: Path, formal_root: Path) -> dict[str, Any]:
             "formal_eager": formal_pg19(formal_root),
             "eager_control": measured_pg19(eager_dir),
             "default": measured_pg19(default_dir),
+            # Present when --moe-backend forced the default execution's MoE
+            # kernel: vLLM's own choice, timed in the same pod session.
+            "default_control": measured_pg19(diagnostic / f"{MODE}-default-control"),
         },
         "benchmarks": benchmarks,
     }
@@ -265,7 +268,8 @@ def render(analysis: dict[str, Any]) -> str:
         f"- Exits: {run['exits']}.",
         f"- Front-end compile settings: mode `{compilation.get('mode')}`, cudagraph mode "
         f"`{compilation.get('cudagraph_mode')}`, capture sizes "
-        f"`{compilation.get('cudagraph_capture_sizes')}`, engine start "
+        f"`{compilation.get('cudagraph_capture_sizes')}`, MoE kernel "
+        f"`{analysis['capture'].get('moe_backend', 'auto')}`, engine start "
         f"{analysis['capture']['engine_init_seconds']:.0f} s.",
         "",
     ]
@@ -283,7 +287,8 @@ def render(analysis: dict[str, Any]) -> str:
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for key, label in (("formal_eager", "Eager, formal run"), ("eager_control", "Eager, this session"),
-                       ("default", "Default mode")):
+                       ("default", "Default mode"),
+                       ("default_control", "Default mode, vLLM's MoE kernel, this session")):
         row = analysis["pg19"][key]
         if row is None:
             out.append(f"| {label} | — | | | | | | | |")
@@ -362,7 +367,9 @@ def sanity(analysis: dict[str, Any]) -> list[str]:
     lines = []
     formal = analysis["pg19"]["formal_eager"]
     control = analysis["pg19"]["eager_control"]
-    if control is None:
+    if control is None and analysis["pg19"].get("default_control") is not None:
+        lines.append("info: no eager control; this session's control is vLLM's own MoE kernel.")
+    elif control is None:
         lines.append("FAIL: no eager control in this session.")
     else:
         drift = control["t_fwd_e2e"] / formal["t_fwd_e2e"] - 1
@@ -372,6 +379,10 @@ def sanity(analysis: dict[str, Any]) -> list[str]:
         if analysis["pg19"]["default"] is not None:
             lines.append(f"info: same-session speedup, eager control over default mode: "
                          f"{control['t_fwd_e2e'] / analysis['pg19']['default']['t_fwd_e2e']:.2f}×.")
+    kernel_control = analysis["pg19"].get("default_control")
+    if kernel_control is not None and analysis["pg19"]["default"] is not None:
+        lines.append(f"info: same-session speedup of the forced MoE kernel over vLLM's choice: "
+                     f"{kernel_control['t_fwd_e2e'] / analysis['pg19']['default']['t_fwd_e2e']:.3f}×.")
     full = any("Capturing CUDA graphs (FULL)" in line for line in analysis["engine_log"])
     lines.append(f"{'ok' if full else 'FAIL'}: the engine log "
                  f"{'shows' if full else 'does not show'} a full CUDA graph capture.")
