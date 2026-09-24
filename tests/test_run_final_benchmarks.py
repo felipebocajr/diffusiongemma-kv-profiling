@@ -743,7 +743,7 @@ def _drive(tmp_path: Path, run: str | None) -> tuple[subprocess.CompletedProcess
     bin_dir = tmp_path / "scripts"
     bin_dir.mkdir()
     shutil.copy(ROOT / "scripts" / "final_run_on_pod.sh", bin_dir / "final_run_on_pod.sh")
-    for name in ("run_final_benchmarks.py", "diagnose_attention_causality.py"):
+    for name in ("run_final_benchmarks.py", "diagnose_attention_causality.py", "profile_kernels.py"):
         (bin_dir / name).write_text(f"import sys\nprint({name!r}, sys.argv[1:])\n", encoding="utf-8")
     volume = tmp_path / "volume"
     (tmp_path / "environ").write_bytes(
@@ -771,6 +771,16 @@ def test_the_driver_runs_the_attention_diagnostic_under_its_own_status(tmp_path:
     assert not (volume / "diagnostics" / "final-run.status").exists()
     (log,) = (volume / "logs").glob("attention-causality-*.log")
     assert log.read_text().startswith("diagnose_attention_causality.py ['--script-commit', 'abc123', '--resume'")
+
+
+def test_the_driver_runs_the_kernel_profile_under_its_own_status(tmp_path: Path) -> None:
+    completed, volume = _drive(tmp_path, "kernel-profile")
+    assert completed.returncode == 0, completed.stderr
+    status = (volume / "diagnostics" / "kernel-profile.status").read_text().splitlines()
+    assert status[0].startswith("started ") and status[-1] == "done"
+    assert not (volume / "diagnostics" / "final-run.status").exists()
+    (log,) = (volume / "logs").glob("kernel-profile-*.log")
+    assert log.read_text().startswith("profile_kernels.py ['--script-commit', 'abc123', '--resume'")
 
 
 def test_the_driver_refuses_an_unknown_run(tmp_path: Path) -> None:

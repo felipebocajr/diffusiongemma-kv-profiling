@@ -10,6 +10,7 @@
 #
 #   final (default)       run_final_benchmarks.py         final-run.status
 #   attention-causality   diagnose_attention_causality.py attention-causality.status
+#   kernel-profile        profile_kernels.py              kernel-profile.status
 #
 # This script never creates, starts, stops, or terminates a Pod.
 #
@@ -23,6 +24,7 @@ RUN="${DGKV_RUN:-final}"
 case "$RUN" in
   final) SCRIPT=run_final_benchmarks.py NAME=final-run ;;
   attention-causality) SCRIPT=diagnose_attention_causality.py NAME=attention-causality ;;
+  kernel-profile) SCRIPT=profile_kernels.py NAME=kernel-profile ;;
   *) SCRIPT="" NAME=final-run ;;
 esac
 # Each NUL-separated entry is exported whole, so no value is ever evaluated.

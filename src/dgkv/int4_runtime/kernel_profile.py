@@ -602,6 +602,8 @@ def analyze_mode(mode_dir: Path) -> dict[str, Any]:
         "mode": capture.get("mode", mode_dir.name),
         "script_commit": capture.get("script_commit"),
         "runtime": capture.get("runtime"),
+        # Captures before 2026-09-24 left the MoE kernel to vLLM.
+        "moe_backend": capture.get("moe_backend", "default"),
         "step_method": method,
         "steps": steps,
         "step_names": step_names,
@@ -657,7 +659,7 @@ def render_markdown(summary: Mapping[str, Any]) -> str:
             f"## {mode}",
             "",
             f"{data['steps']} steps ({data['step_method']}), {data['activities']} GPU activities, "
-            f"script commit `{data.get('script_commit')}`.",
+            f"script commit `{data.get('script_commit')}`, MoE backend `{data.get('moe_backend', 'default')}`.",
             "",
             "| Category | ms/step | Share | Report bar | What it holds |",
             "|---|---:|---:|---|---|",

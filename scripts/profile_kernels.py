@@ -14,7 +14,11 @@ It runs on an unchanged image: copy the committed script to the pod and pass
 its commit, which is recorded beside its sha256.
 
     python3 profile_kernels.py --script-commit <sha> \
-        [--modes KV_BF16,INT4_CANVAS256] [--output DIR]
+        [--modes KV_BF16,INT4_CANVAS256] [--moe-backend triton] [--output DIR]
+
+The MoE kernel defaults to the final run's (``run_final_benchmarks.MOE_BACKEND``),
+so the profile describes the configuration its results come from; ``default``
+keeps vLLM's own choice, as the profiles before 2026-09-24 did.
 """
 
 from __future__ import annotations
@@ -41,6 +45,8 @@ MODES = ("KV_BF16", "INT4_CANVAS256")
 DELAY_ITERATIONS = 3
 MAX_ITERATIONS = 10
 GPU_RELEASE_TIMEOUT_SECONDS = 180
+# The final run's MoE kernel; ``default`` leaves vLLM's choice.
+MOE_BACKEND = "triton"
 
 # Classes whose methods name a component.  Every method defined in the class
 # body is mapped, so CustomOp dispatch frames such as ``forward_cuda`` count.
@@ -173,7 +179,7 @@ def _model_dimensions(config: Any) -> dict[str, Any]:
     }
 
 
-def _profile_one_mode(mode: str, output: Path, script_commit: str) -> dict[str, Any]:
+def _profile_one_mode(mode: str, output: Path, script_commit: str, moe_backend: str) -> dict[str, Any]:
     sys.path.insert(0, "/opt/dgkv/src")
     output.mkdir(parents=True, exist_ok=True)
     telemetry_path = output / "vllm_telemetry.jsonl"
@@ -201,8 +207,11 @@ def _profile_one_mode(mode: str, output: Path, script_commit: str) -> dict[str, 
     import vllm
 
     # ``_initialize_engine`` imports ``LLM`` from vllm when it is called, so
-    # this adds the profiler without changing any image code.
-    vllm.LLM = functools.partial(vllm.LLM, profiler_config=profiler_config)
+    # this adds the profiler and the MoE kernel without changing image code.
+    engine_overrides: dict[str, Any] = {"profiler_config": profiler_config}
+    if moe_backend != "default":
+        engine_overrides["moe_backend"] = moe_backend
+    vllm.LLM = functools.partial(vllm.LLM, **engine_overrides)
     initialized = worker._initialize_engine(
         config, mode, output, min_output_tokens=config.min_output_tokens
     )
@@ -247,6 +256,7 @@ def _profile_one_mode(mode: str, output: Path, script_commit: str) -> dict[str, 
         "script_commit": script_commit,
         "script_sha256": _sha256(Path(__file__).resolve()),
         "runtime": initialized["runtime"],
+        "moe_backend": moe_backend,
         "profiler_config": profiler_config,
         "gpu_state": {"before": gpu_before, "after": gpu_after},
         "reference_generation": generation_summary(reference),
@@ -279,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--script-commit", required=True)
     parser.add_argument("--modes", default=",".join(MODES))
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--moe-backend", default=MOE_BACKEND, help="vLLM's moe_backend, or 'default'")
     parser.add_argument("--child-mode", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
@@ -287,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
         # experiment runs its stages.  Leave without interpreter finalization:
         # the live engine otherwise hangs teardown with the GPU still held.
         try:
-            _profile_one_mode(args.child_mode, args.output, args.script_commit)
+            _profile_one_mode(args.child_mode, args.output, args.script_commit, args.moe_backend)
         except Exception:
             traceback.print_exc()
             sys.stdout.flush()
@@ -320,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.script_commit,
                 "--child-mode",
                 mode,
+                "--moe-backend",
+                args.moe_backend,
                 "--output",
                 str(output / mode),
             ],

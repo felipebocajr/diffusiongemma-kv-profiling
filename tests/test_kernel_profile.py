@@ -256,5 +256,23 @@ def test_capture_script_reuses_the_worker_and_bounds_the_window() -> None:
     assert '"delay_iterations": DELAY_ITERATIONS' in source
     assert '"max_iterations": MAX_ITERATIONS' in source
     assert '"formal_result": False' in source
+    # The MoE kernel is the final run's unless asked otherwise, and is recorded.
+    assert 'MOE_BACKEND = "triton"' in source
+    assert 'engine_overrides["moe_backend"] = moe_backend' in source
+    assert '"moe_backend": moe_backend' in source
+    assert '"--moe-backend",\n                args.moe_backend' in source
     # The script only reads the image's code; it never writes under /opt/dgkv.
     assert "write_text" not in source
+
+
+def test_the_profile_uses_the_final_runs_moe_kernel() -> None:
+    def constant(script: str) -> object:
+        tree = ast.parse((ROOT / "scripts" / script).read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "MOE_BACKEND" for target in node.targets
+            ):
+                return ast.literal_eval(node.value)
+        raise AssertionError(f"{script} defines no MOE_BACKEND")
+
+    assert constant("profile_kernels.py") == constant("run_final_benchmarks.py")

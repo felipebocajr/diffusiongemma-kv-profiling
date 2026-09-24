@@ -94,8 +94,10 @@ trace. The capture script is committed and copied to the pod, not baked into the
 image; the analyzer runs locally on the fetched directory:
 
 ```bash
-# On the pod, with the container environment from /proc/1/environ:
-python3 /workspace/dgkv-data/diagnostics/profile_kernels.py --script-commit <sha>
+# On the pod, detached, with the container environment loaded by the driver.
+# The MoE kernel defaults to the final run's (Triton); --moe-backend default keeps vLLM's:
+SCRIPT_COMMIT=<sha> DGKV_RUN=kernel-profile setsid nohup \
+  bash /workspace/dgkv-data/diagnostics/final_run_on_pod.sh [--output DIR] >/dev/null 2>&1 </dev/null &
 # Locally, after scripts/fetch_h100_artifacts.sh:
 uv run python -m dgkv.int4_runtime.kernel_profile <kernel-profile-dir> --markdown out.md
 ```
