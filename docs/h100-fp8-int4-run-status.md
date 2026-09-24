@@ -815,10 +815,10 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 | | |
 |---|---|
 | Branch | `experiment/h100-fp8-int4` |
-| Source commit | `d03da5d4cd999d30a3d839b42ed0176701adf3c5` (patch 0006, FA4 overlay, FA4 causal gate) |
-| Image digest | `sha256:afd1562a86de1b7058dcc06b183282e052f25980f67fde1e27fed73c31a6873b` (build tag `build-h100-fp8-int4-d03da5d`, published 2026-09-24). Passed the causal gate, failed `int4-validate` on the bool prefix flag; superseded by the next build. |
-| Previous images | `sha256:19345fd1…` (commit `a7e5689`): formal run, the pre-fix final run, and the attention diagnostic; FA4 ignores the causal flag. `sha256:bac44eaa…` (commit `8aa8406`): smoke run 7 failed INT4 quality. `sha256:f3aec573…` (commit `86400d8`): smoke run 6 failed stage 03. `sha256:ca2b50ea…` (commit `40e2c7a`): smoke run 5. |
-| Pod | `icl6dm2v9z3gv4` (US-GA-2, volume `jyo5rzxwu0`), **stopped**, on image `afd1562a…`. `x25x1q0q7hcopv` (US-GA-2, same volume, created 2026-09-24), **stopped**, same image: RunPod stopped it within seconds of each start. `vtmo7ri0dawut2` and `vy2rkv05hlzmre` deleted 2026-09-21. |
+| Source commit | `b52bc3e4aee648b22e3b7e926c7ed751a673ca5d` (int32 prefix flag; the causal gate runs the prefix read first) |
+| Image digest | `sha256:cd33681c37b3d629d70fe48ad6f5069754079322c8ed0d3a25cc64094c98f755` (build tag `build-h100-fp8-int4-b52bc3e`, published 2026-09-24). Not yet run on a pod. |
+| Previous images | `sha256:afd1562a…` (commit `d03da5d`): passed the causal gate, failed `int4-validate` on the bool prefix flag. `sha256:19345fd1…` (commit `a7e5689`): formal run, the pre-fix final run, and the attention diagnostic; FA4 ignores the causal flag. `sha256:bac44eaa…` (commit `8aa8406`): smoke run 7 failed INT4 quality. `sha256:f3aec573…` (commit `86400d8`): smoke run 6 failed stage 03. `sha256:ca2b50ea…` (commit `40e2c7a`): smoke run 5. |
+| Pod | `icl6dm2v9z3gv4` (US-GA-2, volume `jyo5rzxwu0`), **stopped**, on image `cd33681c…`. `x25x1q0q7hcopv` (US-GA-2, same volume, created 2026-09-24), **stopped**, same image: RunPod stopped it within seconds of each start. `vtmo7ri0dawut2` and `vy2rkv05hlzmre` deleted 2026-09-21. |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |
 
 The pod's own host had no free GPU for about eight minutes on 2026-09-19;
