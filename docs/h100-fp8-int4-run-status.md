@@ -784,10 +784,10 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 | | |
 |---|---|
 | Branch | `experiment/h100-fp8-int4` |
-| Source commit | `a7e56899572ed0fed50aa4270c7915fb79705530` (rebuilt prefix read, poison in V, post-EOS step) |
-| Image digest | `sha256:19345fd1c8d9cd4ac675212e683a432acadc6cfb0be4b423fb776ce727e118ce` (build tag `build-h100-fp8-int4-a7e5689`) |
-| Previous images | `sha256:bac44eaa…` (commit `8aa8406`), smoke run 7 failed INT4 quality; `sha256:f3aec573…` (commit `86400d8`), smoke run 6 failed stage 03; `sha256:ca2b50ea…` (commit `40e2c7a`), smoke run 5 |
-| Pod | `icl6dm2v9z3gv4` (US-GA-2, volume `jyo5rzxwu0`), **stopped**; `vtmo7ri0dawut2` and `vy2rkv05hlzmre` deleted 2026-09-21 |
+| Source commit | `d03da5d4cd999d30a3d839b42ed0176701adf3c5` (patch 0006, FA4 overlay, FA4 causal gate) |
+| Image digest | `sha256:afd1562a86de1b7058dcc06b183282e052f25980f67fde1e27fed73c31a6873b` (build tag `build-h100-fp8-int4-d03da5d`, published 2026-09-24; the no-GPU validation confirmed every fix in the installed sources). Not yet run on a pod. |
+| Previous images | `sha256:19345fd1…` (commit `a7e5689`): formal run, the pre-fix final run, and the attention diagnostic; FA4 ignores the causal flag. `sha256:bac44eaa…` (commit `8aa8406`): smoke run 7 failed INT4 quality. `sha256:f3aec573…` (commit `86400d8`): smoke run 6 failed stage 03. `sha256:ca2b50ea…` (commit `40e2c7a`): smoke run 5. |
+| Pod | `icl6dm2v9z3gv4` (US-GA-2, volume `jyo5rzxwu0`), **stopped**, still on image `19345fd1…`. `x25x1q0q7hcopv` (US-GA-2, same volume, created 2026-09-24), **stopped**: RunPod stopped it within seconds of each start. `vtmo7ri0dawut2` and `vy2rkv05hlzmre` deleted 2026-09-21. |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |
 
 The pod's own host had no free GPU for about eight minutes on 2026-09-19;
