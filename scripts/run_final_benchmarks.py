@@ -516,16 +516,19 @@ def _run_benchmark(
     attempt: int,
     guard: Counter[str],
 ) -> dict[str, Any]:
-    """Generate and score every example of one benchmark not yet recorded."""
+    """Generate and score every prepared example of one benchmark not yet recorded.
+
+    The final run prepares every example; a diagnostic may prepare a subset.
+    """
     benchmark = prepared["benchmark"]
-    expected = prepared["expected"]
     by_index = prepared["rows"]
+    selected = sorted(by_index)
     path = directory / f"{benchmark}.jsonl"
     previous = read_jsonl(path)
     done = {int(record["index"]) for record in previous}
-    pending = [index for index in range(expected) if index not in done]
+    pending = [index for index in selected if index not in done]
     violations = sum(1 for record in previous if record.get("int4_contract_violation"))
-    limit = worker._int4_violation_limit(expected)
+    limit = worker._int4_violation_limit(len(selected))
     tokenizer = initialized["tokenizer"]
     tally: Counter[str] = Counter()
     started = time.monotonic()
@@ -603,14 +606,14 @@ def _run_benchmark(
         if position % PROGRESS_INTERVAL == 0 or position == len(pending) or now - last_print >= HEARTBEAT_SECONDS:
             last_print = now
             print(
-                f"[{benchmark}] {len(done) + position}/{expected} correct={tally['correct']}/{position} "
+                f"[{benchmark}] {len(done) + position}/{len(selected)} correct={tally['correct']}/{position} "
                 f"closed={tally['closed']} unterminated={tally['unterminated']} absent={tally['absent']} "
                 f"limit={tally['max_output_tokens']} mean_tokens={tally['tokens'] / position:.0f} "
                 f"last_e2e={_e2e_seconds(telemetry):.2f}s elapsed={now - started:.0f}s",
                 flush=True,
             )
     return {
-        "examples": expected,
+        "examples": len(selected),
         "generated_this_attempt": len(pending),
         "lock_sha256": prepared["lock_sha256"],
         "longest_prompt_tokens": prepared["longest_prompt_tokens"],
@@ -824,8 +827,14 @@ def _wait_for_idle_gpu() -> None:
     raise FinalRunError("the GPU still has compute processes after the previous execution")
 
 
-def _run_child(execution: Execution, root: Path, script_commit: str, attempt: int) -> int | str:
-    """Run one execution in a fresh process; kill it if it hangs or goes silent."""
+def _run_child(
+    execution: Execution, root: Path, script_commit: str, attempt: int, *, script: Path | None = None
+) -> int | str:
+    """Run one execution in a fresh process; kill it if it hangs or goes silent.
+
+    The child is this script unless ``script`` names another that takes the
+    same child arguments, as the attention diagnostic does.
+    """
     directory = root / execution.name
     directory.mkdir(parents=True, exist_ok=True)
     log_path = directory / f"child_attempt_{attempt:02d}.log"
@@ -833,7 +842,7 @@ def _run_child(execution: Execution, root: Path, script_commit: str, attempt: in
         child = subprocess.Popen(
             [
                 sys.executable,
-                str(Path(__file__).resolve()),
+                str(script or Path(__file__).resolve()),
                 "--script-commit",
                 script_commit,
                 "--child-execution",

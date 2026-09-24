@@ -113,8 +113,12 @@
   - vLLM's async scheduler runs one denoise step past every canvas that ends at EOS and discards it. `denoising_forwards` includes that step.
   - So each N_k must come from its commit step's `step_in_canvas`, which only profiled telemetry (`DGKV_V1_TELEMETRY_PROFILE=1`) records.
   - Counting the discarded step lowered TPF from 19.76 to 18.21 (GSM8K) and from 25.84 to 21.97 (HumanEval) in the 2026-09-23 study. Every TPF before the final run includes it.
-  - PG-19 at a forced length has no such step.
+  - A generation stopped by the token limit runs one such step too; the final run's PG-19 showed one per generation. (Earlier text here said forced-length PG-19 had none; that was wrong.)
   - Forward time still divides by every forward that ran.
+- The pinned vLLM's FA4 path ignores the per-request causal flag: it passes the flag as `dynamic_causal` and calls the kernel with `causal=False`, which never reads it (fixed upstream by vllm#46659 with flash-attention#154, merged 2026-06-29, one day after the pin). Prompt prefill and every canvas commit therefore run bidirectionally in the full-attention layers.
+  - Both cache paths share it: the INT4 backend calls FA4 the same way. The `KV_BF16` vs `INT4_CANVAS256` comparison stays internally consistent.
+  - It is the leading suspect for the final run's denoising steps: about 2.5 times the report's with thinking, at the same accuracy. Until `scripts/diagnose_attention_causality.py` answers, qualify every absolute TPF, TPS, or DNS compared with the report.
+  - Any fix changes both cache paths together, needs a new image, and invalidates the published digest.
 - `INT4_CANVAS256` must keep committed-prefix state on GPU throughout the timed loop. CPU mirrors/readbacks of commit state, host synchronization in the attention path, dense K/V state beyond the bounded staging workspace above, dense shadows, attention fallback, and denoiser persistent writes make throughput ineligible. The validation mode is never timed, so it may read `dgkv_committed_tokens` back to the host.
 
 ## Final measurement protocol
@@ -170,4 +174,5 @@ uv run pytest
 - GPU fixes belong in this repository and require a new image. Do not leave manual patches only on a Pod.
 - A diagnostic may run on an unchanged image as a committed script copied to the volume (`/workspace/dgkv-data/diagnostics/`). It records its git commit and sha256 in its output, only reads the image's code, and never changes image code, the pinned config, the inputs manifest, or the 30-process plan. Its output is never a result.
   - The one exception is the final run: `scripts/run_final_benchmarks.py`, started by `scripts/final_run_on_pod.sh`. It obeys the same rules, and its output is the research's final result.
+  - `scripts/diagnose_attention_causality.py` (the same driver with `DGKV_RUN=attention-causality`) reruns the final run's `bf16-eager` on `TRITON_ATTN`, which applies the causal flag, over every fourth GSM8K example and every second HumanEval task. `scripts/report_attention_diagnostic.py` pairs it with the FA4 control. The worker's `KV_BF16` gate requires `FLASH_ATTN`, so the diagnostic admits `TRITON_ATTN` only while the engine starts. It records the backend vLLM resolved and stops unless that is `TRITON_ATTN`.
 - Before terminating a Pod, retrieve every artifact, verify checksums locally, and confirm that the only copy is not on ephemeral storage.

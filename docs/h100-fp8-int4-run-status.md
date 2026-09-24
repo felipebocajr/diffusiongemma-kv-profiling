@@ -6,12 +6,69 @@ now* and what to do next. Update it when the state changes.
 [`throughput-metrics-and-results.md`](throughput-metrics-and-results.md)
 gathers every throughput number, its method, and how it maps to the report.
 
-Last updated: 2026-09-23. **The final run is prepared and waits for the pod.**
-The formal `--all` run on image `19345fd1…` (commit `a7e5689`) passed all 30
-processes; its memory, numerics and gates stand, and the final run replaces its
-no-think throughput and quality numbers.
+Last updated: 2026-09-24. **The final run is complete. An attention diagnostic
+is prepared and waits for the pod.** The formal `--all` run on image `19345fd1…`
+(commit `a7e5689`) passed all 30 processes. Its memory, numerics, and gates
+stand; the final run replaces its no-think throughput and quality numbers.
 
-## Final run: prepared, not yet run (2026-09-23)
+## Why thinking-mode TPF is half the report's: investigation (2026-09-24)
+
+The final run's TPF is ~10 in all three configurations; Table 4's Think column
+has ~23. Forward time matches the vLLM blog's own H100 benchmark, 14.94 ms
+implied against our 14.91 ms. The whole gap is therefore denoising steps.
+
+**The gap.** With thinking, effective DNS is 23.4 on GSM8K against the
+report's 9.1, and 24.6 on HumanEval against 9.4. Without thinking it is 11.5
+against 7.5, and 9.6 against 8.0. Paired on the same questions, the first full
+canvas, which conditions on the prompt alone, takes 12.1 steps without
+thinking and 24.8 with it.
+
+**Ruled out**, from sources and data:
+- **Sampler parameters.** The report's Algorithm 1 has N 48, b 0.1, e_stop
+  0.005, and τ 0.8→0.4, as ours does.
+- **Prompt format.** Google's current template and RedHat's render the thinking
+  prompt identically, as Appendix D.3 describes.
+- **Checkpoint.** Google's weights are unchanged since the 2026-06-10 release.
+- **Metric definitions.** Eqs. 7–10 are ours.
+- **Softcap.** 30, in fp32, on both sides.
+- **The sampler logic in vLLM.** Its one deviation is the missing stability
+  window, fixed upstream in `b136cc2`, and it stops canvases earlier, not later.
+- **The long-context sliding-window mismatch** (vllm#49202). It bounds at 4–9%
+  of TPF.
+- **The CUDA-graph causal-flag bug** (vllm#51994). Eager DNS equals graphs DNS.
+
+**Leading suspect.** The pinned vLLM's FA4 path ignores the per-request causal
+flag (vllm#46659, merged 2026-06-29, one day after our pin). Prompt prefill and
+canvas commits run bidirectionally in the five full-attention layers. The PR's
+GSM8K check lost only 0.7 pp: 0.937 against 0.944. Nobody measured steps.
+Both cache paths share it, so the INT4-vs-BF16 comparison stands.
+
+**Open alternative.** The FP8 checkpoint's numerics. Noise measurably
+lengthens convergence: INT4 KV adds 3–7% DNS.
+
+**Prepared test.** `scripts/diagnose_attention_causality.py` reruns
+`bf16-eager` on `TRITON_ATTN`, which applies the flag, over 330 GSM8K and 82
+HumanEval examples. It takes about 30–45 min of pod time. The report pairs it
+with the final run.
+- If DNS falls toward ~9–12, the flag is the cause. A backported fix to both
+  cache paths, with a new image and reruns, would recover the report's TPF.
+- If DNS stays ~23, FP8 is next. That test needs Google's BF16 weights.
+
+## Final run: complete (2026-09-23)
+
+Artifacts: `artifacts/h100-fp8-int4/final/final-run-20260923T131239Z/`. The
+fetch verified `SHA256SUMS` locally.
+
+- **Results.** `KV_BF16` default mode, `KV_BF16` eager, `INT4_CANVAS256`:
+  - GSM8K: 95.7%, 95.4%, 95.7%.
+  - HumanEval: 97.6%, 97.0%, 97.0%.
+  - t_fwd: 14.9, 38.0, 55.7 ms.
+  - TPS: 685, 272, 175.
+- **INT4 against BF16 eager.** Accuracy +0.3 pp on GSM8K (p = 0.64) and 0.0 pp
+  on HumanEval. A forward takes 1.46× longer, and memory is 3.94× smaller.
+- **Still to write:** `docs/final-results.md`, the README, and the cleanup.
+
+The protocol as prepared:
 
 The research's final result. `scripts/run_final_benchmarks.py`, started on the
 pod by `scripts/final_run_on_pod.sh`, runs on the unchanged image `19345fd1…`;
@@ -45,9 +102,8 @@ Table 4.
   - On the 2026-09-23 study's subsets this moves TPF from 18.21 to 19.76
     (GSM8K) and from 21.97 to 25.84 (HumanEval).
   - Every earlier TPF in this repository includes the discarded step.
-- **Estimate.** ~3.6 h at $3.49/h, about $12.5, with a $20 ceiling.
-  - Balance on 2026-09-23: $3.32.
-  - Next step: top up, then start pod `icl6dm2v9z3gv4` when the user says so.
+- **Run.** Pod `icl6dm2v9z3gv4`, 13:11–19:16 UTC with one balance stop and a
+  `--resume`: about 6 h, roughly $21.
 
 ## Triton MoE kernel in `KV_BF16` default mode, 2026-09-23 (operational study)
 

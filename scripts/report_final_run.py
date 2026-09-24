@@ -378,8 +378,12 @@ def sanity(analysis: dict[str, Any]) -> list[str]:
         pg19 = execution["pg19"]
         if pg19["spread"] > T_FWD_SPREAD_WARNING:
             notes.append(f"WARN {label}: t_fwd varies {pg19['spread']:.1%} across its PG-19 repeats")
-        if pg19["discarded_steps"]:
-            notes.append(f"WARN {label}: PG-19 ran {pg19['discarded_steps']} discarded steps")
+        # A generation stopped by the token limit also runs one step past its
+        # last canvas; more than one per generation is not vLLM's lookahead.
+        if pg19["discarded_steps"] > pg19["runs"]:
+            notes.append(
+                f"WARN {label}: PG-19 ran {pg19['discarded_steps']} discarded steps in {pg19['runs']} generations"
+            )
         for slug, name_, _ in BENCHMARKS:
             summary = execution["benchmarks"][slug]
             lost = summary["unterminated"] + summary["at_token_limit"]

@@ -368,6 +368,34 @@ def test_a_resumed_benchmark_generates_only_what_is_missing(tmp_path: Path) -> N
     assert sorted(r["index"] for r in final.read_jsonl(tmp_path / "gsm8k.jsonl")) == [0, 1, 2]
 
 
+def test_a_benchmark_prepared_for_a_subset_generates_and_resumes_only_within_it(tmp_path: Path) -> None:
+    base = dataclasses.replace(BASE, gsm8k_expected_examples=6)
+    config = final.output_config(final.final_config(base), min_tokens=0, max_tokens=final.QUALITY_MAX_TOKENS)
+    worker = _worker(6, 0)
+    prepared = final.prepare_benchmark("gsm8k", worker=worker, base=base, tokenizer=_Tokenizer())
+    every_second = {
+        **prepared,
+        "rows": {i: prepared["rows"][i] for i in (0, 2, 4)},
+        "prompts": {i: prepared["prompts"][i] for i in (0, 2, 4)},
+    }
+    (tmp_path / "gsm8k.jsonl").write_text(json.dumps({"index": 2}) + "\n", encoding="utf-8")
+    llm = _LLM(tmp_path / "t.jsonl", [[100, 7, 101, 500]])
+    summary = final._run_benchmark(
+        every_second,
+        worker=worker,
+        base=base,
+        quality_config=config,
+        mode=CACHE_MODE_BF16,
+        initialized={"llm": llm, "tokenizer": _Tokenizer(), "sampling": "quality-sampling"},
+        tail=final.TelemetryTail(llm.telemetry_path),
+        directory=tmp_path,
+        attempt=1,
+        guard=Counter(),
+    )
+    assert summary["examples"] == 3 and summary["generated_this_attempt"] == 2 and llm.calls == 2
+    assert [r["index"] for r in final.read_jsonl(tmp_path / "gsm8k.jsonl")] == [2, 0, 4]
+
+
 def test_no_thought_channel_in_the_first_answers_aborts(tmp_path: Path) -> None:
     llm = _LLM(tmp_path / "t.jsonl", [[500, 106]])
     with pytest.raises(final.FinalRunError, match="thought channel"):
@@ -482,6 +510,25 @@ def test_int4_never_runs_before_the_gate_has_passed(tmp_path: Path) -> None:
     assert "gate has not passed" in exits["int4-eager"]
 
 
+def test_a_child_can_be_another_script_taking_the_child_arguments(tmp_path: Path) -> None:
+    script = tmp_path / "other.py"
+    script.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "root = Path(sys.argv[sys.argv.index('--resume') + 1])\n"
+        "(root / 'argv.json').write_text(json.dumps(sys.argv[1:]))\n"
+        "print('child ran')\n",
+        encoding="utf-8",
+    )
+    root = _new_root(tmp_path)
+    execution = final.BY_NAME["bf16-eager"]
+    assert final._run_child(execution, root, "abc", 3, script=script) == 0
+    assert json.loads((root / "argv.json").read_text()) == [
+        "--script-commit", "abc", "--child-execution", "bf16-eager", "--attempt", "3", "--resume", str(root),
+    ]
+    assert (root / "bf16-eager" / "child_attempt_03.log").read_text() == "child ran\n"
+
+
 def test_main_refuses_unknown_executions_and_a_resume_without_a_run(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         final.main(["--script-commit", "abc", "--executions", "bogus", "--output", str(tmp_path / "x")])
@@ -535,6 +582,50 @@ def test_the_driver_exports_the_container_environment_without_evaluating_it(tmp_
         "PYTHONPATH": "/opt/dgkv/src",
     }
     assert not (tmp_path / "pwned").exists() and not (tmp_path / "pwned2").exists()
+
+
+def _drive(tmp_path: Path, run: str | None) -> tuple[subprocess.CompletedProcess, Path]:
+    bin_dir = tmp_path / "scripts"
+    bin_dir.mkdir()
+    shutil.copy(ROOT / "scripts" / "final_run_on_pod.sh", bin_dir / "final_run_on_pod.sh")
+    for name in ("run_final_benchmarks.py", "diagnose_attention_causality.py"):
+        (bin_dir / name).write_text(f"import sys\nprint({name!r}, sys.argv[1:])\n", encoding="utf-8")
+    volume = tmp_path / "volume"
+    (tmp_path / "environ").write_bytes(
+        f"DGKV_PERSISTENT_ROOT={volume}\0PATH={os.path.dirname(sys.executable)}:{os.environ['PATH']}\0".encode()
+    )
+    env = {"HOME": str(tmp_path), "SCRIPT_COMMIT": "abc123", "DGKV_ENV_SOURCE": str(tmp_path / "environ")}
+    if run is not None:
+        env["DGKV_RUN"] = run
+    completed = subprocess.run(
+        [shutil.which("bash"), str(bin_dir / "final_run_on_pod.sh"), "--resume", "/x"],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return completed, volume
+
+
+def test_the_driver_runs_the_attention_diagnostic_under_its_own_status(tmp_path: Path) -> None:
+    completed, volume = _drive(tmp_path, "attention-causality")
+    assert completed.returncode == 0, completed.stderr
+    status = (volume / "diagnostics" / "attention-causality.status").read_text().splitlines()
+    assert status[0].startswith("started ") and status[-1] == "done"
+    assert not (volume / "diagnostics" / "final-run.status").exists()
+    (log,) = (volume / "logs").glob("attention-causality-*.log")
+    assert log.read_text().startswith("diagnose_attention_causality.py ['--script-commit', 'abc123', '--resume'")
+
+
+def test_the_driver_refuses_an_unknown_run(tmp_path: Path) -> None:
+    completed, volume = _drive(tmp_path, "../../bin/sh")
+    assert completed.returncode == 2
+    assert (volume / "diagnostics" / "final-run.status").read_text().splitlines() == [
+        "error: unknown DGKV_RUN ../../bin/sh",
+        "done",
+    ]
+    assert not list((volume / "logs").glob("*.log"))
 
 
 def test_the_driver_without_a_commit_leaves_an_error_status(tmp_path: Path) -> None:

@@ -122,6 +122,22 @@ uv run python scripts/report_final_run.py <final-run-root> --formal-root <formal
   --markdown report.md --csv-dir results/
 ```
 
+The pinned vLLM's FA4 path ignores the per-request causal flag (upstream fix vllm#46659), so
+prefill and canvas commits run bidirectionally in the full-attention layers. The attention
+diagnostic reruns the final run's `bf16-eager` on Triton attention, which applies the flag, over
+every fourth GSM8K example and every second HumanEval task. It is copied to the pod beside
+`run_final_benchmarks.py`, whose code it reuses, and started by the same driver. The report
+pairs it with the final run's FA4 control:
+
+```bash
+# On the pod. Progress goes to /workspace/dgkv-data/diagnostics/attention-causality.status:
+SCRIPT_COMMIT=<sha> DGKV_RUN=attention-causality setsid nohup \
+  bash /workspace/dgkv-data/diagnostics/final_run_on_pod.sh [--resume <root>] >/dev/null 2>&1 </dev/null &
+# Locally:
+uv run python scripts/report_attention_diagnostic.py <attention-causality-root> \
+  --final-root <final-run-root> [--study-root <bf16-default-mode-root>] --markdown out.md
+```
+
 CPU diagnostics that need neither GPU nor model:
 
 ```bash

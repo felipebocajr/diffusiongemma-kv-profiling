@@ -76,22 +76,25 @@ def test_requests_without_steps_or_with_inconsistent_commits_are_refused() -> No
         report.request_metrics({**record, "causal_encoder_forwards": 2})
 
 
-def _pg19(attempt: int, repeat: int, wall: float, tokens: int = 2048) -> dict[str, Any]:
+def _pg19(attempt: int, repeat: int, wall: float, tokens: int = 2048, discarded: int = 0) -> dict[str, Any]:
     canvases = tokens // 256
     return {
         "attempt": attempt,
         "repeat": repeat,
         "warmup": repeat == 0,
         "finalized_output_tokens": tokens,
-        "telemetry": _telemetry(f"{repeat}", [30] * canvases, [256] * canvases, wall=wall, prefill=0.2),
+        "telemetry": _telemetry(
+            f"{repeat}", [30] * canvases, [256] * canvases, discarded=discarded, wall=wall, prefill=0.2
+        ),
     }
 
 
-def _pg19_attempt(attempt: int, t_fwd: float) -> list[dict[str, Any]]:
+def _pg19_attempt(attempt: int, t_fwd: float, discarded: int = 0) -> list[dict[str, Any]]:
     forwards = 30 * 8 + 8
     # The warmup is slower and must not count.
-    return [_pg19(attempt, 0, 0.2 + 3 * t_fwd * forwards)] + [
-        _pg19(attempt, repeat, 0.2 + t_fwd * forwards * (1 + 0.001 * repeat)) for repeat in range(1, 6)
+    return [_pg19(attempt, 0, 0.2 + 3 * t_fwd * forwards, discarded=discarded)] + [
+        _pg19(attempt, repeat, 0.2 + t_fwd * forwards * (1 + 0.001 * repeat), discarded=discarded)
+        for repeat in range(1, 6)
     ]
 
 
@@ -253,6 +256,19 @@ def test_int4_violations_add_contract_valid_statistics(tmp_path: Path) -> None:
     summary = analysis["executions"]["int4-eager"]["benchmarks"]["gsm8k"]
     assert summary["violations"] == 1 and summary["valid_accuracy"] == 1.0
     assert analysis["pairs"][0]["contract_valid"]["examples"] == 2
+
+
+def test_one_lookahead_step_per_pg19_generation_is_expected_and_more_is_flagged(tmp_path: Path) -> None:
+    # The final run showed it: a generation stopped by the token limit also
+    # runs one discarded step past its last canvas.
+    root = _build(tmp_path)
+    _write_jsonl(root / "bf16-eager" / "pg19.jsonl", _pg19_attempt(1, 0.038, discarded=1))
+    analysis = report.analyze(root, expected=SIZES)
+    assert analysis["executions"]["bf16-eager"]["pg19"]["discarded_steps"] == 5
+    assert not [note for note in report.sanity(analysis) if "PG-19 ran" in note]
+    _write_jsonl(root / "bf16-eager" / "pg19.jsonl", _pg19_attempt(1, 0.038, discarded=2))
+    notes = report.sanity(report.analyze(root, expected=SIZES))
+    assert any("PG-19 ran 10 discarded steps in 5 generations" in note for note in notes)
 
 
 def test_unfinished_answers_are_flagged(tmp_path: Path) -> None:
