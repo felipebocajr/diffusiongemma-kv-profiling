@@ -1,4 +1,4 @@
-"""Exercise packaging and transport across different pod/local directories."""
+"""Exercise ``fetch_from_pod.sh`` across different pod/local directories."""
 
 import hashlib
 import os
@@ -20,15 +20,14 @@ def test_archive_can_be_retrieved_and_verified(tmp_path, use_rsync):
     (output / "SHA256SUMS").write_text(
         f"{hashlib.sha256(payload).hexdigest()}  result.txt\n"
     )
-    environment = {**os.environ, "DGKV_RUN_ID": "transfer-test"}
-    subprocess.run(
-        ["bash", str(root / "scripts/package_results.sh"), str(output)],
-        env=environment,
-        check=True,
-    )
-    archive = next((output.parent / "artifacts").glob("*.tar.*"))
-    if archive.suffix == ".sha256":
-        archive = Path(str(archive).removesuffix(".sha256"))
+    environment = dict(os.environ)
+    # The archive and checksum ``package_h100_fp8_int4_artifact.sh`` leaves on the pod.
+    archive_dir = output.parent / "artifacts"
+    archive_dir.mkdir()
+    archive = archive_dir / "diffusiongemma-kv-profiling-transfer-test.tar.gz"
+    subprocess.run(["tar", "-C", str(output.parent), "-czf", str(archive), "outputs"], check=True)
+    checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+    Path(f"{archive}.sha256").write_text(f"{checksum}  {archive.name}\n")
     # A transport double copies actual bytes but requires scp's real port flag.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

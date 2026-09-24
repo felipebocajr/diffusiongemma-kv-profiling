@@ -3,19 +3,62 @@
 Operational state of the experiment. `AGENTS.md` holds the invariants and
 `CLAUDE.md` the commands and architecture; this file holds what is true *right
 now* and what to do next. Update it when the state changes.
-[`throughput-metrics-and-results.md`](throughput-metrics-and-results.md)
-gathers every throughput number, its method, and how it maps to the report.
+[`final-results.md`](final-results.md) holds the research's results; this file
+holds how they came about.
 
-Last updated: 2026-09-24. **The attention diagnostic confirmed the cause of
-the TPF gap: the pinned FA4 path ignored DiffusionGemma's per-request causal
-flag. The fix is implemented in the tree: patch `0006`, the FA4 overlay, and the
-FA4 causal gate. The first fixed image (`afd1562a…`) passed the causal gate on
-the H100 but failed `int4-validate` at engine warmup: the INT4 prefix read still
-passed a bool flag. The flag is int32 in the tree and the gate now runs the
-prefix read first; a new image and the rerun come next.** The
-formal `--all` run on image `19345fd1…` (commit `a7e5689`) passed all 30
-processes; its memory, numerics, and INT4 gates stand. Every TPF, TPS, and DNS
-measured before the fix, formal and final, is not the model's.
+Last updated: 2026-09-24. **The experiment is complete.** The fixed final run
+`final-run-20260924T161316Z` (image `cd33681c…`, commit `b52bc3e`) passed both
+gates and reproduces the technical report's TPF and DNS. It is the result, in
+[`final-results.md`](final-results.md). The formal `--all` run on image
+`19345fd1…` (commit `a7e5689`) still stands for memory, numerics, and the INT4
+gates. Every TPF, TPS, and DNS measured before the causal-flag fix, formal and
+final, is not the model's.
+
+Superseded local artifacts were moved on 2026-09-24 to
+`../diffusiongemma-kv-profiling-results-backup/2026-09-24_repo-closeout/`, with
+their original paths. These are the smoke runs, the 2026-09-16..19 failed
+attempts, the raw pod exports, the volume snapshot, and the first fixed-image
+attempt. Paths below that point into `artifacts/h100-fp8-int4/smoke/`,
+`failed-early-runs/`, `archive/`, or `final/final-run-20260924T150427Z/` now
+resolve there.
+
+## Final run, fixed: complete and accepted (2026-09-24)
+
+Root `final-run-20260924T161316Z`, image `cd33681c…`, scripts `b52bc3e`. Pod
+`icl6dm2v9z3gv4`, started 14:40 and stopped 17:31 São Paulo time (about 2 h 51 min, US$ 9.87 of balance),
+with `SHA256SUMS` verified. The kernel profile ran on the same pod afterwards, from
+script `298ba59`, in `diagnostics/kernel-profile-20260924T161316Z`.
+
+- **Gates.**
+  - `attention-gate`: 28/28 cases, worst 0.16× tolerance, prefix flag
+    `torch.int32`.
+  - `int4-validate`: 29,430 prefix comparisons over 30 layers, worst 1.77×
+    tolerance.
+  - Step guard: 10.5, 11.7, and 11.3 steps per full canvas.
+- **Results.**
+
+  | | GSM8K | HumanEval |
+  |---|---|---|
+  | Accuracy (`KV_BF16` default / eager / `INT4_CANVAS256`) | 96.8 / 97.0 / 96.4% | 97.6 / 98.2 / 95.7% |
+  | TPF (same order) | 23.14 / 23.16 / 22.53 | 24.77 / 25.04 / 23.91 |
+  | DNS (same order) | 9.72 / 9.70 / 10.00 | 9.27 / 9.18 / 9.70 |
+
+  - t_fwd: 14.97 / 37.74 / 55.40 ms.
+  - Report, Think: GSM8K TPF 23.2, DNS 9.1; HumanEval TPF 23.0, DNS 9.4.
+- **Acceptance.**
+  - Against the Triton diagnostic on the same examples, DNS is +0.49 on GSM8K and
+    +0.59 on HumanEval, inside the +1.5 bound.
+  - Default mode and eager agree within 0.2%.
+  - INT4 against BF16 eager is not significant: −0.7 pp (p = 0.11) on GSM8K and
+    −2.4 pp (p = 0.29) on HumanEval.
+- **Kernel profile, eager, Triton MoE.**
+  - Kernel ms per step: `KV_BF16` 15.80, INT4 18.31.
+  - The whole difference is attention: 2.29 against 4.76 ms.
+  - Unprofiled steps take 36.70 and 56.36 ms, so the GPU idles 57% and 68% of the
+    time.
+- **Pod note.** The first start of each new image pulled for about 6–15 min. On
+  one host, the first start then failed every `container create` ("exit status
+  1") until the pod was stopped; the next start on the same host worked.
 
 ## First fixed image on the H100: `int4-validate` failed at warmup (2026-09-24)
 
@@ -816,7 +859,7 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 |---|---|
 | Branch | `experiment/h100-fp8-int4` |
 | Source commit | `b52bc3e4aee648b22e3b7e926c7ed751a673ca5d` (int32 prefix flag; the causal gate runs the prefix read first) |
-| Image digest | `sha256:cd33681c37b3d629d70fe48ad6f5069754079322c8ed0d3a25cc64094c98f755` (build tag `build-h100-fp8-int4-b52bc3e`, published 2026-09-24). Not yet run on a pod. |
+| Image digest | `sha256:cd33681c37b3d629d70fe48ad6f5069754079322c8ed0d3a25cc64094c98f755` (build tag `build-h100-fp8-int4-b52bc3e`, published 2026-09-24). Ran the fixed final run. |
 | Previous images | `sha256:afd1562a…` (commit `d03da5d`): passed the causal gate, failed `int4-validate` on the bool prefix flag. `sha256:19345fd1…` (commit `a7e5689`): formal run, the pre-fix final run, and the attention diagnostic; FA4 ignores the causal flag. `sha256:bac44eaa…` (commit `8aa8406`): smoke run 7 failed INT4 quality. `sha256:f3aec573…` (commit `86400d8`): smoke run 6 failed stage 03. `sha256:ca2b50ea…` (commit `40e2c7a`): smoke run 5. |
 | Pod | `icl6dm2v9z3gv4` (US-GA-2, volume `jyo5rzxwu0`), **stopped**, on image `cd33681c…`. `x25x1q0q7hcopv` (US-GA-2, same volume, created 2026-09-24), **stopped**, same image: RunPod stopped it within seconds of each start. `vtmo7ri0dawut2` and `vy2rkv05hlzmre` deleted 2026-09-21. |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |

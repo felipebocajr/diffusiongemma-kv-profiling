@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "diffusiongemma-kv-profiling"
 version = "0.1.0"
-description = "Reproducible persistent-KV profiling for DiffusionGemma GGUF"
+description = "Persistent INT4 KV-cache quantization for DiffusionGemma in vLLM on one H100"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = { text = "Apache-2.0" }
@@ -24,20 +24,11 @@ dev = [
   "pytest-cov==6.0.0",
   "ruff==0.9.7",
 ]
-notebook = [
-  "ipykernel==6.29.5",
-  "jupyterlab==4.3.5",
-  "nbclient==0.10.2",
-  "nbformat==5.10.4",
-]
 h100 = [
   "datasets==3.3.2",
   "hatchling==1.27.0",
   "pyarrow==19.0.1",
 ]
-
-[project.scripts]
-dgkv = "dgkv.cli:main"
 
 [project.entry-points."vllm.general_plugins"]
 dgkv_int4 = "dgkv.int4_runtime.vllm_plugin:register"

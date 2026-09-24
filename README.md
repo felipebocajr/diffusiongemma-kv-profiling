@@ -1,289 +1,129 @@
-# DiffusionGemma H100/FP8 persistent KV-cache experiment
+# Persistent INT4 KV cache for DiffusionGemma on one H100
 
-The main experiment is migrating to one H100, a pinned FP8 DiffusionGemma checkpoint, vLLM, FlashAttention-4, and GPU sampling. It will compare `KV_BF16`, the model's native bfloat16 KV cache, against the project-specific `INT4_CANVAS256` format for the persistent causal encoder cache. The A100/Q8_0/llama.cpp implementation remains in place as a preliminary result while the new H100 path is validated.
+This repository asks whether a discrete diffusion language model's persistent
+(committed) KV cache can be stored in 4 bits, grouped by the model's own
+256-token generation canvas. It measures what that saves in memory and costs in
+quality and speed.
 
-## H100 INT4 implementation
+The model is DiffusionGemma 26B-A4B, running on vLLM 0.24.0 with FlashAttention-4
+on one NVIDIA H100. The weights are FP8 and the activations native bfloat16. Two
+caches are compared:
+- **`KV_BF16`:** vLLM's native bfloat16 cache;
+- **`INT4_CANVAS256`:** this project's canvas-aligned, pre-RoPE, symmetric INT4
+  cache.
 
-Phase 2 now includes the CPU numerical oracle, Triton group writer, complete
-committed-cache F16 validation reader, packed INT4 attention reader, FA4
-current-token branch, stable log-sum-exp merge, vLLM plugin registration, GPU
-metadata lifecycle, EOS-bounded causal writes, and post-request mechanism
-counters. The pinned configuration is
-[`configs/h100_fp8_int4.yaml`](configs/h100_fp8_int4.yaml), and the tensor
-placement plus the write/read/RunPod flowcharts are in
-[`docs/h100-fp8-int4-architecture.md`](docs/h100-fp8-int4-architecture.md).
+**Results: [`docs/final-results.md`](docs/final-results.md).**
 
-The complete runner uses independent processes for all memory, warmup,
-throughput, profiling, and quality executions. The main PG-19 request uses
-`min_tokens=512` while keeping EOS valid through the 1,024-token maximum;
-GSM8K and HumanEval retain natural EOS with `min_tokens=0`. A CPU-only
-`profile-report` process writes the diagnostic CSVs and plots immediately after
-the one profile per mode, before quality begins. It does not authorize throughput
-claims until the H100 kernel, numerical, direct-parity, mechanism, provenance,
-and artifact-integrity gates have produced passing artifacts. Before any H100
-allocation, prepare the pinned FP8 snapshot and GSM8K lock on the mounted volume
-using a separately authorized CPU staging checkout. The H100 experiment image
-cannot run this download command:
+## Results
 
-```bash
-DGKV_INPUT_STAGING_AUTHORIZED=1 \
-  ./scripts/stage_h100_fp8_int4_inputs.sh \
-    --config ./configs/h100_fp8_int4.yaml \
-    --persistent-root /workspace/dgkv-data
-```
+Thinking-mode GSM8K (1,319) and HumanEval (164), complete, pass@1; run of
+2026-09-24.
 
-The H100 run is offline-only. The formal comparison forces
-`enforce_eager=True` in `KV_BF16`, `INT4_DEQUANT_BF16_VALIDATE`, and
-`INT4_CANVAS256`; CUDA Graph replay belongs to a separate operational study.
-After publishing the commit-addressed image and explicitly starting the
-authorized Pod, create a fresh artifact root with:
+| Configuration | GSM8K | HumanEval | TPF (GSM8K) | DNS (GSM8K) | t_fwd | KV memory at 128K tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| `KV_BF16`, vLLM default mode (CUDA graphs) | 96.8% | 97.6% | 23.14 | 9.72 | 14.97 ms | 29.53 GB |
+| `KV_BF16`, eager | 97.0% | 98.2% | 23.16 | 9.70 | 37.74 ms | 29.53 GB |
+| `INT4_CANVAS256`, eager | 96.4% | 95.7% | 22.53 | 10.00 | 55.40 ms | 7.50 GB |
+| Technical report, Think | 96.3% | 94.5% | 23.2 | 9.1 | 13.56 ms | — |
 
-```bash
-export DGKV_PERSISTENT_ROOT=/workspace/dgkv-data
-export HF_HOME=/workspace/dgkv-data/hf
-export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'
-export DGKV_SOURCE_COMMIT='<full 40-character commit>'
-/opt/dgkv/scripts/run_h100_fp8_int4_experiment.sh --all
-```
+- **Memory:** INT4 uses 3.94× less KV-cache memory.
+- **Quality:** the paired accuracy change is not significant (GSM8K −0.7 pp,
+  p = 0.11; HumanEval −2.4 pp, p = 0.29).
+- **Speed:** an eager INT4 forward takes 1.47× as long as an eager BF16 one. Most of
+  the gap is host launch overhead: GPU kernel time differs by only 1.16×.
+- **INT4 under CUDA graphs** is not measured yet.
 
-If a process fails, resume only a schema-v2 artifact root created by the same
-image digest, source commit, config hash, and process plan:
-`/opt/dgkv/scripts/run_h100_fp8_int4_experiment.sh --resume <artifact-root>`.
-The historical pre-fix root must not be reused for the final comparison. Neither
-command creates, starts, stops, or terminates a Pod.
+**The causal-flag defect.** Reproducing the report's tokens per forward (TPF) and
+denoising steps (DNS) required fixing the pinned vLLM. Its FlashAttention-4 path
+ignored DiffusionGemma's per-request causal flag, so every prefill and canvas
+commit attended bidirectionally. Patch `0006` and a FlashAttention-4 overlay fix
+it, backed by a kernel-level gate. [`docs/final-results.md`](docs/final-results.md)
+tells the story.
 
-Worker output is mirrored to the SSH console and appended to the persistent
-`process.log`. Every failed attempt also writes an immutable, hash-bound
-`processes/<process-id>/failures/attempt_<NN>.json` with its phase, return code
-or signal, classified cause, decisive message, and a bounded credential-redacted
-log tail. Inspect all failed or interrupted stages without rerunning the model:
+## Documents
 
-```bash
-python3 -m dgkv.int4_runtime.failure_inspection \
-  --artifact-root /workspace/dgkv-data/artifacts/h100-fp8-int4-<run>
-```
+| Document | What it holds |
+|---|---|
+| [`docs/final-results.md`](docs/final-results.md) | The final results, their protocol, validity checks, and limitations |
+| [`docs/h100-fp8-int4-architecture.md`](docs/h100-fp8-int4-architecture.md) | The INT4 cache format, tensor placement, and the write and read paths |
+| [`docs/h100-fp8-int4-run-status.md`](docs/h100-fp8-int4-run-status.md) | Every run and diagnostic, in order, with the defects found and fixed |
+| [`AGENTS.md`](AGENTS.md) | Scientific, runtime, and infrastructure invariants |
+| [`CLAUDE.md`](CLAUDE.md) | Commands and the architecture that spans several files |
 
-One timestamped `/workspace/dgkv-data/artifacts/h100-fp8-int4-*` directory
-contains the run manifest and resumable state, every independent process
-log/result and failed-attempt report, `inputs_manifest.json`, the final
-`throughput.csv`, `memory.csv`,
-`profile.csv`, `profile_steps.csv`, `profile_components.csv`,
-`profile_summary.csv`, profile plots, `numerical_error.csv`, `quality_changed.jsonl`,
-`quality_mechanism_summary.json`, `summary.json`, and `SHA256SUMS`. The
-numerical table
-reports K/V reconstruction error, complete-cache F16 materialization error,
-packed-attention output error, and log-sum-exp error for every required layer
-and token length.
+## How it works
 
-After the final integrity state exists, package the exact H100 artifact on the
-mounted volume and retrieve it with local archive-and-content verification:
+- **Where the runtime lives.** The INT4 cache is a vLLM attention backend: see
+  `src/dgkv/int4_runtime/`, in particular `vllm_backend.py`, `triton_kernels.py`,
+  and `prefix_attention.py`. The rest lives in six ordered patches to vLLM `ee0da84`
+  (`patches/vllm/`) and one FlashAttention-4 overlay (`patches/flash-attention/`),
+  all applied when the image is built.
+- **Writes.** Only causal passes (the prompt prefill and each canvas commit) write
+  the persistent cache. Their normalized K is quantized before RoPE, in groups of at
+  most 256 tokens, with F16 per-channel scales.
+- **Reads.** Every denoising step rebuilds the committed prefix once, from packed
+  INT4 into a fixed 8 MiB BF16 workspace. FlashAttention-4 attends it, and the
+  result is merged with the current canvas by log-sum-exp.
+- **Numerical oracle.** `reference.py` and `quantization.py` are CPU NumPy
+  references, which the Triton kernels are checked against on CPU and on the H100.
+
+## Reproduce
+
+Local checks need no GPU:
 
 ```bash
-/opt/dgkv/scripts/package_h100_fp8_int4_artifact.sh <artifact-root>
-./scripts/fetch_h100_fp8_int4_artifact.sh HOST PORT SSH_KEY \
-  /workspace/dgkv-data/artifacts/archives/h100-fp8-int4-<run>.tar.zst
-```
-
-These commands only package and transfer an already completed artifact; they do
-not manage the Pod lifecycle. The packager falls back to .tar.gz if zstd is
-unavailable; pass the filename it prints to the retrieval command.
-
-## V1-test benchmark
-
-The **v1-test benchmark** is an intermediate H100/FP8 validation, not the complete/final F16-versus-INT4 benchmark. It uses a token-ID-locked PG-19 `test` prompt with 4,096 input tokens, generates at most 1,024 tokens with EOS honored, and runs one excluded warmup plus three measurements.
-
-- model: `RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic` at the pinned revision in [`configs/h100_fp8_v1_test.yaml`](configs/h100_fp8_v1_test.yaml);
-- runtime: pinned vLLM `0.24.0`, V2 model runner, H100 (`sm_90`), verified FA4, GPU sampling, and a versioned vLLM telemetry overlay;
-- metrics: `TPS_observed`, `TPF`, `t_fwd_denoise`, derived `TPS_report_style`, and decode-effective throughput; the artifact records actual causal encoder forwards separately;
-- reproducibility: the PG-19 source revision, document index/offset, text/tokenizer hashes, 4,096 token IDs, model/runtime revisions, raw telemetry, and checksums.
-
-`TPS_report_style = TPF / t_fwd_denoise` follows the report's derived-metric convention, while `TPS_observed` remains end-to-end request throughput. The v1-test result must not be presented as a direct reproduction of the report's 1,456 TPS headline, which combines a seven-benchmark TPF aggregate with a PG-19 forward-time microbenchmark. [DiffusionGemma technical report](https://arxiv.org/html/2608.00146v1)
-
-The image build is manual through **Publish H100 FP8 INT4 experiment image**.
-It validates the locked source and a local candidate image before publishing a
-digest. The candidate and the published digest both run the non-GPU release
-audit, which verifies the embedded vLLM commit and executes the installed
-metadata-free profiler forward against the DGKV backend. The explicit runner
-repeats it before input/model loading and persists the latest report under
-`artifacts/release-audits`; stage `01-preflight` binds the same audit into the
-experiment result before loading the F16 engine. The image starts SSH plus an
-idle foreground process and never launches inference.
-After a fresh live H100/price/image check and explicit authorization, run it inside
-the authorized environment:
-
-```bash
-export DGKV_IMAGE_REFERENCE='ghcr.io/felipebocajr/diffusiongemma-kv-profiling@sha256:...'
-export DGKV_SOURCE_COMMIT='<full 40-character commit>'
-export DGKV_PERSISTENT_ROOT=/workspace/dgkv-data
-
-/opt/dgkv/scripts/run_h100_fp8_int4_experiment.sh --all
-```
-
-The canonical runner executes preflight, a KV_BF16 baseline generation, kernel/numerical gates, 8 capacity memory processes,
-warmups, 6 timed throughput processes with the 4,096-token instruct prompt, CUDA-event profiling,
-and GSM8K + HumanEval quality benchmarks.
-
-### Retired v1-test pipeline
-
-The standalone v1-test benchmark runner (`scripts/run_h100_fp8_v1_test.sh`, `docker/h100-fp8-v1-test.Dockerfile`)
-and the unprompted raw PG-19 prompt (`prompts/pg19_test_4096_redhat_fp8.json`) have been retired.
-Its validated historical baseline results remain preserved in `artifacts/h100-fp8-v1-test-benchmark/`,
-and all active evaluation now runs exclusively through the Phase 2 H100 INT4 experiment orchestrator.
-
-## Preliminary A100/Q8_0 implementation
-
-The original profiler compares `STANDARD_F16` against `INT4_CANVAS256` for the **persistent causal encoder KV cache** of [`unsloth/diffusiongemma-26B-A4B-it-GGUF`](https://huggingface.co/unsloth/diffusiongemma-26B-A4B-it-GGUF), using its pinned `Q8_0` GGUF weights. It is retained for provenance, not as the control for the H100 experiment.
-
-Repository preparation and image publication happen before any GPU allocation. Nothing here creates or starts a Pod, downloads the model automatically, changes cloud storage, or sends results elsewhere. Native execution requires an explicit command; notebooks additionally require `DGKV_RUN_NATIVE=1`.
-
-## INT4 cache contract
-
-`INT4_CANVAS256` stores normalized K before RoPE and V directly. Values use symmetric signed INT4 in `[-7, 7]`, packed two per byte, with separate F16 per-channel K and V scales. Prompt groups are contiguous chunks of at most 256 tokens; each finalized canvas is one separate 256-token group. Explicit metadata stores group ID, start offset, valid length, K scale index, V scale index, the token-to-group mapping, and original token positions.
-
-Committed groups are immutable. The active denoiser canvas remains graph-local and is never written into the persistent cache. The preliminary ggml implementation reads the authoritative device-resident packed bytes and scales, gathers scales through the explicit token-to-group map, and applies RoPE to K using the persisted original token positions before attention; it is retained as an A100/Q8_0 result and is not the H100 throughput implementation. Timed runs retain no F32 cache mirror. The native boundary rejects group sizes other than 256, and no `--group-size` option exists.
-
-## What is measured
-
-The native instrumented runner captures only the K and V tensors that are committed to DiffusionGemma's causal encoder cache:
-
-- immediately after causal prefill of the fixed prompt;
-- immediately after causal append of each completely finalized 256-token canvas.
-
-It never exports the transient denoiser K/V used during Entropy-Bound refinement. A capture is rejected unless it is marked as a causal-prefill append, batch 0, KV head 0, and F16 cache storage.
-
-The five non-cumulative cache slices are `prompt`, `canvas_1`, `canvas_2`, `canvas_3`, and `remaining_canvases` (canvas 4). The fixed prompt, seed 42, four 256-token canvases, Flash Attention, the official 48 maximum refinement steps, and model SHA-256 are pinned in [`configs/profile.yaml`](configs/profile.yaml).
-
-The two inspected layers are:
-
-| Layer | Zero-based index | Attention | KV head 0 channels |
-| --- | ---: | --- | ---: |
-| DiffusionGemma - Layer 15 | 14 | Sliding | 256 |
-| DiffusionGemma - Layer 30 | 29 | Full | 512 |
-
-For each slice, the analysis produces one horizontal four-panel 3D surface figure. It uses `matplotlib.plot_surface`, absolute K/V values, all channels, `coolwarm`, original token positions, and at most 256 uniformly sampled positions. `rstride=1` and `cstride=1` explicitly disable Matplotlib's automatic surface downsampling; no values are normalized, smoothed, clipped, or range-limited.
-
-Per-slice CSVs report median, p99, p99.9, maximum absolute value, rank, and top-5%-outlier membership for every channel, layer, and K/V tensor. An adjacent-slice transition report makes changes in the top-5% channel sets directly inspectable.
-
-The new memory experiment reserves actual `INT4_CANVAS256` cache capacity at 1K, 16K, 64K, and 128K tokens. It does not use a 128K prompt or benchmark. `ggml_nbytes` measures packed payload, K scales, V scales, explicit read-path metadata, and their exact KV total; the report also records weights and total model state. The comparison reuses the archived F16 result in [`references/memory_runtime_f16_20260827.json`](references/memory_runtime_f16_20260827.json), pinned by SHA-256 `bf55c0a5002ef5205aa586079b798c567b483977267ccc04ad17bd6185859e6b`. Activations, F16 quantization staging, CUDA workspaces, fragmentation, and allocator overhead remain outside the accounting boundary.
-
-## Repository layout
-
-```text
-configs/       pinned model, experiment, and future-pod configuration
-patches/       pinned vLLM overlays for H100 plus the legacy DiffusionGemma llama.cpp fork
-native/         two versioned C++ runners injected into the fork during the image build
-src/dgkv/      validation, analysis, plotting, checksums, and CLI
-notebooks/     original profiling/memory notebooks plus the INT4 comparison notebook
-references/    checksum-pinned F16 memory baseline from the previous experiment
-scripts/       explicit pod setup, build, download, run, package, retrieval
-docker/        optional private-GHCR image entrypoint
-outputs/       generated figures, CSVs, raw captures, hashes (git-ignored)
-```
-
-## Notebooks
-
-The final execution is exposed through three notebooks for visual progress while all scientific logic stays in the versioned CLI package:
-
-- [`notebooks/01_kv_cache_profiling.ipynb`](notebooks/01_kv_cache_profiling.ipynb) runs or renders the persistent-KV experiment.
-- [`notebooks/02_memory_composition.ipynb`](notebooks/02_memory_composition.ipynb) runs or renders the memory experiment.
-- [`notebooks/03_int4_canvas256_experiment.ipynb`](notebooks/03_int4_canvas256_experiment.ipynb) runs the fixed F16/INT4 protocol and renders its reports.
-
-By default the notebooks only render existing artifacts. Set `DGKV_RUN_NATIVE=1` manually after the native binaries and model are present to launch an experiment. The image does not set this variable for you.
-
-## Legacy A100/Q8_0 RunPod notes
-
-This section is retained only for the preliminary A100/Q8_0 implementation. It is not a valid
-deployment recipe, template or GPU choice for the H100/FP8 v1-test above.
-
-Use a single A100 80GB PCIe pod and preserve `/workspace` long enough to retrieve the artifacts. The Q8_0 model is large, so it remains on the persistent volume rather than being copied into every image.
-
-### Prepared private template
-
-The existing private RunPod template [`DiffusionGemma KV Profiling — prepared`](https://console.runpod.io/hub/template/yrwug9gm2p) (ID `yrwug9gm2p`) is the configuration reference. It uses 50 GiB of container disk, mounts a persistent 100 GiB `/workspace`, and exposes Jupyter on `8888/http` plus SSH on `22/tcp`. Phase 1 does not modify this template or create a Pod; Phase 2 must update it to the verified immutable image digest only after a fresh live-state check and explicit authorization.
-
-At pod creation, choose exactly one A100 80GB PCIe GPU and provide a fresh `JUPYTER_TOKEN`. The token is deliberately absent from the saved template. The optimized image contains the Python environment, Jupyter kernelspec, and CUDA-native profiler/memory binaries compiled for `sm_80`; only the GGUF weights need to be present on the persistent volume.
-
-1. Publish the private image described by [`Dockerfile`](Dockerfile) with the manual **Publish private RunPod image** workflow. CUDA is fixed to `sm_80`; `native_build_jobs` defaults to `2` to avoid exhausting the hosted builder. The workflow tags the full commit, verifies both binaries and their `sm_80` cubin, uploads `image-digest.json`, and prints the immutable digest. The image starts JupyterLab and SSH but never starts inference. Supply a fresh `JUPYTER_TOKEN` at Pod creation; [`configs/pod.env.example`](configs/pod.env.example) contains only non-secret defaults.
-2. On an image built for the selected GPU, SSH is only needed to retrieve the final archive. If the model is not already on the persistent volume, download it once with:
-
-   ```bash
-   ./scripts/download_model.sh
-   printf '%s  %s\n' \
-     dd43baf2fb49a842ea7c106a7f3ce8d2e862e7d28d798d1d86bf94b48e50a607 \
-     /workspace/diffusiongemma-kv-profiling/models/diffusiongemma-26B-A4B-it-Q8_0.gguf | sha256sum --check
-   # Then open the notebook and run all cells.
-   ```
-
-3. Set `DGKV_IMAGE_REFERENCE` to the verified `ghcr.io/...@sha256:...` used by the Pod and run `scripts/run_quant_experiment.sh` explicitly. The script rejects any GPU, model checksum, image reference, or source commit outside the pinned contract, records `results/environment_manifest.json`, and then calls `scripts/package_results.sh`, which verifies `SHA256SUMS` before creating an archive. From the local workstation:
-
-   ```bash
-   ./scripts/fetch_from_pod.sh HOST PORT SSH_KEY \
-     /workspace/diffusiongemma-kv-profiling/artifacts/diffusiongemma-kv-profiling-RUN_ID.tar.gz
-   ```
-
-   Substitute the exact archive name printed by `package_results.sh`; it uses `.tar.zst` when `zstd` is available and otherwise `.tar.gz`.
-
-For an interactive run, start Jupyter with the image entrypoint and open port 8888. The notebook calls below are equivalent to the shell workflow:
-
-```bash
-dgkv quantize --native-bin /opt/dgkv/native/build-dgkv/bin/llama-dgkv-profiler \
-  --model models/diffusiongemma-26B-A4B-it-Q8_0.gguf \
-  --output-root outputs/quantization
-dgkv quant-report --input-root outputs/quantization \
-  --output-root outputs/quantization
-dgkv memory --cache-mode int4_canvas256 \
-  --native-bin /opt/dgkv/native/build-dgkv/bin/llama-dgkv-memory \
-  --model models/diffusiongemma-26B-A4B-it-Q8_0.gguf \
-  --output-root outputs/quantization \
-  --f16-baseline references/memory_runtime_f16_20260827.json
-dgkv verify --output-root outputs/quantization
-```
-
-`build_native.sh` remains available as a fallback for a different GPU. Set `DGKV_CUDA_ARCHITECTURES` explicitly when `nvidia-smi` is unavailable, and use `DGKV_BUILD_JOBS` to limit compiler parallelism. The prepared A100 image has already run this defensive clone/patch/build sequence during image creation, so the next Pod does not repeat it.
-
-After this repository is pushed as private, the manual **Publish private RunPod image** GitHub Actions workflow publishes `ghcr.io/<owner>/diffusiongemma-kv-profiling`. Keep the resulting GHCR package private and grant the RunPod pull credential access before entering its immutable image digest in [`configs/runpod-pod.example.json`](configs/runpod-pod.example.json). The workflow is intentionally manual: no image is built or published on every source commit.
-
-## Outputs and retrieval boundary
-
-```text
-outputs/
-  raw/<segment>/metadata.json and four float32 head-0 NPY arrays
-  figures/kv_surface_<segment>.png
-  figures/model_state_memory_composition.png
-  results/kv_channel_stats_<segment>.csv
-  results/kv_outlier_transitions.csv
-  results/memory_runtime.json
-  results/memory_composition.csv
-  results/artifact_manifest.json
-  SHA256SUMS
-
-outputs/quantization/
-  runs/<ordered-run>/run_summary.json
-  runs/00_warmup_standard_f16/attention/*.npy
-  runs/01_warmup_int4_canvas256/{attention/*.npy,quant_error.csv,scale_stats.csv}
-  results/environment_manifest.json
-  results/{quality_comparison.json,throughput_runs.csv,throughput_summary.csv,timings.csv}
-  results/{quantization_error.csv,scale_statistics.csv,attention_impact.csv}
-  results/comparison_arrays.npz
-  results/{memory_runtime_int4.json,memory_int4_vs_f16.csv}
-  figures/memory_int4_vs_f16.png
-  SHA256SUMS
-```
-
-All output is local to the pod. Do not stop or terminate the pod until the archive has been retrieved and checksum verification has passed; stopping preserves data only when the selected pod storage is persistent, while terminating can remove ephemeral pod storage.
-
-## Reproducibility checks
-
-The Python suite validates the raw-capture contract, surface sampling, no-downsampling plotting arguments, channel statistics, memory accounting, hashes, CLI validation, and notebook structure. Run it locally with a Python 3.11 environment:
-
-```bash
-uv sync --locked --extra dev --extra notebook --extra h100
+uv sync --locked --extra dev --extra h100
 uv run ruff check .
 uv run pytest
 ```
 
-The native patch is additionally verified by `git apply --check` against the pinned revision during the future pod build. A real DiffusionGemma smoke run remains intentionally deferred to that pod.
+The GPU runs use the image built by `.github/workflows/publish-h100-int4-image.yml`
+from a `build-h100-fp8-int4-<sha>` tag. They run on a RunPod H100 whose network
+volume holds inputs staged offline beforehand. Nothing in this repository creates,
+starts, stops, or terminates a pod.
+
+The image is offline-only. The model snapshot and datasets are staged onto the
+volume beforehand, from a separately authorized CPU checkout:
+
+```bash
+DGKV_INPUT_STAGING_AUTHORIZED=1 ./scripts/stage_h100_fp8_int4_inputs.sh \
+  --config ./configs/h100_fp8_int4.yaml --persistent-root /workspace/dgkv-data
+```
+
+- **The final run.** `scripts/run_final_benchmarks.py`, started detached on the
+  pod by `scripts/final_run_on_pod.sh` and rendered locally by
+  `scripts/report_final_run.py`.
+- **The formal run.** The 30-process schema-v2 plan behind the memory and
+  numerical-parity results: `scripts/run_h100_fp8_int4_experiment.sh --all`. Its
+  gated comparison forces `enforce_eager=True`, and it is rendered by
+  `scripts/report_h100_run.py`.
+- **The kernel profile.** `scripts/profile_kernels.py`, analysed by
+  `python -m dgkv.int4_runtime.kernel_profile`.
+
+[`CLAUDE.md`](CLAUDE.md) lists the exact commands.
+
+## Repository layout
+
+```text
+src/dgkv/int4_runtime/  INT4 backend, Triton kernels, gates, orchestration, reports
+src/dgkv/               CPU oracle (quantization), artifact I/O and integrity, input staging
+patches/vllm/           six ordered overlays on vLLM ee0da84
+patches/flash-attention/ flash-attention#154 on FA 803020a8
+scripts/                final run, diagnostics, reports, staging, retrieval
+configs/                the pinned experiment configuration and pod templates
+docker/                 the H100 image and its idle entrypoint
+prompts/                the token-locked 4,096-token PG-19 prompt
+tests/                  CPU suite: oracles, contracts, orchestration dry runs, patch audits
+```
+
+## History
+
+- **A preliminary experiment** ran on an A100 with the Q8_0 GGUF on a llama.cpp
+  fork. It was retired from the tree on 2026-09-24 and remains in git history
+  before that date.
+- **The first H100 runs,** the smoke runs, and the pre-fix final run are recorded in
+  [`docs/h100-fp8-int4-run-status.md`](docs/h100-fp8-int4-run-status.md).
 
 ## License
 
-Apache-2.0. The model, llama.cpp fork, and RunPod image retain their own licenses and terms.
+Apache-2.0. The model, vLLM, FlashAttention, and the RunPod image retain their own
+licenses and terms.

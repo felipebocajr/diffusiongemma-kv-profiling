@@ -18,7 +18,7 @@ jobs:
         with:
           version: "0.11.7"
           python-version: "3.11"
-      - run: uv sync --locked --extra dev --extra notebook --extra h100
+      - run: uv sync --locked --extra dev --extra h100
       - run: uv run ruff check .
       - run: uv run pytest
 
@@ -39,30 +39,6 @@ jobs:
           uv venv .venv-triton36
           VIRTUAL_ENV=.venv-triton36 uv pip install triton==3.6.0 numpy
           .venv-triton36/bin/python scripts/audit_triton_kernel_resources.py
-
-  native-patch:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Apply the pinned fork patches
-        run: |
-          git clone --filter=blob:none https://github.com/danielhanchen/llama.cpp.git /tmp/llama.cpp
-          git -C /tmp/llama.cpp fetch --depth=1 origin ec5fbb4172905febe87edf2e5119eee4e2e80f85
-          git -C /tmp/llama.cpp checkout --detach ec5fbb4172905febe87edf2e5119eee4e2e80f85
-          for patch in "$GITHUB_WORKSPACE"/patches/*.patch; do
-            git -C /tmp/llama.cpp apply --check "$patch"
-            git -C /tmp/llama.cpp apply "$patch"
-          done
-          install -m 0644 native/dgkv-profiler.cpp /tmp/llama.cpp/examples/diffusion/dgkv-profiler.cpp
-          install -m 0644 native/dgkv-memory.cpp /tmp/llama.cpp/examples/diffusion/dgkv-memory.cpp
-      - name: Compile native CPU targets
-        run: |
-          cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build-dgkv-cpu \
-            -DGGML_CUDA=OFF \
-            -DLLAMA_BUILD_EXAMPLES=ON \
-            -DLLAMA_BUILD_TESTS=OFF \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build /tmp/llama.cpp/build-dgkv-cpu --parallel 2 --target llama-dgkv-profiler llama-dgkv-memory
 
   vllm-patches:
     runs-on: ubuntu-22.04

@@ -9,21 +9,11 @@ htmlcov/
 # Side environments for the CPU kernel checks (CLAUDE.md).
 .venv-*/
 
-# Jupyter
-.ipynb_checkpoints/
-
 # Build products and runtime state
 build/
 dist/
-runtime/llama.cpp/
 runtime/build/
 workspace/
-outputs/**
-!outputs/.gitkeep
-!outputs/figures/
-!outputs/figures/.gitkeep
-!outputs/results/
-!outputs/results/.gitkeep
 artifacts/**
 !artifacts/.gitkeep
 

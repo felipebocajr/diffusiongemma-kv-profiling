@@ -12,7 +12,8 @@ picture that takes several files to assemble.
 Its own rule: when a durable change lands (a structural change, an invariant, a canonical command,
 an artifact contract, a repeated correction), update `AGENTS.md` in the same change.
 
-Then read [`docs/h100-fp8-int4-run-status.md`](docs/h100-fp8-int4-run-status.md) for where the
+The research's results are in [`docs/final-results.md`](docs/final-results.md); the README
+summarizes them. Then read [`docs/h100-fp8-int4-run-status.md`](docs/h100-fp8-int4-run-status.md) for where the
 experiment actually stands: which stages have ever run, the current image digest and pod, the
 measured stage timings, what is still unproven, and which earlier audit claims turned out to be
 wrong. Update it when the state changes.
@@ -20,7 +21,7 @@ wrong. Update it when the state changes.
 ## Commands
 
 ```bash
-uv sync --locked --extra dev --extra notebook --extra h100
+uv sync --locked --extra dev --extra h100
 uv run ruff check .
 uv run pytest
 uv run pytest tests/test_int4_runtime_reference.py::test_paged_read_handles_noncontiguous_physical_blocks
@@ -250,8 +251,8 @@ reason about the INT4 contract.
 
 ## Operating rules that bite
 
-- **Never create, start, stop, or terminate a RunPod Pod** from tests, notebooks, image entrypoints,
-  or scripts. Any billable action needs a fresh live price/availability check and explicit user
+- **Never create, start, stop, or terminate a RunPod Pod** from tests, image entrypoints, or
+  scripts. Any billable action needs a fresh live price/availability check and explicit user
   authorization. GPU fixes belong in this repository and require a new image — never leave a manual
   patch on a Pod.
 - The H100 image is **offline-only**: `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`, and it refuses

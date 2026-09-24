@@ -4,10 +4,10 @@
 
 - The main experiment evaluates persistent KV-cache quantization in DiffusionGemma on one NVIDIA H100: `KV_BF16` versus `INT4_CANVAS256`.
 - Use `google/diffusiongemma-26B-A4B-it` as the official model source and a real FP8 model artifact or reproducible FP8 conversion recipe. Pin the model revision, FP8 artifact/recipe, vLLM revision, PyTorch, CUDA, and FlashAttention versions before any measured run.
-- Do not use the Q8_0 GGUF or llama.cpp as the main baseline. Preserve the existing A100/Q8_0/llama.cpp results and implementation as a preliminary experiment only.
+- The final results are in `docs/final-results.md` (run `final-run-20260924T161316Z`); keep that document, the README, and `docs/h100-fp8-int4-run-status.md` consistent when anything changes. The A100/Q8_0/llama.cpp preliminary experiment was retired from the tree on 2026-09-24; it lives in git history and in `../diffusiongemma-kv-profiling-results-backup/2026-09-24_repo-closeout/`. Do not reintroduce it or use it as a baseline.
 - The target runtime is vLLM on `sm_90`. A patched vLLM fork or custom CUDA extension is expected for the INT4 cache path; keep all runtime changes versioned in this repository.
 - Phase 2 lives in `src/dgkv/int4_runtime`, `configs/h100_fp8_int4.yaml`, and `docs/h100-fp8-int4-architecture.md`. Apply vLLM patches `0001` through `0006` in order, and the FA4 overlay `patches/flash-attention/0001` to the pinned flash-attention sources (see the causal-flag rules below). The custom backend stores signed packed nibbles and F16 scales, materializes the complete committed cache only in `INT4_DEQUANT_BF16_VALIDATE`, and in `INT4_CANVAS256` rebuilds each committed key once per step from the packed payload into a fixed BF16 staging workspace that FA4 attends (see the scientific invariants). Throughput remains ineligible until the H100 kernel, numerical, and mechanism-counter gates pass.
-- Develop the H100 migration on `experiment/h100-fp8-int4` and preserve Git history. The earlier non-report-aligned H100 path was intentionally removed from the active tree; preserve the separate A100/Q8_0 preliminary artifacts unless the user explicitly retires them. Merge into `main` only after the new path is validated.
+- Develop the H100 migration on `experiment/h100-fp8-int4` and preserve Git history. Superseded local artifacts (smoke runs, early failed attempts, raw pod exports, the first fixed-image attempt) were moved to the backup directory above; `artifacts/h100-fp8-int4/` keeps the formal run, the pre-fix and fixed final runs, and the diagnostics. Merge into `main` only when the user asks.
 - Every new error during pod execution should be documented to improve further errors resolutions (learning).
 
 ## Durable project context
@@ -165,20 +165,20 @@
 Run from the repository root:
 
 ```bash
-uv sync --locked --extra dev --extra notebook --extra h100
+uv sync --locked --extra dev --extra h100
 uv run ruff check .
 uv run pytest
 ```
 
 - CI must test the Python reference quantizer and metadata contracts, apply the maintained vLLM patches to the pinned revision, and build any custom extension required by the new runtime.
-- The GPU image must compile CUDA code for `sm_90`, use a commit-addressed private GHCR tag, and record its immutable digest. The legacy `sm_80` llama.cpp build is not the validation target for the main experiment.
+- The GPU image must compile CUDA code for `sm_90`, use a commit-addressed private GHCR tag, and record its immutable digest. 
 - Every measured run must record the repository commit, model and runtime revisions, FP8 recipe, resolved cache dtype, attention backend/version, GPU identity, configuration, raw logs/results, and checksums.
 - No unexpected attention fallback, hidden F16 KV mirror, whole-cache F16 dequantization, CPU sampling, or transient denoiser-cache write is allowed in final performance results. The bounded per-step staging rebuild defined in the scientific invariants is not whole-cache dequantization.
 
 ## Infrastructure safety
 
-- Never create, start, stop, or terminate a RunPod Pod automatically from tests, notebooks, image entrypoints, or repository scripts.
-- Never start inference at container boot. Execution requires an explicit CLI command or an explicit notebook opt-in.
+- Never create, start, stop, or terminate a RunPod Pod automatically from tests, image entrypoints, or repository scripts.
+- Never start inference at container boot. Execution requires an explicit command.
 - Before any billable RunPod action, re-check live H100 price and availability, volume, image digest, registry access, and the exact experiment command, then require explicit user authorization.
 - If off-pod debugging, local patch development, or an image build/publish cycle is required, proactively warn the user about running GPU costs and request authorization to stop the Pod rather than letting it idle during development.
 - GPU fixes belong in this repository and require a new image. Do not leave manual patches only on a Pod.

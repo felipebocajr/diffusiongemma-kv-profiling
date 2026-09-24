@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import yaml
-
 ROOT = Path(__file__).parents[1]
 
 
@@ -30,16 +28,6 @@ def test_h100_template_is_explicitly_h100_ssh_and_persistent() -> None:
     assert "PUBLIC_KEY=REPLACE_WITH_SSH_PUBLIC_KEY" in environment
     assert "HF_HUB_OFFLINE=1" in environment
     assert "TRANSFORMERS_OFFLINE=1" in environment
-
-
-def test_legacy_a100_templates_are_not_ambiguous() -> None:
-    phase2 = yaml.safe_load((ROOT / "configs" / "runpod-phase2.yaml").read_text(encoding="utf-8"))
-    pod = json.loads((ROOT / "configs" / "runpod-pod.example.json").read_text(encoding="utf-8"))
-    environment = (ROOT / "configs" / "pod.env.example").read_text(encoding="utf-8")
-
-    assert phase2["experiment_scope"] == "legacy_a100_q8_preliminary_not_for_h100_fp8_int4"
-    assert pod["experiment_scope"] == "legacy_a100_q8_preliminary_not_for_h100_fp8_int4"
-    assert "LEGACY A100/Q8_0" in environment
 
 
 def test_h100_runner_requires_persistent_mount_identity_and_local_hf_caches() -> None:
@@ -136,14 +124,15 @@ def test_h100_documentation_preserves_schema_v2_eager_and_locked_validation_cont
     for document in (readme, agents, architecture):
         assert "schema-v2" in document
     for document in (readme, agents):
-        assert "uv sync --locked --extra dev --extra notebook --extra h100" in document
+        assert "uv sync --locked --extra dev --extra h100" in document
     assert "enforce_eager=True" in readme
     assert "all use eager" in architecture
     assert "dgkv_committed_tokens" in architecture
     assert "GPU-resident logical prefix length" in architecture
     assert "dgkv_pending_group_start" in architecture
-    assert "## Legacy A100/Q8_0 RunPod notes" in readme
-    assert "deployment recipe, template or GPU choice" in readme
+    # The README leads with the final results and never manages a pod.
+    assert "docs/final-results.md" in readme
+    assert "creates,\nstarts, stops, or terminates a pod" in readme
 
 
 def test_h100_staging_and_packaging_wrappers_are_explicit() -> None:
