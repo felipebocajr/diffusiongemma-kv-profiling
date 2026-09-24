@@ -633,6 +633,7 @@ def _gate_result(passed: bool) -> dict[str, Any]:
         "cases": [case],
         "max_tolerance_ratio": 0.3,
         "image": {"fixes": [{"fix": "vllm#46659", "present": True}], "passed": True},
+        "prefix_priming": {"flag_dtype": "torch.int32", "layers": [], "passed": True},
     }
 
 

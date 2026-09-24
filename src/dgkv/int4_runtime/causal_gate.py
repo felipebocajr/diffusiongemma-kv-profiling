@@ -16,6 +16,13 @@ output must violate the oracle computed with the flag flipped, so the gate
 would have failed on the unfixed image.  It also checks that the installed
 sources carry each fix.  No throughput or quality number stands without it.
 
+Before the cases it runs INT4_CANVAS256's prefix read with the workspace's own
+flag, as the engine does.  FA4 caches each compiled kernel under a key that
+omits the flag's dtype, and in a sliding layer the prefix read and the
+current-token attention share that key, so every flag in one process must be
+int32.  The first fixed image left the prefix flag bool; the engine refused its
+first current-token call while this gate, whose cases ran alone, passed.
+
 Everything but :func:`run_causal_gate` imports without a GPU.
 """
 
@@ -28,7 +35,12 @@ from typing import Any
 
 import numpy as np
 
-from dgkv.int4_runtime.layout import current_attention_mask, diffusion_gemma_layer_geometry
+from dgkv.int4_runtime.layout import (
+    current_attention_mask,
+    diffusion_gemma_layer_geometry,
+    validation_prefix_window,
+)
+from dgkv.int4_runtime.prefix_attention import allocate_prefix_workspace, flash_prefix_attention
 from dgkv.int4_runtime.reference import dense_attention, round_to_bfloat16
 
 # One sliding and one global layer: the two kernel modes the flag must reach.
@@ -44,6 +56,8 @@ PAGE_SIZE = 16
 EAGER_NUM_SPLITS = 0
 GRAPH_NUM_SPLITS = 32
 SEED = 20260924
+# The one dtype every per-request flag in the process may have.
+FLAG_DTYPE = "torch.int32"
 
 # The fixes the image must carry, each with a fragment only its fixed source has.
 IMAGE_FIXES = (
@@ -176,21 +190,83 @@ def image_evidence(package_root: Path) -> dict[str, Any]:
     return {"package_root": str(package_root), "fixes": fixes, "passed": all(item["present"] for item in fixes)}
 
 
-def summarize(image: dict[str, Any], cases: list[dict[str, Any]], *, rtol: float, atol: float, lse_max: float) -> dict[str, Any]:
+def prefix_priming_verdict(flag_dtype: str, layers: list[dict[str, Any]]) -> dict[str, Any]:
+    """The prefix read ran in every gate layer, with an int32 flag."""
+    return {
+        "flag_dtype": flag_dtype,
+        "layers": layers,
+        "passed": flag_dtype == FLAG_DTYPE
+        and len(layers) == len(CAUSAL_GATE_LAYERS)
+        and all("error" not in layer for layer in layers),
+    }
+
+
+def summarize(
+    image: dict[str, Any],
+    prefix: dict[str, Any],
+    cases: list[dict[str, Any]],
+    *,
+    rtol: float,
+    atol: float,
+    lse_max: float,
+) -> dict[str, Any]:
     """The gate's verdict and its evidence."""
     if len(cases) != len(causal_gate_cases()):
         raise CausalGateError(f"{len(cases)} case results for {len(causal_gate_cases())} cases")
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "fa4_dynamic_causal_gate",
         "tolerances": {"rtol": rtol, "atol": atol, "lse_max_abs_error": lse_max},
         "image": image,
+        "prefix_priming": prefix,
         "cases": cases,
         "failed_cases": sum(not case["passed"] for case in cases),
         "max_tolerance_ratio": max(case["max_tolerance_ratio"] for case in cases),
         "min_flipped_flag_violations": min(case["flipped_flag_violations"] for case in cases),
-        "passed": image["passed"] and all(case["passed"] for case in cases),
+        "passed": image["passed"] and prefix["passed"] and all(case["passed"] for case in cases),
     }
+
+
+def _prime_prefix_path(torch: Any, flash: Any, rng: np.random.Generator) -> dict[str, Any]:
+    """Run INT4_CANVAS256's prefix read in each gate layer, as the engine does first.
+
+    Its kernels then sit in FA4's compile cache when the cases run, so a flag
+    whose dtype differs from the cases' makes the sliding layer's current case
+    fail as the engine did.  Numerics of this read are the INT4 gate's.
+    """
+    workspace = allocate_prefix_workspace(torch, "cuda", torch.bfloat16)
+    prefix_tokens = PAGED_PREFIXES[-1]
+
+    def draw(tokens: int, heads: int, head_dim: int) -> Any:
+        values = rng.normal(size=(tokens, heads, head_dim)).astype(np.float32)
+        return torch.from_numpy(values).cuda().to(torch.bfloat16)
+
+    layers = []
+    for layer_index in CAUSAL_GATE_LAYERS:
+        geometry = diffusion_gemma_layer_geometry(layer_index)
+        window = validation_prefix_window(geometry.sliding_window, CANVAS_TOKENS)
+        try:
+            query = draw(CANVAS_TOKENS, geometry.num_query_heads, geometry.head_dim)
+            flash_prefix_attention(
+                flash,
+                query,
+                draw(prefix_tokens, geometry.num_kv_heads, geometry.head_dim),
+                draw(prefix_tokens, geometry.num_kv_heads, geometry.head_dim),
+                cu_seqlens_q=torch.tensor([0, CANVAS_TOKENS], dtype=torch.int32, device="cuda"),
+                cu_seqlens_k=torch.tensor([0, prefix_tokens], dtype=torch.int32, device="cuda"),
+                max_seqlen_q=CANVAS_TOKENS,
+                max_seqlen_k=prefix_tokens,
+                window=window,
+                output=torch.empty_like(query),
+                softmax_scale=1.0 / math.sqrt(geometry.head_dim),
+                softcap=0.0,
+                prefix_causal=workspace.prefix_causal,
+            )
+            torch.cuda.synchronize()
+            layers.append({"layer_index": layer_index, "window": window})
+        except Exception as error:
+            layers.append({"layer_index": layer_index, "window": window, "error": f"{type(error).__name__}: {error}"})
+    return prefix_priming_verdict(str(workspace.prefix_causal.dtype), layers)
 
 
 def _run_case(torch: Any, flash: Any, case: CausalCase, rng: np.random.Generator, config: Any) -> dict[str, Any]:
@@ -298,6 +374,7 @@ def run_causal_gate(config: Any) -> dict[str, Any]:
         raise CausalGateError("the causal gate requires one sm_90 H100: dynamic_causal is FA4 on Hopper only")
     image = image_evidence(Path(vllm.__file__).resolve().parent)
     rng = np.random.default_rng(SEED)
+    prefix = _prime_prefix_path(torch, flash_attn_varlen_func, rng)
     cases = []
     for case in causal_gate_cases():
         try:
@@ -316,6 +393,7 @@ def run_causal_gate(config: Any) -> dict[str, Any]:
             )
     result = summarize(
         image,
+        prefix,
         cases,
         rtol=config.direct_attention_rtol,
         atol=config.direct_attention_atol,

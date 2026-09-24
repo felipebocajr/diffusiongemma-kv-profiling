@@ -137,15 +137,41 @@ def test_the_verdict_needs_every_case_and_the_image(tmp_path: Path) -> None:
         {"passed": True, "max_tolerance_ratio": 0.5, "flipped_flag_violations": 100}
         for _ in gate.causal_gate_cases()
     ]
+    prefix = {"passed": True}
     tolerances = {"rtol": 0.02, "atol": 0.02, "lse_max": 0.05}
-    result = gate.summarize(image, cases, **tolerances)
+    result = gate.summarize(image, prefix, cases, **tolerances)
     assert result["passed"] and result["failed_cases"] == 0 and result["min_flipped_flag_violations"] == 100
     cases[3] = {**cases[3], "passed": False}
-    assert not gate.summarize(image, cases, **tolerances)["passed"]
+    assert not gate.summarize(image, prefix, cases, **tolerances)["passed"]
     cases[3] = {**cases[3], "passed": True}
-    assert not gate.summarize({"passed": False, "fixes": []}, cases, **tolerances)["passed"]
+    assert not gate.summarize({"passed": False, "fixes": []}, prefix, cases, **tolerances)["passed"]
+    assert not gate.summarize(image, {"passed": False}, cases, **tolerances)["passed"]
     with pytest.raises(gate.CausalGateError, match="case results"):
-        gate.summarize(image, cases[:-1], **tolerances)
+        gate.summarize(image, prefix, cases[:-1], **tolerances)
+
+
+def test_the_prefix_read_must_run_in_every_layer_with_an_int32_flag() -> None:
+    ran = [{"layer_index": layer, "window": [-1, -1]} for layer in gate.CAUSAL_GATE_LAYERS]
+    assert gate.prefix_priming_verdict("torch.int32", ran)["passed"]
+    # The first fixed image: a bool prefix flag beside the int32 canvas flag.
+    assert not gate.prefix_priming_verdict("torch.bool", ran)["passed"]
+    assert not gate.prefix_priming_verdict("torch.int32", ran[:1])["passed"]
+    refused = [ran[0], {**ran[1], "error": "ValueError: Mismatched Tensor on argument #10"}]
+    assert not gate.prefix_priming_verdict("torch.int32", refused)["passed"]
+
+
+def test_the_prefix_workspace_flag_is_int32() -> None:
+    import types
+
+    from dgkv.int4_runtime.prefix_attention import allocate_prefix_workspace
+
+    torch = types.SimpleNamespace(
+        int32="torch.int32",
+        bool="torch.bool",
+        zeros=lambda size, dtype, device: types.SimpleNamespace(size=size, dtype=dtype),
+    )
+    workspace = allocate_prefix_workspace(torch, "cuda", "torch.bfloat16")
+    assert workspace.prefix_causal.dtype == gate.FLAG_DTYPE
 
 
 def _fake_gpu(monkeypatch: pytest.MonkeyPatch, package: Path, capability: tuple[int, int] = (9, 0)) -> None:
@@ -165,6 +191,9 @@ def _fake_gpu(monkeypatch: pytest.MonkeyPatch, package: Path, capability: tuple[
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "vllm", vllm)
     monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.fa_utils", fa_utils)
+    monkeypatch.setattr(
+        gate, "_prime_prefix_path", lambda torch, flash, rng: {"flag_dtype": "torch.int32", "passed": True}
+    )
 
 
 def test_a_call_the_kernel_refuses_fails_its_case_with_the_reason(
@@ -195,3 +224,25 @@ def test_the_gate_refuses_a_gpu_without_fa4_dynamic_causal(tmp_path: Path, monke
     _fake_gpu(monkeypatch, _package(tmp_path), capability=(8, 0))
     with pytest.raises(gate.CausalGateError, match="sm_90"):
         gate.run_causal_gate(CONFIG)
+
+
+def test_the_prefix_read_runs_before_every_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine compiles the prefix read's kernels first; a case after it sees them."""
+    _fake_gpu(monkeypatch, _package(tmp_path))
+    calls: list[str] = []
+
+    def prime(torch, flash, rng):
+        calls.append("prefix")
+        return {"flag_dtype": "torch.bool", "passed": False}
+
+    def run_case(torch, flash, case, rng, config):
+        calls.append("case")
+        return {"passed": True, "max_tolerance_ratio": 0.3, "flipped_flag_violations": 50}
+
+    monkeypatch.setattr(gate, "_prime_prefix_path", prime)
+    monkeypatch.setattr(gate, "_run_case", run_case)
+    result = gate.run_causal_gate(CONFIG)
+    assert calls[0] == "prefix" and calls.count("prefix") == 1
+    assert calls.count("case") == len(gate.causal_gate_cases())
+    assert not result["passed"] and result["failed_cases"] == 0
+    assert result["prefix_priming"]["flag_dtype"] == "torch.bool"

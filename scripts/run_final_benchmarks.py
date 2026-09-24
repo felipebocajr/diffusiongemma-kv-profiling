@@ -760,7 +760,8 @@ def _attention_gate(root: Path, script_commit: str, attempt: int) -> None:
     missing = [item["fix"] for item in result["image"]["fixes"] if not item["present"]]
     print(
         f"[attention-gate] {len(result['cases'])} cases, {result['failed_cases']} failed, "
-        f"worst {result['max_tolerance_ratio']:.2f}x tolerance, image fixes missing: {missing or 'none'}",
+        f"worst {result['max_tolerance_ratio']:.2f}x tolerance, image fixes missing: {missing or 'none'}, "
+        f"prefix flag {result.get('prefix_priming', {}).get('flag_dtype', 'unchecked')}",
         flush=True,
     )
     if not result["passed"]:

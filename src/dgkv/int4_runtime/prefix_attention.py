@@ -43,7 +43,10 @@ class PrefixWorkspace:
     value: Any
     # ``cu_seqlens_k`` of the chunk last rebuilt, written by the GPU.
     key_count: Any
-    # Prefix keys precede every query, so they are never causally masked.
+    # Prefix keys precede every query, so they are never causally masked.  The
+    # flag is int32 like the model's: FA4 caches a compiled kernel under a key
+    # that omits the flag's dtype, and in a sliding layer this read and the
+    # current-token attention share that key.
     prefix_causal: Any
 
     @property
@@ -69,7 +72,7 @@ def allocate_prefix_workspace(torch: Any, device: Any, dtype: Any) -> PrefixWork
         key=torch.zeros(elements, dtype=dtype, device=device),
         value=torch.zeros(elements, dtype=dtype, device=device),
         key_count=torch.zeros(2, dtype=torch.int32, device=device),
-        prefix_causal=torch.zeros(1, dtype=torch.bool, device=device),
+        prefix_causal=torch.zeros(1, dtype=torch.int32, device=device),
     )
 
 

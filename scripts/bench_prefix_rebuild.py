@@ -93,7 +93,7 @@ class Attention:
         self.max_seqlen_k = max_seqlen_k
         self.cu_q = torch.tensor([0, query.shape[0]], dtype=torch.int32, device="cuda")
         self.cu_k = torch.zeros(2, dtype=torch.int32, device="cuda")
-        self.causal = torch.zeros(1, dtype=torch.bool, device="cuda")
+        self.causal = torch.zeros(1, dtype=torch.int32, device="cuda")
         self.scale = 1.0 / math.sqrt(query.shape[-1])
 
     def __call__(

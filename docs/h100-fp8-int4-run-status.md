@@ -9,10 +9,41 @@ gathers every throughput number, its method, and how it maps to the report.
 Last updated: 2026-09-24. **The attention diagnostic confirmed the cause of
 the TPF gap: the pinned FA4 path ignored DiffusionGemma's per-request causal
 flag. The fix is implemented in the tree: patch `0006`, the FA4 overlay, and the
-FA4 causal gate. A new image and a rerun of the final run come next.** The
+FA4 causal gate. The first fixed image (`afd1562a…`) passed the causal gate on
+the H100 but failed `int4-validate` at engine warmup: the INT4 prefix read still
+passed a bool flag. The flag is int32 in the tree and the gate now runs the
+prefix read first; a new image and the rerun come next.** The
 formal `--all` run on image `19345fd1…` (commit `a7e5689`) passed all 30
 processes; its memory, numerics, and INT4 gates stand. Every TPF, TPS, and DNS
 measured before the fix, formal and final, is not the model's.
+
+## First fixed image on the H100: `int4-validate` failed at warmup (2026-09-24)
+
+Root `final-run-20260924T150427Z` on image `afd1562a…` (commit `d03da5d`),
+pod `icl6dm2v9z3gv4`, fetched with `SHA256SUMS` verified to
+`artifacts/h100-fp8-int4/final/`.
+
+- **`attention-gate` passed**: 28 cases, 0 failed, worst 0.19x tolerance; every
+  case violated the flipped-flag oracle by 56,703 to 1,585,859 elements; every
+  fix present. FA4 now honors the flag in both layer kinds.
+- **`int4-validate` failed** at the engine's warmup forward, before any example:
+  `ValueError: Mismatched Tensor on argument #10 … mDynamicCausal … expected dtype=bool`.
+- **Cause:** `PrefixWorkspace.prefix_causal` was still bool, while the canvas
+  flag had become int32. FA4 caches each compiled kernel under a key that omits
+  the flag's dtype. In a sliding layer, the prefix read (`causal=False`, a
+  window) and the current-token attention (`causal=False`, a window) share that
+  key, so the second call reused the bool-compiled kernel and was refused. The
+  image before the fix used bool for both and never collided.
+- **Why the gate passed:** each case ran alone with an int32 flag; nothing ran
+  the prefix read in the same process first, as the engine does.
+- **Fix (in the tree):** the prefix flag, and the diagnostics' flags, are int32.
+  The gate runs INT4's prefix read with the workspace's own flag in both gate
+  layers before its cases, records the flag's dtype, and fails unless it is
+  int32; the report refuses a gate without that step.
+- **Pod note:** the first start pulled the new image (about 15 min) and then
+  failed every `container create` ("exit status 1") while RunPod retried and
+  billed; about US$ 0.85. The image config equals the previous one's; the
+  second start on the same host worked.
 
 ## The fix: patch 0006, the FA4 overlay, and the causal gate (2026-09-24, in the tree)
 
@@ -785,9 +816,9 @@ Stages 00 through 02 have passed on hardware several times. Stage 02 allocated
 |---|---|
 | Branch | `experiment/h100-fp8-int4` |
 | Source commit | `d03da5d4cd999d30a3d839b42ed0176701adf3c5` (patch 0006, FA4 overlay, FA4 causal gate) |
-| Image digest | `sha256:afd1562a86de1b7058dcc06b183282e052f25980f67fde1e27fed73c31a6873b` (build tag `build-h100-fp8-int4-d03da5d`, published 2026-09-24; the no-GPU validation confirmed every fix in the installed sources). Not yet run on a pod. |
+| Image digest | `sha256:afd1562a86de1b7058dcc06b183282e052f25980f67fde1e27fed73c31a6873b` (build tag `build-h100-fp8-int4-d03da5d`, published 2026-09-24). Passed the causal gate, failed `int4-validate` on the bool prefix flag; superseded by the next build. |
 | Previous images | `sha256:19345fd1…` (commit `a7e5689`): formal run, the pre-fix final run, and the attention diagnostic; FA4 ignores the causal flag. `sha256:bac44eaa…` (commit `8aa8406`): smoke run 7 failed INT4 quality. `sha256:f3aec573…` (commit `86400d8`): smoke run 6 failed stage 03. `sha256:ca2b50ea…` (commit `40e2c7a`): smoke run 5. |
-| Pod | `icl6dm2v9z3gv4` (US-GA-2, volume `jyo5rzxwu0`), **stopped**, still on image `19345fd1…`. `x25x1q0q7hcopv` (US-GA-2, same volume, created 2026-09-24), **stopped**: RunPod stopped it within seconds of each start. `vtmo7ri0dawut2` and `vy2rkv05hlzmre` deleted 2026-09-21. |
+| Pod | `icl6dm2v9z3gv4` (US-GA-2, volume `jyo5rzxwu0`), **stopped**, on image `afd1562a…`. `x25x1q0q7hcopv` (US-GA-2, same volume, created 2026-09-24), **stopped**, same image: RunPod stopped it within seconds of each start. `vtmo7ri0dawut2` and `vy2rkv05hlzmre` deleted 2026-09-21. |
 | Volume | `jyo5rzxwu0` (US-GA-2, 100 GB) |
 
 The pod's own host had no free GPU for about eight minutes on 2026-09-19;

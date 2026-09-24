@@ -141,7 +141,7 @@ def test_chunked_attention_equals_dense_attention_over_the_whole_prefix(
         key=np.full(elements, np.nan, dtype=np.float32),
         value=np.full(elements, np.nan, dtype=np.float32),
         key_count=np.full(2, -1, dtype=np.int32),
-        prefix_causal=np.zeros(1, dtype=bool),
+        prefix_causal=np.zeros(1, dtype=np.int32),
     )
     metadata = type("Metadata", (), {"prefix_len_cpu": committed + ahead, "max_query_len": queries})
     rebuilt: list[tuple[int, int]] = []

@@ -129,7 +129,9 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
 _FIXES = ("vllm#46659", "vllm#51994", "vllm#51994", "vllm b136cc2", "flash-attention#154")
 
 
-def _attention_gate(root: Path, *, passed: bool = True, missing: tuple[str, ...] = ()) -> None:
+def _attention_gate(
+    root: Path, *, passed: bool = True, missing: tuple[str, ...] = (), prefix_flag: str | None = "torch.int32"
+) -> None:
     """The evidence ``causal_gate.run_causal_gate`` writes, reduced to what the report reads."""
     directory = root / "attention-gate"
     directory.mkdir(exist_ok=True)
@@ -147,6 +149,11 @@ def _attention_gate(root: Path, *, passed: bool = True, missing: tuple[str, ...]
             "max_tolerance_ratio": 0.4,
             "min_flipped_flag_violations": 900,
             "image": {"fixes": fixes, "passed": not missing},
+            **(
+                {"prefix_priming": {"flag_dtype": prefix_flag, "passed": prefix_flag == "torch.int32"}}
+                if prefix_flag
+                else {}
+            ),
         }),
         encoding="utf-8",
     )
@@ -274,6 +281,10 @@ def test_no_number_stands_without_a_passed_attention_gate(tmp_path: Path) -> Non
     _attention_gate(root, passed=False)
     with pytest.raises(report.ReportError, match="did not pass"):
         report.analyze(root, expected=SIZES)
+    # The first fixed image's gate: every case passed alone, the prefix read never ran.
+    _attention_gate(root, prefix_flag=None)
+    with pytest.raises(report.ReportError, match="INT4 prefix read first"):
+        report.analyze(root, expected=SIZES)
     (root / "attention-gate" / "complete").unlink()
     with pytest.raises(report.ReportError, match="attention gate did not complete"):
         report.analyze(root, expected=SIZES)
@@ -282,6 +293,7 @@ def test_no_number_stands_without_a_passed_attention_gate(tmp_path: Path) -> Non
 def test_the_gate_and_the_fixes_are_reported(tmp_path: Path) -> None:
     analysis = report.analyze(_build(tmp_path), expected=SIZES)
     assert analysis["attention_gate"]["cases"] == 28 and not analysis["pre_fix"]
+    assert analysis["attention_gate"]["prefix_flag_dtype"] == "torch.int32"
     assert analysis["attention_gate"]["fixes"] == sorted(set(_FIXES))
     text = report.render(analysis)
     assert "per-request causal flag honored" in text and "Attention gate: FA4 matched" in text

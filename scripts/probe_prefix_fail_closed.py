@@ -113,7 +113,7 @@ class Flash:
         self.function = flash_attn_varlen_func
         self.signature = str(inspect.signature(flash_attn_varlen_func))
         self.accepts_num_splits = "num_splits" in inspect.signature(flash_attn_varlen_func).parameters
-        self.causal = torch.zeros(1, dtype=torch.bool, device="cuda")
+        self.causal = torch.zeros(1, dtype=torch.int32, device="cuda")
 
     def __call__(
         self,

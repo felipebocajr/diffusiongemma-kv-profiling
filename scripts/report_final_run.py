@@ -297,11 +297,17 @@ def attention_gate_summary(directory: Path) -> dict[str, Any]:
     missing = [item["fix"] for item in gate["image"]["fixes"] if not item["present"]]
     if missing:
         raise ReportError(f"the image lacks {missing}")
+    prefix = gate.get("prefix_priming", {})
+    if prefix.get("passed") is not True:
+        # Without it the cases ran alone, and a flag dtype that differs between
+        # the INT4 prefix read and the cases goes unseen.
+        raise ReportError(f"the attention gate did not run the INT4 prefix read first (flag {prefix.get('flag_dtype')})")
     return {
         "passed": True,
         "cases": len(gate["cases"]),
         "max_tolerance_ratio": gate["max_tolerance_ratio"],
         "min_flipped_flag_violations": gate["min_flipped_flag_violations"],
+        "prefix_flag_dtype": prefix["flag_dtype"],
         "fixes": sorted({item["fix"] for item in gate["image"]["fixes"]}),
     }
 
