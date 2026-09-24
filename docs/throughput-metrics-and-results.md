@@ -5,6 +5,14 @@ how it relates to the technical report. Written 2026-09-23. Operational state
 lives in [`h100-fp8-int4-run-status.md`](h100-fp8-int4-run-status.md); this
 file only explains what each number means.
 
+> **Every number here predates the attention fix of 2026-09-24.** The pinned
+> FA4 path ignored DiffusionGemma's per-request causal flag, so every prompt
+> prefill and canvas commit attended bidirectionally. That inflated denoising
+> steps, which lowered TPF and TPS and raised DNS, in both caches alike.
+> INT4-versus-BF16 comparisons inside one run stay consistent; absolute TPF,
+> TPS, and DNS are not the model's. See the run status for the fix and its
+> rerun.
+
 ## Which number to cite
 
 | Question | Number | How it was measured | Details |

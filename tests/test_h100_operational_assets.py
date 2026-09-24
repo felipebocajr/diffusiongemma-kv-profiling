@@ -86,8 +86,10 @@ def test_image_and_workflow_validate_before_publish() -> None:
         "vllm/utils/torch_utils.py",
         "vllm/v1/kv_cache_interface.py",
         "vllm/v1/worker/gpu/model_runner.py",
+        "vllm/v1/attention/backends/flash_attn.py",
     ):
         assert f"cmp -s /tmp/vllm/{source_path}" in dockerfile
+        assert f"install -m 0644 /tmp/vllm/{source_path}" in dockerfile
     assert "python3 -m pip check" in dockerfile
     assert workflow.index("Build a local candidate without publishing it") < workflow.index(
         "Publish the validated release image"
@@ -179,3 +181,22 @@ def test_packed_reader_register_budget_gates_ci_and_the_image() -> None:
         assert audit_command in workflow, workflow_name
     # The image ships the pod-side timing diagnostic next to the runner.
     assert "scripts/bench_packed_reader.py ./scripts/" in dockerfile
+
+
+def test_the_image_applies_every_overlay_to_verified_pinned_sources() -> None:
+    dockerfile = (ROOT / "docker" / "h100-fp8-int4.Dockerfile").read_text(encoding="utf-8")
+    for patch in sorted((ROOT / "patches" / "vllm").glob("*.patch")):
+        assert f"apply --check /opt/dgkv/patches/vllm/{patch.name}" in dockerfile
+        assert f"git -C /tmp/vllm apply /opt/dgkv/patches/vllm/{patch.name}" in dockerfile
+    assert "COPY patches/flash-attention ./patches/flash-attention" in dockerfile
+    fa_commit = "803020a8fa15407871341d41eba4919ade2ee1ee"
+    assert f"checkout --detach {fa_commit}" in dockerfile
+    assert "> /opt/dgkv/FLASH_ATTENTION_COMMIT" in dockerfile
+    # The installed FA4 source must be the pinned one, with vLLM's import
+    # rewrite, before the overlay replaces it.
+    rewrite = "sed 's/flash_attn\\.cute/vllm.vllm_flash_attn.cute/g'"
+    verify = dockerfile.index('| cmp -s - "$FA4_MASK"')
+    apply = dockerfile.index("apply /opt/dgkv/patches/flash-attention/0001-fa4-dynamic-causal-local-window.patch")
+    install = dockerfile.index('install -m 0644 /tmp/fa4-mask.py "$FA4_MASK"')
+    assert dockerfile.count(rewrite) == 2 and verify < apply < install
+    assert "vllm_flash_attn/cute/__pycache__/mask.*.pyc" in dockerfile

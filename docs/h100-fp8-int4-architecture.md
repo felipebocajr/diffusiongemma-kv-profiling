@@ -88,6 +88,23 @@ A causal prompt or finalized canvas becomes persistent only after the layer
 output has been computed, so the same tokens cannot appear in both attention
 branches.
 
+The current tokens attend each other causally in a prompt prefill or canvas
+commit and bidirectionally in a denoise step. One GPU flag per request,
+FA4's `dynamic_causal`, decides which, and it counts only in a kernel mode
+that reads it. `layout.current_attention_mask` chooses that mode, as the
+patched vLLM backend does for `KV_BF16`:
+
+- A global layer uses FA4's causal mode, whose mask applies the flag per
+  request.
+- A sliding layer keeps the symmetric `(w-1, w-1)` window of its denoise
+  steps. The local mask applies the flag since flash-attention#154, the FA4
+  overlay.
+
+The pinned vLLM passed the flag in modes that ignore it, so both caches ran
+every causal pass bidirectionally until patch `0006`
+(`diagnostics/attention-causality-20260924T081326Z`). The prefix branch needs
+no flag, because every committed key precedes every query.
+
 ## Numerical-validation data flow
 
 ```mermaid
@@ -293,10 +310,18 @@ The current repository contains:
   complete-cache materialization, attention fallback, CPU sampling, or
   denoiser write is observed in `src/dgkv/int4_runtime/telemetry.py`;
 - the pinned experiment configuration in `configs/h100_fp8_int4.yaml`;
-- vLLM patches `0001` through `0005`, which register the cache dtype,
-  allocate half-width pages and GPU metadata, expose normalized pre-RoPE K,
-  enforce the 512-token main-request EOS floor, limit causal writes at the first
-  eligible EOS, and export schema-2 per-step/component telemetry;
+- vLLM patches `0001` through `0006`, which:
+  - register the cache dtype;
+  - allocate half-width pages and GPU metadata;
+  - expose normalized pre-RoPE K;
+  - enforce the 512-token main-request EOS floor;
+  - limit causal writes at the first eligible EOS;
+  - export schema-2 per-step/component telemetry;
+  - pass the per-request causal flag where FA4 reads it, keep it an int32
+    buffer that CUDA graphs read live, and add the stopping rule's argmax
+    check (upstream vllm#46659, vllm#51994, vLLM b136cc2);
+- the FA4 overlay `patches/flash-attention/0001` (upstream
+  flash-attention#154), which makes FA4's local mask read that flag;
 - `triton_kernels.py`, `prefix_attention.py` and `vllm_backend.py`, which
   implement the packed writer, the once-per-step prefix rebuild and its chunked
   FA4 attention, complete-cache validation materialization, the packed tiled

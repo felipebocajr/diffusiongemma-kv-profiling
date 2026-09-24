@@ -77,6 +77,21 @@ def validate_vllm_profile_sources(
     }
 
 
+def validate_flash_causal_source(flash_forward_source: str) -> None:
+    """The FA backend must pass the per-request causal flag where FA4 reads it.
+
+    The pinned vLLM called FA4 with ``causal=False`` in every layer.  The
+    windowless non-causal mode never reads ``dynamic_causal``, so each prompt
+    prefill and canvas commit attended bidirectionally in the global layers
+    (vllm#46659, fixed by patch 0006).
+    """
+    if "causal = not has_window" not in flash_forward_source:
+        raise ReleaseAuditError(
+            "installed FlashAttention backend passes the per-request causal flag in a "
+            "mode FA4 never reads; patch 0006 (vllm#46659) is missing"
+        )
+
+
 def _read_pinned_vllm_commit(expected: str) -> str:
     if not VLLM_COMMIT_PATH.is_file() or VLLM_COMMIT_PATH.is_symlink():
         raise ReleaseAuditError("release image is missing the regular VLLM_COMMIT file")
@@ -151,10 +166,12 @@ def run_release_audit(config: H100INT4Config) -> dict[str, Any]:
             f"CUSTOM backend resolves to {backend_path}; expected {config.int4_backend_class}"
         )
 
+    flash_forward_source = inspect.getsource(FlashAttentionImpl.forward)
     source_evidence = validate_vllm_profile_sources(
         inspect.getsource(GPUModelRunner.profile_run),
-        inspect.getsource(FlashAttentionImpl.forward),
+        flash_forward_source,
     )
+    validate_flash_causal_source(flash_forward_source)
 
     # Exercise the real installed DGKV method, bypassing its GPU-only
     # constructor.  Every inference-only argument explodes on access, proving
@@ -189,6 +206,7 @@ def run_release_audit(config: H100INT4Config) -> dict[str, Any]:
         "activation_dtype": config.model_dtype,
         "attention_backend_path": backend_path,
         "int4_rope_contract": "query_only_rotation_before_backend",
+        "attention_causal_contract": "fa4_causal_mode_for_windowless_layers",
         "profile_contract": {
             "vllm_dummy_run_uses_skip_attn": True,
             "flash_attention_zero_fills_without_metadata": True,

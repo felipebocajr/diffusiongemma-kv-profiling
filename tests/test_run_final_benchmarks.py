@@ -93,16 +93,20 @@ def test_int4_never_runs_under_graphs() -> None:
     assert [e.name for e in final.EXECUTIONS if e.graphs] == ["bf16-default"]
 
 
-def test_the_gate_runs_first_and_selection_keeps_the_canonical_order() -> None:
+def test_the_gates_run_first_and_selection_keeps_the_canonical_order() -> None:
     assert [e.name for e in final.EXECUTIONS] == [
+        "attention-gate",
         "int4-validate",
         "bf16-default",
         "int4-eager",
         "bf16-eager",
     ]
-    assert final.EXECUTIONS[0].mode == CACHE_MODE_VALIDATE and not final.EXECUTIONS[0].benchmarks
-    chosen = final.selected_executions(["bf16-eager", "int4-validate"])
-    assert [e.name for e in chosen] == ["int4-validate", "bf16-eager"]
+    attention, int4 = final.EXECUTIONS[:2]
+    assert attention.mode == final.ATTENTION_GATE_MODE and not attention.graphs and not attention.benchmarks
+    assert int4.mode == CACHE_MODE_VALIDATE and not int4.benchmarks
+    assert final.GATES == ("attention-gate", "int4-validate")
+    chosen = final.selected_executions(["bf16-eager", "int4-validate", "attention-gate"])
+    assert [e.name for e in chosen] == ["attention-gate", "int4-validate", "bf16-eager"]
     with pytest.raises(final.FinalRunError, match="unsupported"):
         final.selected_executions(["bogus"])
 
@@ -115,8 +119,36 @@ def test_the_protocol_records_every_departure_from_the_pinned_config() -> None:
     assert protocol["t_fwd"]["output_tokens"] == 2048
     assert protocol["gate"]["context_tokens"] == 9216
     assert protocol["quality"]["max_tokens"] == 8192
-    assert len(protocol["executions"]) == 4
+    assert len(protocol["executions"]) == 5
     json.dumps(protocol)
+
+
+def test_the_protocol_records_the_attention_fixes_and_their_guards() -> None:
+    attention = final.protocol()["attention"]
+    assert [fix["id"] for fix in attention["fixes"]] == [
+        "vllm#46659",
+        "flash-attention#154",
+        "vllm#51994",
+        "vllm b136cc2",
+    ]
+    assert attention["gate"] == "attention-gate"
+    assert attention["step_guard"] == {"examples": 32, "max_mean_steps_per_full_canvas": 16.0}
+
+
+def test_the_image_patches_are_recorded_by_content(tmp_path: Path) -> None:
+    (tmp_path / "patches" / "vllm").mkdir(parents=True)
+    (tmp_path / "patches" / "flash-attention").mkdir()
+    (tmp_path / "patches" / "vllm" / "0006-x.patch").write_bytes(b"six")
+    (tmp_path / "patches" / "flash-attention" / "0001-y.patch").write_bytes(b"one")
+    (tmp_path / "FLASH_ATTENTION_COMMIT").write_text("803020a8\n")
+    assert final.image_patches(tmp_path) == {
+        "patches": {
+            "flash-attention/0001-y.patch": hashlib.sha256(b"one").hexdigest(),
+            "vllm/0006-x.patch": hashlib.sha256(b"six").hexdigest(),
+        },
+        "flash_attention_commit": "803020a8",
+    }
+    assert final.image_patches(tmp_path / "missing") == {"patches": {}, "flash_attention_commit": None}
 
 
 class _Tokenizer:
@@ -253,10 +285,18 @@ class _Output:
 class _LLM:
     """Answers each prompt from a script and writes the engine's telemetry line."""
 
-    def __init__(self, telemetry_path: Path, answers: list[list[int]], int4: dict | None = None) -> None:
+    def __init__(
+        self,
+        telemetry_path: Path,
+        answers: list[list[int]],
+        int4: dict | None = None,
+        canvas_steps: int | None = None,
+    ) -> None:
         self.telemetry_path = telemetry_path
         self.answers = answers
         self.int4 = int4
+        # With per-step telemetry: two full canvases of this many steps, then a partial one.
+        self.canvas_steps = canvas_steps
         self.calls = 0
 
     def generate(self, prompt: dict, sampling: Any, use_tqdm: bool = False) -> list[_Output]:
@@ -264,7 +304,12 @@ class _LLM:
         request_id = str(self.calls)
         token_ids = self.answers[self.calls % len(self.answers)]
         self.calls += 1
-        extra = {} if self.int4 is None else {"int4_runtime": dict(self.int4)}
+        extra: dict[str, Any] = {} if self.int4 is None else {"int4_runtime": dict(self.int4)}
+        if self.canvas_steps is not None:
+            extra["steps"] = [
+                {"phase": "causal_append", "canvas_index": canvas, "step_in_canvas": steps, "finalized_tokens": tokens}
+                for canvas, steps, tokens in ((1, self.canvas_steps, 256), (2, self.canvas_steps, 256), (3, 3, 40))
+            ]
         with self.telemetry_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(_telemetry(f"{request_id}-beef", len(token_ids), **extra)) + "\n")
         return [_Output(request_id, token_ids)]
@@ -403,6 +448,51 @@ def test_no_thought_channel_in_the_first_answers_aborts(tmp_path: Path) -> None:
     assert len(final.read_jsonl(tmp_path / "gsm8k.jsonl")) == final.THINKING_GUARD_EXAMPLES
 
 
+def test_full_canvas_steps_come_from_commits_of_whole_canvases() -> None:
+    telemetry = _telemetry(
+        "r",
+        steps=[
+            {"phase": "denoise", "canvas_index": 1, "step_in_canvas": 1, "finalized_tokens": 0},
+            {"phase": "causal_append", "canvas_index": 1, "step_in_canvas": 12, "finalized_tokens": 256},
+            {"phase": "causal_append", "canvas_index": 2, "step_in_canvas": 5, "finalized_tokens": 100},
+        ],
+    )
+    assert final.full_canvas_steps(telemetry) == [12]
+    assert final.full_canvas_steps(_telemetry("r")) == []
+
+
+def test_canvases_as_slow_as_an_ignored_causal_flag_stop_the_execution(tmp_path: Path) -> None:
+    llm = _LLM(tmp_path / "t.jsonl", [[100, 7, 101, 500]], canvas_steps=26)
+    with pytest.raises(final.FinalRunError, match="not honoring the per-request causal flag"):
+        _benchmark(tmp_path, "gsm8k", llm, CACHE_MODE_BF16, gsm8k=final.STEP_GUARD_EXAMPLES + 3)
+    # Evidence first: every example up to the verdict is on disk.
+    assert len(final.read_jsonl(tmp_path / "gsm8k.jsonl")) == final.STEP_GUARD_EXAMPLES
+
+
+def test_canvases_with_the_flag_honored_pass_the_step_guard(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    llm = _LLM(tmp_path / "t.jsonl", [[100, 7, 101, 500]], canvas_steps=11)
+    summary = _benchmark(tmp_path, "gsm8k", llm, CACHE_MODE_BF16, gsm8k=final.STEP_GUARD_EXAMPLES + 3)
+    assert summary["generated_this_attempt"] == final.STEP_GUARD_EXAMPLES + 3
+    assert "[step-guard] 11.0 denoising steps per full canvas over 64 canvases" in capsys.readouterr().out
+
+
+def test_the_step_guard_spans_the_benchmarks_of_an_attempt(tmp_path: Path) -> None:
+    guard: Counter[str] = Counter()
+    llm = _LLM(tmp_path / "t.jsonl", [[100, 7, 101, 500]], canvas_steps=26)
+    _benchmark(tmp_path, "gsm8k", llm, CACHE_MODE_BF16, guard=guard, gsm8k=20)
+    llm_code = _LLM(tmp_path / "t.jsonl", [[100, 7, 101, 600, 106]], canvas_steps=26)
+    llm_code.calls = llm.calls
+    with pytest.raises(final.FinalRunError, match="per-request causal flag"):
+        _benchmark(tmp_path, "humaneval", llm_code, CACHE_MODE_BF16, guard=guard, gsm8k=20, humaneval=20)
+    assert len(final.read_jsonl(tmp_path / "humaneval.jsonl")) == final.STEP_GUARD_EXAMPLES - 20
+
+
+def test_the_step_guard_does_not_judge_without_full_canvases(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    llm = _LLM(tmp_path / "t.jsonl", [[100, 7, 101, 500]])
+    _benchmark(tmp_path, "gsm8k", llm, CACHE_MODE_BF16, gsm8k=final.STEP_GUARD_EXAMPLES)
+    assert "no full canvas" in capsys.readouterr().out
+
+
 _VALID_INT4 = {
     "request_valid": True,
     "attention_fallbacks": 0,
@@ -467,13 +557,16 @@ def _child(outcomes: dict[str, int | str], ran: list[str]):
     return run_child
 
 
-def test_a_failed_gate_stops_the_run(tmp_path: Path) -> None:
+@pytest.mark.parametrize("gate", ["attention-gate", "int4-validate"])
+def test_a_failed_gate_stops_the_run(tmp_path: Path, gate: str) -> None:
     root = _new_root(tmp_path)
     ran: list[str] = []
-    ok = final.run(root, list(final.EXECUTIONS), "abc", run_child=_child({"int4-validate": 1}, ran),
+    ok = final.run(root, list(final.EXECUTIONS), "abc", run_child=_child({gate: 1}, ran),
                    wait_for_idle_gpu=lambda: None)
-    assert not ok and ran == ["int4-validate#1"]
-    assert json.loads((root / "done").read_text()) == {"int4-validate": 1}
+    expected = ["attention-gate#1"] if gate == "attention-gate" else ["attention-gate#1", "int4-validate#1"]
+    assert not ok and ran == expected
+    exits = json.loads((root / "done").read_text())
+    assert exits[gate] == 1 and list(exits)[-1] == gate
     assert (root / "SHA256SUMS").is_file()
 
 
@@ -483,7 +576,7 @@ def test_other_failures_do_not_stop_the_remaining_executions(tmp_path: Path) -> 
     ok = final.run(root, list(final.EXECUTIONS), "abc", run_child=_child({"bf16-default": "silent"}, ran),
                    wait_for_idle_gpu=lambda: None)
     assert not ok
-    assert ran == ["int4-validate#1", "bf16-default#1", "int4-eager#1", "bf16-eager#1"]
+    assert ran == ["attention-gate#1", "int4-validate#1", "bf16-default#1", "int4-eager#1", "bf16-eager#1"]
     session = json.loads((root / "run.json").read_text())["sessions"][-1]
     assert session["exits"]["bf16-default"] == "silent" and session["exits"]["bf16-eager"] == 0
 
@@ -502,12 +595,73 @@ def test_a_resumed_run_skips_completed_executions_and_numbers_attempts(tmp_path:
 
 def test_int4_never_runs_before_the_gate_has_passed(tmp_path: Path) -> None:
     root = _new_root(tmp_path)
+    (root / "attention-gate").mkdir()
+    (root / "attention-gate" / "complete").write_text("{}")
     ran: list[str] = []
     ok = final.run(root, final.selected_executions(["int4-eager", "bf16-eager"]), "abc",
                    run_child=_child({}, ran), wait_for_idle_gpu=lambda: None)
     assert not ok and ran == ["bf16-eager#1"]
     exits = json.loads((root / "run.json").read_text())["sessions"][-1]["exits"]
-    assert "gate has not passed" in exits["int4-eager"]
+    assert "INT4 gate has not passed" in exits["int4-eager"]
+
+
+def test_nothing_runs_before_the_attention_gate_has_passed(tmp_path: Path) -> None:
+    root = _new_root(tmp_path)
+    ran: list[str] = []
+    ok = final.run(root, final.selected_executions(["int4-validate", "bf16-eager"]), "abc",
+                   run_child=_child({}, ran), wait_for_idle_gpu=lambda: None)
+    assert not ok and ran == []
+    exits = json.loads((root / "run.json").read_text())["sessions"][-1]["exits"]
+    assert all("attention gate has not passed" in exits[name] for name in ("int4-validate", "bf16-eager"))
+
+
+def test_a_diagnostic_execution_needs_no_attention_gate(tmp_path: Path) -> None:
+    # The Triton diagnostic reuses ``run`` with its own execution.
+    root = _new_root(tmp_path)
+    ran: list[str] = []
+    diagnostic = final.Execution("bf16-eager-triton", CACHE_MODE_BF16, graphs=False, benchmarks=True,
+                                 timeout_seconds=60)
+    assert final.run(root, [diagnostic], "abc", run_child=_child({}, ran), wait_for_idle_gpu=lambda: None)
+    assert ran == ["bf16-eager-triton#1"]
+
+
+def _gate_result(passed: bool) -> dict[str, Any]:
+    case = {"layer_index": 14, "form": "current", "prefix_tokens": 0, "causal": True, "num_splits": 0, "passed": passed}
+    return {
+        "passed": passed,
+        "failed_cases": int(not passed),
+        "cases": [case],
+        "max_tolerance_ratio": 0.3,
+        "image": {"fixes": [{"fix": "vllm#46659", "present": True}], "passed": True},
+    }
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_the_attention_gate_records_its_evidence_before_its_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, passed: bool
+) -> None:
+    from dgkv.int4_runtime import causal_gate
+
+    seen: dict[str, Any] = {}
+
+    def fake_gate(config: Any) -> dict[str, Any]:
+        seen["config"] = config
+        return _gate_result(passed)
+
+    monkeypatch.setattr(final, "CONFIG", ROOT / "configs" / "h100_fp8_int4.yaml")
+    monkeypatch.setattr(causal_gate, "run_causal_gate", fake_gate)
+    root = _new_root(tmp_path)
+    execution = final.BY_NAME["attention-gate"]
+    if passed:
+        final._measure(execution, root, "abc", 1)
+    else:
+        with pytest.raises(final.FinalRunError, match="FA4 causal gate failed.*layer 14 current"):
+            final._measure(execution, root, "abc", 1)
+    evidence = json.loads((root / "attention-gate" / "attention_gate_attempt_01.json").read_text())
+    assert evidence["passed"] is passed and evidence["script_commit"] == "abc" and evidence["attempt"] == 1
+    assert (root / "attention-gate" / "complete").is_file() is passed
+    # The gate judges with the tolerances the other H100 gates use.
+    assert seen["config"].direct_attention_rtol == BASE.direct_attention_rtol
 
 
 def test_a_child_can_be_another_script_taking_the_child_arguments(tmp_path: Path) -> None:

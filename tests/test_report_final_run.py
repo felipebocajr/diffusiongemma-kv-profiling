@@ -126,12 +126,43 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
 
-def _build(tmp_path: Path, *, moe: str = "TRITON", default_eager: bool = False) -> Path:
+_FIXES = ("vllm#46659", "vllm#51994", "vllm#51994", "vllm b136cc2", "flash-attention#154")
+
+
+def _attention_gate(root: Path, *, passed: bool = True, missing: tuple[str, ...] = ()) -> None:
+    """The evidence ``causal_gate.run_causal_gate`` writes, reduced to what the report reads."""
+    directory = root / "attention-gate"
+    directory.mkdir(exist_ok=True)
+    # A failed gate fails one case; the rest pass.
+    cases = [
+        {"passed": passed or index > 0, "max_tolerance_ratio": 0.4, "flipped_flag_violations": 900}
+        for index in range(28)
+    ]
+    fixes = [{"fix": fix, "present": fix not in missing} for fix in _FIXES]
+    (directory / "attention_gate_attempt_01.json").write_text(
+        json.dumps({
+            "passed": passed and not missing,
+            "failed_cases": sum(not case["passed"] for case in cases),
+            "cases": cases,
+            "max_tolerance_ratio": 0.4,
+            "min_flipped_flag_violations": 900,
+            "image": {"fixes": fixes, "passed": not missing},
+        }),
+        encoding="utf-8",
+    )
+    (directory / "complete").write_text("{}")
+
+
+def _build(tmp_path: Path, *, moe: str = "TRITON", default_eager: bool = False, pre_fix: bool = False) -> Path:
     root = tmp_path / "final-run-test"
     root.mkdir()
+    protocol: dict[str, Any] = {"max_model_len": 9216}
+    if not pre_fix:
+        protocol["attention"] = {"fixes": [{"id": fix} for fix in _FIXES], "gate": "attention-gate"}
+        _attention_gate(root)
     (root / "run.json").write_text(
         json.dumps({"script_commit": "abc", "image_reference": "img", "gpu": {"name": "H100"},
-                    "protocol": {"max_model_len": 9216}}),
+                    "protocol": protocol}),
         encoding="utf-8",
     )
     gate = root / "int4-validate"
@@ -233,6 +264,63 @@ def test_no_int4_result_stands_without_a_passed_gate(tmp_path: Path) -> None:
     (root / "int4-validate" / "complete").unlink()
     with pytest.raises(report.ReportError, match="gate did not complete"):
         report.analyze(root, expected=SIZES)
+
+
+def test_no_number_stands_without_a_passed_attention_gate(tmp_path: Path) -> None:
+    root = _build(tmp_path)
+    _attention_gate(root, missing=("flash-attention#154",))
+    with pytest.raises(report.ReportError, match="did not pass"):
+        report.analyze(root, expected=SIZES)
+    _attention_gate(root, passed=False)
+    with pytest.raises(report.ReportError, match="did not pass"):
+        report.analyze(root, expected=SIZES)
+    (root / "attention-gate" / "complete").unlink()
+    with pytest.raises(report.ReportError, match="attention gate did not complete"):
+        report.analyze(root, expected=SIZES)
+
+
+def test_the_gate_and_the_fixes_are_reported(tmp_path: Path) -> None:
+    analysis = report.analyze(_build(tmp_path), expected=SIZES)
+    assert analysis["attention_gate"]["cases"] == 28 and not analysis["pre_fix"]
+    assert analysis["attention_gate"]["fixes"] == sorted(set(_FIXES))
+    text = report.render(analysis)
+    assert "per-request causal flag honored" in text and "Attention gate: FA4 matched" in text
+    assert "Pre-fix run" not in text
+
+
+def test_the_pre_fix_run_renders_only_under_its_label(tmp_path: Path) -> None:
+    (tmp_path / "old").mkdir()
+    (tmp_path / "new").mkdir()
+    root = _build(tmp_path / "old", pre_fix=True)
+    with pytest.raises(report.ReportError, match="--pre-fix"):
+        report.analyze(root, expected=SIZES)
+    analysis = report.analyze(root, expected=SIZES, pre_fix=True)
+    text = report.render(analysis)
+    assert "> **Pre-fix run.**" in text and "ignoring the per-request causal flag" in text
+    assert analysis["attention_gate"] is None and "Attention gate:" not in text
+    with pytest.raises(report.ReportError, match="carries the attention fixes"):
+        report.analyze(_build(tmp_path / "new"), expected=SIZES, pre_fix=True)
+
+
+def test_graphs_that_freeze_the_causal_flag_are_caught(tmp_path: Path) -> None:
+    root = _build(tmp_path)
+    # A default-mode canvas taking the steps of an ignored flag.
+    frozen = [
+        {**_example(i, True), "telemetry": _telemetry(str(i), [50, 25, 10], [256, 256, 238], discarded=1)}
+        for i in range(3)
+    ]
+    _write_jsonl(root / "bf16-default" / "gsm8k.jsonl", frozen)
+    notes = report.sanity(report.analyze(root, expected=SIZES))
+    assert any(note.startswith("FAIL GSM8K: default-mode DNS") and "live causal flag" in note for note in notes)
+    # About 9% more steps: worth a warning, far from a frozen flag's 150%.
+    close = [
+        {**_example(i, True), "telemetry": _telemetry(str(i), [22, 11, 4], [256, 256, 238], discarded=1)}
+        for i in range(3)
+    ]
+    _write_jsonl(root / "bf16-default" / "gsm8k.jsonl", close)
+    notes = report.sanity(report.analyze(root, expected=SIZES))
+    assert not any(note.startswith("FAIL GSM8K: default-mode") for note in notes)
+    assert any(note.startswith("WARN GSM8K: default-mode DNS") for note in notes)
 
 
 def test_an_incomplete_execution_is_refused(tmp_path: Path) -> None:

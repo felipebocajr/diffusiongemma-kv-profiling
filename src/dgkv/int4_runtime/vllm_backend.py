@@ -43,6 +43,7 @@ from dgkv.int4_runtime.layout import (
     READER_PARITY_ATOL_ENV,
     READER_PARITY_PATH_ENV,
     READER_PARITY_RTOL_ENV,
+    current_attention_mask,
     prefix_rebuild_rows,
     validation_prefix_length,
     validation_prefix_window,
@@ -178,6 +179,12 @@ class DGKVInt4MetadataBuilder(AttentionMetadataBuilder[DGKVInt4Metadata]):
             raise DGKVBackendError("INT4_CANVAS256 requires original token positions")
         if not isinstance(metadata.causal, torch.Tensor) or metadata.causal.numel() != 1:
             raise DGKVBackendError("INT4_CANVAS256 requires one GPU causal flag")
+        if metadata.causal.dtype != torch.int32:
+            # The model's persistent int32 buffer, never a cast copy: FA4 reads
+            # it on the GPU, and a copy would detach it from later updates.
+            raise DGKVBackendError(
+                f"INT4_CANVAS256 requires the int32 causal buffer, not {metadata.causal.dtype}"
+            )
         query_len = int(metadata.query_start_loc_cpu[1] - metadata.query_start_loc_cpu[0])
         if metadata.seq_lens_cpu_upper_bound is None:
             raise DGKVBackendError("INT4_CANVAS256 requires sequence lengths")
@@ -423,9 +430,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
         metadata: DGKVInt4Metadata,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        window = [-1, -1]
-        if self.sliding_window is not None:
-            window = [self.sliding_window - 1, self.sliding_window - 1]
+        causal, window = current_attention_mask(self.sliding_window)
         try:
             result, lse = self.flash_attn_varlen_func(
                 q=query,
@@ -437,7 +442,7 @@ class DGKVInt4Impl(AttentionImpl[DGKVInt4Metadata]):
                 max_seqlen_q=metadata.max_query_len,
                 max_seqlen_k=metadata.max_query_len,
                 softmax_scale=self.scale,
-                causal=False,
+                causal=causal,
                 dynamic_causal=metadata.causal,
                 window_size=window,
                 softcap=self.logits_soft_cap,

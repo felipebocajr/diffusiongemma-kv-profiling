@@ -193,7 +193,7 @@ def run_case(
     layer = layer_state(length, num_kv_heads, head_dim, rope, capacity=length + 256)
     payload = torch.zeros(2, num_blocks, BLOCK, num_kv_heads, head_dim // 2, dtype=torch.uint8)
     metadata = types.SimpleNamespace(
-        causal=torch.ones(1, dtype=torch.bool),
+        causal=torch.ones(1, dtype=torch.int32),
         positions=torch.arange(length, dtype=torch.int64),
         slot_mapping=torch.from_numpy(slot_mapping),
         block_table=torch.from_numpy(block_table),
@@ -303,7 +303,7 @@ def fault_fixture(fault: str) -> tuple[object, object, torch.Tensor, int, int]:
     layer = layer_state(length, num_kv_heads, head_dim, rope_cache(length + queries + 8, head_dim))
     payload = torch.zeros(2, num_blocks, BLOCK, num_kv_heads, head_dim // 2, dtype=torch.uint8)
     metadata = types.SimpleNamespace(
-        causal=torch.ones(1, dtype=torch.bool),
+        causal=torch.ones(1, dtype=torch.int32),
         positions=torch.arange(length, dtype=torch.int64),
         slot_mapping=torch.arange(length, dtype=torch.int64),
         block_table=torch.arange(num_blocks, dtype=torch.int32).reshape(1, -1),
@@ -449,7 +449,7 @@ def run_after_eos_case() -> None:
     def commit(start: int, count: int) -> None:
         positions = torch.arange(start, start + count, dtype=torch.int64)
         metadata = types.SimpleNamespace(
-            causal=torch.ones(1, dtype=torch.bool),
+            causal=torch.ones(1, dtype=torch.int32),
             positions=positions,
             slot_mapping=positions.clone(),
             block_table=block_table,

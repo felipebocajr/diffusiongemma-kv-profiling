@@ -88,6 +88,8 @@ jobs:
           git -C /tmp/vllm apply "$GITHUB_WORKSPACE/patches/vllm/0004-dgkv-min-output-contract.patch"
           git -C /tmp/vllm apply --check "$GITHUB_WORKSPACE/patches/vllm/0005-dgkv-profile-breakdown.patch"
           git -C /tmp/vllm apply "$GITHUB_WORKSPACE/patches/vllm/0005-dgkv-profile-breakdown.patch"
+          git -C /tmp/vllm apply --check "$GITHUB_WORKSPACE/patches/vllm/0006-dgkv-fa4-causal-and-stability.patch"
+          git -C /tmp/vllm apply "$GITHUB_WORKSPACE/patches/vllm/0006-dgkv-fa4-causal-and-stability.patch"
           git -C /tmp/vllm diff --check
           python3 -m compileall -q \
             /tmp/vllm/vllm/config/cache.py \
@@ -95,20 +97,33 @@ jobs:
             /tmp/vllm/vllm/model_executor/models/gemma4.py \
             /tmp/vllm/vllm/utils/torch_utils.py \
             /tmp/vllm/vllm/v1/kv_cache_interface.py \
-            /tmp/vllm/vllm/v1/worker/gpu/model_runner.py
+            /tmp/vllm/vllm/v1/worker/gpu/model_runner.py \
+            /tmp/vllm/vllm/v1/attention/backends/flash_attn.py
           python3 -m compileall -q \
             "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/triton_kernels.py" \
             "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/vllm_backend.py" \
             "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/vllm_plugin.py" \
             "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/profiling.py" \
-            "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/profile_report.py"
+            "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/profile_report.py" \
+            "$GITHUB_WORKSPACE/src/dgkv/int4_runtime/causal_gate.py"
+      - name: Apply the FA4 overlay to the pinned flash-attention
+        run: |
+          set -Eeuo pipefail
+          git clone --filter=blob:none --no-checkout https://github.com/vllm-project/flash-attention.git /tmp/flash-attention
+          git -C /tmp/flash-attention fetch --depth=1 origin 803020a8fa15407871341d41eba4919ade2ee1ee
+          git -C /tmp/flash-attention checkout --detach 803020a8fa15407871341d41eba4919ade2ee1ee
+          git -C /tmp/flash-attention apply --check "$GITHUB_WORKSPACE/patches/flash-attention/0001-fa4-dynamic-causal-local-window.patch"
+          git -C /tmp/flash-attention apply "$GITHUB_WORKSPACE/patches/flash-attention/0001-fa4-dynamic-causal-local-window.patch"
+          git -C /tmp/flash-attention diff --check
+          python3 -m compileall -q /tmp/flash-attention/flash_attn/cute/mask.py
       # compileall proves the patches parse; it cannot prove the patched request
       # lifecycle behaves.  This drives the real hooks against vLLM's synthetic
-      # warmup and profiler batches on CPU.
-      - name: Audit the patched telemetry request lifecycle
+      # warmup and profiler batches on CPU, and runs the patched FlashAttention
+      # backend's causal-flag rule.
+      - name: Audit the patched telemetry request lifecycle and causal-flag rule
         env:
           DGKV_PATCHED_VLLM_ROOT: /tmp/vllm
         run: |
           set -Eeuo pipefail
           uv sync --locked --extra dev
-          uv run pytest tests/test_dgkv_v1_lifecycle.py -q
+          uv run pytest tests/test_dgkv_v1_lifecycle.py tests/test_fa4_causal_contract.py -q

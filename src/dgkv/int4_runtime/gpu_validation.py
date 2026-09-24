@@ -347,7 +347,7 @@ def _committed_fixture(
         capacity=capacity, block_size=config.block_size, logical_start=0, count=length
     )
     metadata = SimpleNamespace(
-        causal=torch.ones(1, dtype=torch.bool, device="cuda"),
+        causal=torch.ones(1, dtype=torch.int32, device="cuda"),
         positions=torch.arange(length, dtype=torch.int64, device="cuda"),
         seq_lens=torch.tensor([length], dtype=torch.int32, device="cuda"),
         query_start_loc=torch.tensor([0, length], dtype=torch.int32, device="cuda"),
@@ -422,7 +422,7 @@ def _validate_case(
     rope = _rope_cache(length + 8, geometry.head_dim)
     layer.dgkv_rope_cos_sin_cache = torch.from_numpy(rope).cuda()
     metadata = SimpleNamespace(
-        causal=torch.ones(1, dtype=torch.bool, device="cuda"),
+        causal=torch.ones(1, dtype=torch.int32, device="cuda"),
         seq_lens=torch.tensor([length], dtype=torch.int32, device="cuda"),
         query_start_loc=torch.tensor([0, length], dtype=torch.int32, device="cuda"),
         positions=torch.arange(length, dtype=torch.int32, device="cuda"),
@@ -701,7 +701,7 @@ def _validate_eos_intra_canvas_case(torch: Any, config: H100INT4Config) -> dict[
         count=eos_valid_tokens,
     )
     metadata = SimpleNamespace(
-        causal=torch.ones(1, dtype=torch.bool, device="cuda"),
+        causal=torch.ones(1, dtype=torch.int32, device="cuda"),
         positions=torch.arange(
             prompt_tokens, prompt_tokens + eos_valid_tokens, dtype=torch.int32, device="cuda"
         ),
@@ -788,7 +788,7 @@ def _validate_slot_reuse_case(torch: Any, config: H100INT4Config) -> dict[str, A
             count=count,
         )
         metadata = SimpleNamespace(
-            causal=torch.ones(1, dtype=torch.bool, device="cuda"),
+            causal=torch.ones(1, dtype=torch.int32, device="cuda"),
             positions=torch.arange(count, dtype=torch.int32, device="cuda"),
             slot_mapping=torch.from_numpy(slot_mapping).cuda(),
             block_table=torch.from_numpy(block_table).cuda(),
@@ -861,7 +861,7 @@ def _direct_fixture_without_shadow(
         count=length,
     )
     metadata = SimpleNamespace(
-        causal=torch.ones(1, dtype=torch.bool, device="cuda"),
+        causal=torch.ones(1, dtype=torch.int32, device="cuda"),
         positions=torch.arange(length, dtype=torch.int32, device="cuda"),
         seq_lens=torch.tensor([length], dtype=torch.int32, device="cuda"),
         query_start_loc=torch.tensor([0, length], dtype=torch.int32, device="cuda"),
@@ -999,7 +999,7 @@ def _validate_direct_mechanism_cases(
     noncausal_layer.dgkv_pending_valid_tokens.fill_(1)
     noncausal_layer.dgkv_group_state[0, 0] = 1
     noncausal_metadata = SimpleNamespace(
-        causal=torch.zeros(1, dtype=torch.bool, device="cuda"),
+        causal=torch.zeros(1, dtype=torch.int32, device="cuda"),
         positions=torch.zeros(1, dtype=torch.int32, device="cuda"),
         slot_mapping=torch.zeros(1, dtype=torch.int64, device="cuda"),
         block_table=torch.zeros((1, 1), dtype=torch.int32, device="cuda"),
@@ -1238,7 +1238,7 @@ def _after_eos_step_case(
         count=eos_valid,
     )
     canvas = SimpleNamespace(
-        causal=torch.ones(1, dtype=torch.bool, device="cuda"),
+        causal=torch.ones(1, dtype=torch.int32, device="cuda"),
         positions=torch.arange(prompt, prompt + eos_valid, dtype=torch.int64, device="cuda"),
         seq_lens=torch.tensor([prompt + eos_valid], dtype=torch.int32, device="cuda"),
         query_start_loc=torch.tensor([0, eos_valid], dtype=torch.int32, device="cuda"),

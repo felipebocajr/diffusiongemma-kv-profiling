@@ -23,6 +23,10 @@ Every benchmark metric is averaged per sample, as Table 4 does:
 Forward time comes from the pinned PG-19 prompt: 4,096 input tokens and 2,048
 forced output tokens, the request clock less prefill spread over every forward
 that ran.  It is the median of the timed repeats.  TPS (Eq. 12) = TPF / t_fwd.
+
+A run stands only with its attention gate: the image must honor the
+per-request causal flag that the pinned vLLM ignored.  ``--pre-fix`` renders
+the one final run made before the fix, labelled as such.
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ from typing import Any
 
 from dgkv.int4_runtime.experiment_worker import _paired_binary_statistics
 
+ATTENTION_GATE = "attention-gate"
 GATE = "int4-validate"
 # Display order: the fastest configuration first, the two eager ones last.
 EXECUTIONS = (
@@ -67,6 +72,11 @@ REPORT_T_FWD_MS = 13.56
 LIMIT_WARNING_RATE = 0.02
 T_FWD_SPREAD_WARNING = 0.05
 OUTLIER_FACTOR = 3.0
+# Graphs and eager run the same attention, so their denoising steps must agree.
+# A FULL CUDA graph that froze the causal flag at capture would not: the flag
+# decides whether a canvas takes about 11 steps or about 26.
+MODE_AGREEMENT_WARNING = 0.05
+MODE_AGREEMENT_FAILURE = 0.15
 _MOE = re.compile(r"Using (\w+) Fp8 MoE backend")
 _JIT_WARNING = re.compile(r"WARNING.*jit_monitor")
 
@@ -275,6 +285,27 @@ def gate_summary(directory: Path) -> dict[str, Any]:
     }
 
 
+def attention_gate_summary(directory: Path) -> dict[str, Any]:
+    if not (directory / "complete").is_file():
+        raise ReportError("the attention gate did not complete; no number stands without it")
+    path = _latest(directory, "attention_gate_attempt_*.json")
+    if path is None:
+        raise ReportError("the attention gate recorded no evidence")
+    gate = json.loads(path.read_text(encoding="utf-8"))
+    if gate.get("passed") is not True or gate.get("failed_cases") != 0:
+        raise ReportError("the attention gate did not pass")
+    missing = [item["fix"] for item in gate["image"]["fixes"] if not item["present"]]
+    if missing:
+        raise ReportError(f"the image lacks {missing}")
+    return {
+        "passed": True,
+        "cases": len(gate["cases"]),
+        "max_tolerance_ratio": gate["max_tolerance_ratio"],
+        "min_flipped_flag_violations": gate["min_flipped_flag_violations"],
+        "fixes": sorted({item["fix"] for item in gate["image"]["fixes"]}),
+    }
+
+
 def memory_table(formal_root: Path | None) -> list[dict[str, Any]]:
     """Capacity-only KV bytes from the formal run, which thinking cannot change."""
     if formal_root is None:
@@ -298,7 +329,21 @@ def analyze(
     formal_root: Path | None = None,
     *,
     expected: dict[str, int] | None = None,
+    pre_fix: bool = False,
 ) -> dict[str, Any]:
+    run_path = root / "run.json"
+    if not run_path.is_file():
+        raise ReportError(f"{root} is not a final-run root: it has no run.json")
+    run = json.loads(run_path.read_text(encoding="utf-8"))
+    fixes = run.get("protocol", {}).get("attention")
+    if pre_fix and fixes is not None:
+        raise ReportError("--pre-fix names a run whose image carries the attention fixes")
+    if not pre_fix and fixes is None:
+        raise ReportError(
+            "run.json records no attention fixes: FA4 ignored the causal flag in this run; "
+            "render it with --pre-fix"
+        )
+    attention = None if pre_fix else attention_gate_summary(root / ATTENTION_GATE)
     counts = {slug: examples for slug, _, examples in BENCHMARKS}
     counts.update(expected or {})
     executions: dict[str, Any] = {}
@@ -348,7 +393,9 @@ def analyze(
             pairs.append(pair)
     return {
         "root": str(root),
-        "run": json.loads((root / "run.json").read_text(encoding="utf-8")),
+        "run": run,
+        "pre_fix": pre_fix,
+        "attention_gate": attention,
         "gate": gate_summary(root / GATE),
         "executions": executions,
         "pairs": pairs,
@@ -399,6 +446,22 @@ def sanity(analysis: dict[str, Any]) -> list[str]:
                     f"WARN {label} {name_}: {summary['slow_requests']} requests over "
                     f"{OUTLIER_FACTOR:g}x the median forward time"
                 )
+    # Graphs against eager: the same attention must take the same steps.
+    for slug, name_, _ in BENCHMARKS:
+        eager = analysis["executions"]["bf16-eager"]["benchmarks"][slug]
+        graphs = analysis["executions"]["bf16-default"]["benchmarks"][slug]
+        for metric in ("dns", "tpf"):
+            change = abs(graphs[metric] - eager[metric]) / eager[metric]
+            if change > MODE_AGREEMENT_FAILURE:
+                notes.append(
+                    f"FAIL {name_}: default-mode {metric.upper()} {graphs[metric]:.2f} differs from eager "
+                    f"{eager[metric]:.2f} by {change:.0%}; a CUDA graph is not reading the live causal flag"
+                )
+            elif change > MODE_AGREEMENT_WARNING:
+                notes.append(
+                    f"WARN {name_}: default-mode {metric.upper()} {graphs[metric]:.2f} differs from eager "
+                    f"{eager[metric]:.2f} by {change:.0%}"
+                )
     return notes
 
 
@@ -428,6 +491,24 @@ def render(analysis: dict[str, Any]) -> str:
         f"image `{run.get('image_reference')}`, GPU {gpu.get('name', 'unknown')}. "
         "Written by `scripts/report_final_run.py`.",
         "",
+    ]
+    if analysis["pre_fix"]:
+        out += [
+            "> **Pre-fix run.** This image's FlashAttention-4 ignored DiffusionGemma's per-request "
+            "causal flag (vllm#46659, flash-attention#154), so every prompt prefill and canvas "
+            "commit attended bidirectionally in both caches. Its canvases took 2.6-2.8x the "
+            "denoising steps per token of the Triton diagnostic, which honors the flag: TPF, DNS, "
+            "forwards and TPS are not the model's, and it predates the stopping rule's argmax "
+            "check. It stands only as evidence of the defect.",
+            "",
+        ]
+    attention_row = (
+        "| Attention | FA4 ignoring the per-request causal flag (pre-fix image) |"
+        if analysis["pre_fix"]
+        else "| Attention | FA4 with the per-request causal flag honored (vllm#46659, flash-attention#154, "
+        "vllm#51994); adaptive stopping per Algorithm 1, with the argmax check (vLLM b136cc2) |"
+    )
+    out += [
         "## Protocol",
         "",
         "| | |",
@@ -443,6 +524,7 @@ def render(analysis: dict[str, Any]) -> str:
         "median of 5 after 1 warmup |",
         "| Configurations | `KV_BF16` in vLLM's default mode (CUDA graphs), `KV_BF16` eager, "
         "`INT4_CANVAS256` eager (graphs would freeze its chunk loop) |",
+        attention_row,
         "",
         "## Results (Table 4 layout, averages per sample)",
         "",
@@ -532,10 +614,18 @@ def render(analysis: dict[str, Any]) -> str:
     violations = {
         benchmark: executions["int4-eager"]["benchmarks"][slug]["violations"] for slug, benchmark, _ in BENCHMARKS
     }
+    out += ["", "## Validity", ""]
+    attention = analysis["attention_gate"]
+    if attention is not None:
+        out.append(
+            f"- Attention gate: FA4 matched the causal-mask oracle in all {attention['cases']} cases, both "
+            f"caches' calls under both flag values (worst element {attention['max_tolerance_ratio']:.2f}x its "
+            f"tolerance), and every case violated the oracle with the flag flipped (at least "
+            f"{attention['min_flipped_flag_violations']:,} elements). The image carries "
+            + ", ".join(attention["fixes"])
+            + "."
+        )
     out += [
-        "",
-        "## Validity",
-        "",
         f"- INT4 gate: `INT4_DEQUANT_BF16_VALIDATE` generated {gate['output_tokens']:,} tokens after the "
         f"4,096-token prompt, reaching the longest context used. The timed reader matched the "
         f"materialized reference in {gate['prefix_comparisons']:,} prefix comparisons over "
@@ -627,9 +717,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--formal-root", type=Path)
     parser.add_argument("--markdown", type=Path)
     parser.add_argument("--csv-dir", type=Path)
+    parser.add_argument(
+        "--pre-fix",
+        action="store_true",
+        help="render the final run made before the attention fixes, labelled as such",
+    )
     args = parser.parse_args(argv)
     try:
-        analysis = analyze(args.root, args.formal_root)
+        analysis = analyze(args.root, args.formal_root, pre_fix=args.pre_fix)
     except ReportError as error:
         parser.exit(1, f"error: {error}\n")
     text = render(analysis)

@@ -517,3 +517,14 @@ def test_every_numerical_case_checks_the_rebuilt_prefix() -> None:
         assert f'"{field}",' in worker
     # A single return statement builds every row.
     assert case.count("    return {") == 1
+
+
+def test_current_token_attention_passes_the_flag_where_fa4_reads_it() -> None:
+    source = BACKEND.read_text(encoding="utf-8")
+    current = source.split("def _current_attention(", maxsplit=1)[1].split("\n    def ", maxsplit=1)[0]
+    # The rule the patched vLLM backend applies: causal mode for a global layer.
+    assert "causal, window = current_attention_mask(self.sliding_window)" in current
+    assert "causal=causal," in current and "dynamic_causal=metadata.causal," in current
+    assert "causal=False," not in current
+    builder = source.split("class DGKVInt4MetadataBuilder", maxsplit=1)[1].split("\nclass ", maxsplit=1)[0]
+    assert "metadata.causal.dtype != torch.int32" in builder

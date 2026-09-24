@@ -6,10 +6,64 @@ now* and what to do next. Update it when the state changes.
 [`throughput-metrics-and-results.md`](throughput-metrics-and-results.md)
 gathers every throughput number, its method, and how it maps to the report.
 
-Last updated: 2026-09-24. **The final run is complete. An attention diagnostic
-is prepared and waits for the pod.** The formal `--all` run on image `19345fd1…`
-(commit `a7e5689`) passed all 30 processes. Its memory, numerics, and gates
-stand; the final run replaces its no-think throughput and quality numbers.
+Last updated: 2026-09-24. **The attention diagnostic confirmed the cause of
+the TPF gap: the pinned FA4 path ignored DiffusionGemma's per-request causal
+flag. The fix is implemented in the tree: patch `0006`, the FA4 overlay, and the
+FA4 causal gate. A new image and a rerun of the final run come next.** The
+formal `--all` run on image `19345fd1…` (commit `a7e5689`) passed all 30
+processes; its memory, numerics, and INT4 gates stand. Every TPF, TPS, and DNS
+measured before the fix, formal and final, is not the model's.
+
+## The fix: patch 0006, the FA4 overlay, and the causal gate (2026-09-24, in the tree)
+
+Four upstream fixes, applied to both caches:
+
+| Fix | What was wrong | Where |
+|---|---|---|
+| vllm#46659 | Global layers called FA4 with `causal=False`, a mode that never reads `dynamic_causal` | `flash_attn.py`, and `layout.current_attention_mask` for INT4 |
+| flash-attention#154 | FA4's local (sliding-window) mask ignored `dynamic_causal` | `patches/flash-attention/0001`, applied to FA `803020a8` |
+| vllm#51994 (open PR) | A bool `_causal_buf` was cast to a new tensor per build, so a FULL CUDA graph froze the flag | `diffusion_gemma.py`, `flash_attn.py`; `DGKVInt4MetadataBuilder` refuses non-int32 |
+| vLLM b136cc2 | Adaptive stopping never compared consecutive argmaxes (Algorithm 1, line 18) | `diffusion_gemma.py` |
+
+- **Not in the pinned FA4 sources:** flash-attention#154 is 2 commits after `803020a8`. The only other commit in between, #150, is a compile-only API.
+- **The pinned SM90 kernel's causal mode already honors the flag**, in both its block range and its mask. The global layers needed only vLLM's argument change.
+- **The vLLM 0.24.0 wheel matches the pin.** Read by HTTP range from PyPI: its `flash_attn.py` and `diffusion_gemma.py` equal the pinned sources, and its `vllm_flash_attn/cute/mask.py` equals FA `803020a8` with vLLM's import rewrite. The image checks the same before it overlays.
+- **The FA4 causal gate** (`causal_gate.py`, the final run's `attention-gate` execution) runs FA4 against the causal-mask oracle:
+  - both caches' calls: INT4's current tokens, and `KV_BF16`'s paged cache with prefixes of 0, 700 and 2,000 tokens at split counts 0 and 32;
+  - layers 14 and 29, under both flag values, 28 cases;
+  - each case must violate the oracle computed with the flag flipped;
+  - it also checks the installed sources for every fix.
+- **The step guard:** each benchmark execution stops if its first 32 examples average more than 16 denoising steps per full canvas.
+- **The report's consistency check** fails a run whose default-mode and eager DNS or TPF differ by more than 15%.
+- **Out of scope, documented:**
+  - vllm#49202, the HF-style rectangular sliding window in denoise steps: an open PR for Triton only, with no FA4 version. It affects both caches alike.
+  - vLLM 0c90804, a dtype cast that is a no-op in this setup.
+
+**Expected:** `bf16-eager` TPF about 22–25 and DNS about 9–10.5. The argmax check can only add steps. TPS should be about 2.3x higher in all three configurations. A rerun should take about 2.5–3.5 h of pod time, about US$ 9–12.
+
+**Acceptance after the rerun:**
+- both gates pass;
+- `scripts/report_attention_diagnostic.py <attention-causality-root> --final-root <new-root>` puts the fixed FA4's DNS between the Triton diagnostic's and about 1.5 above it; DNS of 13 or more means an incomplete fix;
+- default mode and eager agree within 5%;
+- accuracy stays in its earlier range.
+
+## Attention diagnostic: confirmed (2026-09-24)
+
+`artifacts/h100-fp8-int4/diagnostics/attention-causality-20260924T081326Z/`, script commit `65c6dda`, pod `icl6dm2v9z3gv4`. The diagnostic ran about 16 min, and the pod was up 08:11–08:30 UTC. It reruns the final run's `bf16-eager` on `TRITON_ATTN`, which applies the flag. The table pairs it with the FA4 control on the same examples, with thinking on:
+
+| | Examples | Accuracy | TPF | DNS | Steps per full canvas | Forwards |
+|---|---:|---:|---:|---:|---:|---:|
+| GSM8K, FA4 (final run) | 330 | 96.1% | 10.32 | 23.65 | 25.7 | 114.6 |
+| GSM8K, Triton | 330 | 97.3% | 24.52 | 9.19 | 10.9 | 41.4 |
+| GSM8K, report (Think) | all | 96.3% | 23.2 | 9.1 | — | 43.4 |
+| HumanEval, FA4 (final run) | 82 | 97.6% | 10.37 | 24.06 | 26.8 | 167.4 |
+| HumanEval, Triton | 82 | 96.3% | 27.10 | 8.61 | 9.8 | 50.9 |
+| HumanEval, report (Think) | all | 94.5% | 23.0 | 9.4 | — | 55.6 |
+
+- **The flag closes the gap.** Paired, Triton closes 99% (GSM8K) and 105% (HumanEval) of the DNS gap to the report.
+- **Accuracy does not change:** +1.2 pp (p = 0.29) and −1.2 pp (p = 1.0).
+- **Thinking did not double the steps; the bidirectional commits did.** They put an off-distribution KV cache under every later canvas, and thinking's long outputs have many.
+- **FP8 is no longer a suspect.**
 
 ## Why thinking-mode TPF is half the report's: investigation (2026-09-24)
 
@@ -37,24 +91,21 @@ thinking and 24.8 with it.
   of TPF.
 - **The CUDA-graph causal-flag bug** (vllm#51994). Eager DNS equals graphs DNS.
 
-**Leading suspect.** The pinned vLLM's FA4 path ignores the per-request causal
-flag (vllm#46659, merged 2026-06-29, one day after our pin). Prompt prefill and
-canvas commits run bidirectionally in the five full-attention layers. The PR's
+**The cause, confirmed by the diagnostic above.** The pinned vLLM's FA4 path
+ignores the per-request causal flag (vllm#46659, merged 2026-06-29, one day
+after our pin). Prompt prefill and canvas commits run bidirectionally. The PR's
 GSM8K check lost only 0.7 pp: 0.937 against 0.944. Nobody measured steps.
 Both cache paths share it, so the INT4-vs-BF16 comparison stands.
+- This section first placed the defect in the five full-attention layers only.
+  The sliding layers have it too, in FA4's local mask (flash-attention#154).
 
-**Open alternative.** The FP8 checkpoint's numerics. Noise measurably
-lengthens convergence: INT4 KV adds 3–7% DNS.
+**Corrected: the CUDA-graph argument above was wrong.** Eager DNS equalled
+graphs DNS only because FA4 ignored the flag everywhere. Once FA4 honors it,
+vllm#51994's frozen flag would matter, so patch `0006` includes that fix.
 
-**Prepared test.** `scripts/diagnose_attention_causality.py` reruns
-`bf16-eager` on `TRITON_ATTN`, which applies the flag, over 330 GSM8K and 82
-HumanEval examples. It takes about 30–45 min of pod time. The report pairs it
-with the final run.
-- If DNS falls toward ~9–12, the flag is the cause. A backported fix to both
-  cache paths, with a new image and reruns, would recover the report's TPF.
-- If DNS stays ~23, FP8 is next. That test needs Google's BF16 weights.
+**Ruled out by the diagnostic:** the FP8 checkpoint's numerics.
 
-## Final run: complete (2026-09-23)
+## Final run, pre-fix: complete (2026-09-23)
 
 Artifacts: `artifacts/h100-fp8-int4/final/final-run-20260923T131239Z/`. The
 fetch verified `SHA256SUMS` locally.
@@ -102,8 +153,12 @@ Table 4.
   - On the 2026-09-23 study's subsets this moves TPF from 18.21 to 19.76
     (GSM8K) and from 21.97 to 25.84 (HumanEval).
   - Every earlier TPF in this repository includes the discarded step.
-- **Run.** Pod `icl6dm2v9z3gv4`, 13:11–19:16 UTC with one balance stop and a
-  `--resume`: about 6 h, roughly $21.
+- **Run.** Pod `icl6dm2v9z3gv4`, 13:11–19:16 UTC, with one stop, by a parallel
+  session's clock ceiling, and a `--resume`: about 6 h, roughly $21.
+- **Pre-fix.** FA4 ignored the causal flag in this run. Its TPF, TPS, and DNS
+  are not the model's, and it predates the stopping rule's argmax check;
+  `report_final_run.py` renders it only with `--pre-fix`. The fixed rerun
+  replaces it.
 
 ## Triton MoE kernel in `KV_BF16` default mode, 2026-09-23 (operational study)
 
@@ -985,3 +1040,16 @@ Recorded so nobody re-chases them.
   Ad-hoc scripts must kill the process group, as `_run_logged_command` does.
 - `pkill -f <pattern>` over SSH matches the remote shell's own command line and
   kills the session. Kill by PID.
+- A stopped pod stays bound to its host. `pod start` fails with "not enough
+  free GPUs on the host machine" until that host frees one, even while the
+  data center shows H100 stock. On 2026-09-24 neither pod host had a GPU from
+  01:07 to 05:10 (UTC−3).
+  - A new pod on the same volume can land on another host. Two attempts that
+    night were stopped by RunPod within seconds of starting
+    (`stopped_by_runpod`), each billing about a minute.
+  - A watcher counts a pod as acquired only after it stays up 90 s, and caps
+    what acquiring may spend.
+- Claude Code's auto-mode classifier also blocks writing or editing a script
+  that starts or creates pods; leaving auto mode lets the user approve it.
+- Regenerate a vLLM patch with `git diff --abbrev=9 ...`: git's default
+  7-character index abbreviations differ from the committed files.

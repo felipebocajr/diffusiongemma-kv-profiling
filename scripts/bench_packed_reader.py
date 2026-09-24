@@ -96,7 +96,7 @@ def _committed_layer(layer_index: int, prefix: int, rng: np.random.Generator) ->
     pages = rng.permutation(num_blocks).astype(np.int32)
     logical = np.arange(prefix, dtype=np.int64)
     metadata = SimpleNamespace(
-        causal=torch.ones(1, dtype=torch.bool, device="cuda"),
+        causal=torch.ones(1, dtype=torch.int32, device="cuda"),
         positions=torch.arange(prefix, dtype=torch.int64, device="cuda"),
         slot_mapping=torch.from_numpy(
             pages[logical // BLOCK_SIZE].astype(np.int64) * BLOCK_SIZE + logical % BLOCK_SIZE

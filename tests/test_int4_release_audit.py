@@ -6,6 +6,7 @@ import pytest
 
 from dgkv.int4_runtime.release_audit import (
     ReleaseAuditError,
+    validate_flash_causal_source,
     validate_vllm_profile_sources,
 )
 
@@ -43,6 +44,13 @@ def test_profile_source_contract_fails_closed_on_drift(
 ) -> None:
     with pytest.raises(ReleaseAuditError, match=message):
         validate_vllm_profile_sources(profile_source, flash_source)
+
+
+def test_the_flash_backend_must_pass_the_causal_flag_where_fa4_reads_it() -> None:
+    validate_flash_causal_source("has_window = (...)\ncausal = not has_window\n")
+    # The pinned backend: the flag handed over, then read in a mode that ignores it.
+    with pytest.raises(ReleaseAuditError, match="vllm#46659"):
+        validate_flash_causal_source("dynamic_causal = causal\ncausal = False\n")
 
 
 def test_image_release_audit_runs_before_publish_after_publish_and_in_preflight() -> None:

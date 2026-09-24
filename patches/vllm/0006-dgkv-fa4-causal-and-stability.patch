@@ -1,0 +1,82 @@
+diff --git i/vllm/model_executor/models/diffusion_gemma.py w/vllm/model_executor/models/diffusion_gemma.py
+index 6013fbee3..988a08ba2 100644
+--- i/vllm/model_executor/models/diffusion_gemma.py
++++ w/vllm/model_executor/models/diffusion_gemma.py
+@@ -1113,7 +1113,10 @@ class DiffusionGemmaModelState(ModelState):
+             max_denoising_steps=max_denoising_steps,
+             device=device,
+             hidden_size=text_config.hidden_size,
+-            stability_threshold=self.gen_config["stability_threshold"],
++            # In Transformers, `stability_threshold=1` (the default) means the current
++            # step must match the previous step. In vLLM, the history buffer includes
++            # the current step, so we add 1 to match the same behavior.
++            stability_threshold=self.gen_config["stability_threshold"] + 1,
+         )
+         self._dgkv_int4_enabled = (
+             vllm_config.cache_config.cache_dtype == _DGKV_INT4_CACHE_DTYPE
+@@ -1177,9 +1180,12 @@ class DiffusionGemmaModelState(ModelState):
+             )
+ 
+         # Persistent buffer for per-request causal flags, updated in-place
+-        # so FULL CUDA graph replay sees the latest values.
++        # so FULL CUDA graph replay sees the latest values. Must be int32:
++        # FlashAttentionMetadataBuilder.build() rejects other dtypes, since
++        # an out-of-place cast there would detach the captured graph from
++        # this buffer and freeze replay at the capture-time snapshot.
+         self._causal_buf = torch.zeros(
+-            self.max_num_reqs, dtype=torch.bool, device=device
++            self.max_num_reqs, dtype=torch.int32, device=device
+         )
+ 
+         # Persistent inputs_embeds buffer — required so FULL CUDA graph
+@@ -1502,9 +1508,9 @@ class DiffusionGemmaModelState(ModelState):
+         # Invariant: the sampler flips is_encoder_phase to False only after a
+         # request's FINAL prompt chunk, so a prompt spanning multiple chunks
+         # (longer than the token budget) stays causal for every chunk.
+-        self._causal_buf[:actual_num_reqs] = self.diffusion_states.is_encoder_phase[
+-            slots
+-        ]
++        self._causal_buf[:actual_num_reqs].copy_(
++            self.diffusion_states.is_encoder_phase[slots]
++        )
+         if self._dgkv_int4_enabled:
+             self._dgkv_request_slots[:actual_num_reqs].copy_(slots)
+             if actual_num_reqs < num_reqs:
+@@ -1548,7 +1554,7 @@ class DiffusionGemmaModelState(ModelState):
+             # reader reads it directly through each attention layer; do not
+             # create a scheduler or sampler CPU mirror for canvas commits.
+         if actual_num_reqs < num_reqs:
+-            self._causal_buf[actual_num_reqs:num_reqs] = False
++            self._causal_buf[actual_num_reqs:num_reqs] = 0
+         causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
+ 
+         return build_attn_metadata(
+diff --git i/vllm/v1/attention/backends/flash_attn.py w/vllm/v1/attention/backends/flash_attn.py
+index 9e33c0d82..b18f972ab 100755
+--- i/vllm/v1/attention/backends/flash_attn.py
++++ w/vllm/v1/attention/backends/flash_attn.py
+@@ -571,7 +571,11 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
+             scheduler_metadata = self.scheduler_metadata[:n]
+ 
+         if isinstance(causal, torch.Tensor) and causal.dtype != torch.int32:
+-            causal = causal.to(torch.int32)
++            raise ValueError(
++                f"Per-request causal tensor must be int32, got {causal.dtype}. "
++                "Casting here would allocate a fresh tensor each build() and "
++                "break FULL CUDA graph replay; allocate the buffer as int32."
++            )
+ 
+         attn_metadata = FlashAttentionMetadata(
+             num_actual_tokens=num_actual_tokens,
+@@ -865,7 +869,10 @@ class FlashAttentionImpl(AttentionImpl):
+                             f"FA{self.vllm_flash_attn_version}"
+                         )
+                     dynamic_causal = causal
+-                    causal = False
++                    has_window = (
++                        sliding_window_size is not None and sliding_window_size[1] >= 0
++                    )
++                    causal = not has_window
+ 
+                 flash_attn_varlen_func(
+                     q=query[:num_actual_tokens],

@@ -267,6 +267,23 @@ def validation_prefix_window(sliding_window: int | None, query_len: int) -> list
     return [left, sliding_window - 1]
 
 
+def current_attention_mask(sliding_window: int | None) -> tuple[bool, list[int]]:
+    """Return FA4's ``causal`` argument and window for current-token attention.
+
+    The per-request flag reaches the kernel as ``dynamic_causal``, but only the
+    kernel mode these arguments select can read it.  A global layer must use
+    the causal mode, whose mask honors the flag; the windowless non-causal mode
+    never reads it, which let every prompt prefill and canvas commit attend
+    bidirectionally (vllm#46659).  A sliding layer keeps the symmetric window
+    its bidirectional denoise steps need, and the local mask reads the flag
+    since flash-attention#154.  This is the rule of the patched vLLM
+    FlashAttention backend, so both caches mask alike.
+    """
+    if sliding_window is None:
+        return True, [-1, -1]
+    return False, [sliding_window - 1, sliding_window - 1]
+
+
 
 def validation_prefix_length(committed_tokens: int, scheduler_upper_bound: int) -> int:
     """Return the committed prefix the validation reader must materialize.

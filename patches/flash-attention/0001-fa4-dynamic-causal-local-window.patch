@@ -1,0 +1,45 @@
+# Applies to vllm-project/flash-attention commit
+# 803020a8fa15407871341d41eba4919ade2ee1ee, the GIT_TAG vLLM ee0da84 builds
+# its FA4 CuTe DSL sources from. It is upstream vllm-project/flash-attention#154
+# (merge 1c726f3c48b155aa399e7e47f044cce0beb9fcbb), verbatim: the local
+# (sliding-window) mask branch now honors the per-sequence dynamic_causal flag,
+# so causal passes stop attending to later tokens inside the window. vLLM
+# installs these files as vllm/vllm_flash_attn/cute/ with every
+# "flash_attn.cute" rewritten to "vllm.vllm_flash_attn.cute"; no hunk touches
+# an import, so the image applies this patch to the pinned source and installs
+# the rewritten result.
+diff --git a/flash_attn/cute/mask.py b/flash_attn/cute/mask.py
+index d25ae76df8c..bb92ecc4220 100644
+--- a/flash_attn/cute/mask.py
++++ b/flash_attn/cute/mask.py
+@@ -323,6 +323,12 @@ def apply_mask(
+                             col_limit_right = row_idx + local_row_offset_right
+                         else:
+                             col_limit_right = self.tile_n
++                        if const_expr(self.dynamic_causal is not None):
++                            col_limit_right = (
++                                row_idx + causal_row_offset
++                                if self.dynamic_causal
++                                else col_limit_right
++                            )
+                         if const_expr(mask_seqlen):
+                             col_limit_right = cutlass.min(col_limit_right, seqlenk_col_limit)
+                         col_limit_left = (
+@@ -382,6 +388,17 @@ def mask_gen_fn(s: int) -> Uint32:
+                                 else 0
+                             )
+                         )
++                        if const_expr(self.dynamic_causal is not None):
++                            causal_row_limit_top = (
++                                self.tile_m
++                                if col0 >= seqlenk_col_limit and mask_seqlen
++                                else col0 - causal_row_offset
++                            )
++                            row_limit_top = (
++                                causal_row_limit_top
++                                if self.dynamic_causal
++                                else row_limit_top
++                            )
+                         row_limit_bot = (
+                             col0 - causal_row_offset + self.window_size_left
+                             if const_expr(self.window_size_left is not None)

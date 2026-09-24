@@ -587,8 +587,9 @@ def test_prefix_length_extraction_rules() -> None:
     _orig_kernels = sys.modules.pop(kernels_module_name, None)
 
     class MockTensor:
-        def __init__(self, numel_val=1):
+        def __init__(self, numel_val=1, dtype="int32"):
             self._numel = numel_val
+            self.dtype = dtype
 
         def numel(self):
             return self._numel
@@ -606,6 +607,9 @@ def test_prefix_length_extraction_rules() -> None:
         torch_mock.empty_like = MagicMock()
         torch_mock.zeros = MagicMock()
         sys.modules["torch"] = torch_mock
+    for dtype in ("int32", "bool"):
+        if not hasattr(sys.modules["torch"], dtype):
+            setattr(sys.modules["torch"], dtype, dtype)
 
     for mod_name in [
         "vllm",
@@ -676,7 +680,7 @@ def test_prefix_length_extraction_rules() -> None:
     mock_meta = MagicMock()
     mock_meta.num_reqs = 1
     mock_meta.positions = MockTensor(10)
-    mock_meta.causal = MockTensor(1)
+    mock_meta.causal = MockTensor(1, dtype=sys.modules["torch"].int32)
     mock_meta.query_start_loc_cpu = np.array([0, 0])
     mock_meta.seq_lens_cpu_upper_bound = np.array([4096])
     mock_meta.max_seq_len = 5120
@@ -712,6 +716,13 @@ def test_prefix_length_extraction_rules() -> None:
     # rejected before the validation materialization launch.
     mock_meta.seq_lens_cpu_upper_bound = np.array([6000])
     with pytest.raises(DGKVBackendError, match="invalid query/prefix lengths"):
+        builder.build(0, mock_meta)
+
+    # Case 6: the causal flag must be the model's int32 buffer (vllm#51994);
+    # a bool flag means an unpatched model state or a cast copy.
+    mock_meta.seq_lens_cpu_upper_bound = np.array([4352])
+    mock_meta.causal = MockTensor(1, dtype=sys.modules["torch"].bool)
+    with pytest.raises(DGKVBackendError, match="int32 causal buffer"):
         builder.build(0, mock_meta)
 
     # Clean up stubs

@@ -78,6 +78,11 @@ jobs:
           assert torch_utils.STR_DTYPE_TO_TORCH_DTYPE["dgkv_int4_canvas256"]
           assert kv_cache_interface.get_kv_quant_mode("dgkv_int4_canvas256").name == "DGKV_INT4_CANVAS256"
           assert "begin_dgkv_v1_step" in inspect.getsource(model_runner.GPUModelRunner)
+          import pathlib, vllm
+          from dgkv.int4_runtime.causal_gate import image_evidence
+          fixes = image_evidence(pathlib.Path(vllm.__file__).resolve().parent)
+          assert fixes["passed"], fixes
+          assert open("/opt/dgkv/FLASH_ATTENTION_COMMIT", encoding="utf-8").read().strip() == "803020a8fa15407871341d41eba4919ade2ee1ee"
           plugins = {item.name: item.value for item in entry_points(group="vllm.general_plugins")}
           assert plugins["dgkv_int4"] == "dgkv.int4_runtime.vllm_plugin:register"
           register()
@@ -135,6 +140,10 @@ jobs:
           assert torch_utils.STR_DTYPE_TO_TORCH_DTYPE["dgkv_int4_canvas256"]
           assert kv_cache_interface.get_kv_quant_mode("dgkv_int4_canvas256").name == "DGKV_INT4_CANVAS256"
           assert "begin_dgkv_v1_step" in inspect.getsource(model_runner.GPUModelRunner)
+          import pathlib, vllm
+          from dgkv.int4_runtime.causal_gate import image_evidence
+          fixes = image_evidence(pathlib.Path(vllm.__file__).resolve().parent)
+          assert fixes["passed"], fixes
           assert datasets.__version__ and pyarrow.__version__
           register()
           '

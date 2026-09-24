@@ -7,6 +7,8 @@ PATCH = ROOT / "patches" / "vllm" / "0002-dgkv-int4-cache-contract.patch"
 EOS_PATCH = ROOT / "patches" / "vllm" / "0003-dgkv-int4-eos-and-scheduler-metadata.patch"
 MIN_OUTPUT_PATCH = ROOT / "patches" / "vllm" / "0004-dgkv-min-output-contract.patch"
 PROFILE_PATCH = ROOT / "patches" / "vllm" / "0005-dgkv-profile-breakdown.patch"
+CAUSAL_PATCH = ROOT / "patches" / "vllm" / "0006-dgkv-fa4-causal-and-stability.patch"
+FA4_PATCH = ROOT / "patches" / "flash-attention" / "0001-fa4-dynamic-causal-local-window.patch"
 
 
 def test_int4_vllm_patch_declares_storage_and_metadata_contract() -> None:
@@ -98,3 +100,46 @@ def test_profile_patch_uses_one_terminal_sync_and_schema_two() -> None:
     assert "component_profile" in patch
     assert '"steps": steps' in patch
     assert '"kv_attention_total"' in patch
+
+
+def _added_and_removed(patch: str) -> tuple[str, str]:
+    lines = patch.splitlines()
+    added = "\n".join(line[1:] for line in lines if line.startswith("+") and not line.startswith("+++"))
+    removed = "\n".join(line[1:] for line in lines if line.startswith("-") and not line.startswith("---"))
+    return added, removed
+
+
+def test_causal_patch_is_the_four_upstream_fixes_and_nothing_else() -> None:
+    patch = CAUSAL_PATCH.read_text(encoding="utf-8")
+    added, removed = _added_and_removed(patch)
+    files = [line.split()[-1] for line in patch.splitlines() if line.startswith("diff --git")]
+    assert files == [
+        "w/vllm/model_executor/models/diffusion_gemma.py",
+        "w/vllm/v1/attention/backends/flash_attn.py",
+    ]
+    # vllm#46659: the global layers call FA4 in its causal mode, which reads the flag.
+    assert "causal = False" in removed and "causal = not has_window" in added
+    assert "sliding_window_size is not None and sliding_window_size[1] >= 0" in added
+    # vllm#51994: an int32 buffer updated in place, and no cast copy in the builder.
+    assert "causal = causal.to(torch.int32)" in removed
+    assert "Per-request causal tensor must be int32" in added
+    assert "self.max_num_reqs, dtype=torch.int32, device=device" in added
+    assert "self._causal_buf[:actual_num_reqs].copy_(" in added
+    # vLLM b136cc2: the argmax must repeat before a canvas stops (Algorithm 1, line 18).
+    assert 'stability_threshold=self.gen_config["stability_threshold"] + 1' in added
+
+
+def test_fa4_patch_is_upstream_154_against_the_pinned_flash_attention() -> None:
+    patch = FA4_PATCH.read_text(encoding="utf-8")
+    added, removed = _added_and_removed(patch)
+    assert "803020a8fa15407871341d41eba4919ade2ee1ee" in patch
+    assert [line.split()[-1] for line in patch.splitlines() if line.startswith("diff --git")] == [
+        "b/flash_attn/cute/mask.py"
+    ]
+    assert removed == ""
+    assert added.count("if const_expr(self.dynamic_causal is not None):") == 2
+    assert "row_idx + causal_row_offset" in added and "causal_row_limit_top" in added
+    # The image rewrites imports as vLLM's build does; no hunk may depend on one.
+    assert "flash_attn.cute" not in "\n".join(
+        line for line in patch.splitlines() if line.startswith((" ", "+", "-")) and not line.startswith(("+++", "---"))
+    )

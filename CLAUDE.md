@@ -31,9 +31,10 @@ assertions, fake `torch`/`vllm`/`triton` module injection, and NumPy re-implemen
 Triton kernel arithmetic. `--strict-markers` is on, so register any new marker in
 [`tests/conftest.py`](tests/conftest.py).
 
-Two modules need a patched vLLM checkout and skip without one —
-`tests/test_dgkv_v1_lifecycle.py` for the telemetry lifecycle and
-`tests/test_gemma4_int4_rope_contract.py` for the pre-RoPE K contract:
+Three modules need a patched vLLM checkout and skip without one —
+`tests/test_dgkv_v1_lifecycle.py` for the telemetry lifecycle,
+`tests/test_gemma4_int4_rope_contract.py` for the pre-RoPE K contract, and
+`tests/test_fa4_causal_contract.py` for the causal-flag rule of patch `0006`:
 
 ```bash
 # Build the tree the image builds, then point the audit at it.
@@ -110,8 +111,10 @@ uv run python scripts/report_bf16_default_mode.py <bf16-default-mode-dir> --form
 
 The research's final result comes from a separate committed script copied to the pod, not from
 the 30-process plan. It runs thinking-mode GSM8K and HumanEval in full, in three configurations,
-behind an INT4 reader-parity gate. It is resumable: a rerun with `--resume <root>` skips finished
-executions and recorded examples. The report renders Table 4 locally:
+behind two gates: the FA4 causal gate (`src/dgkv/int4_runtime/causal_gate.py`), which needs no
+engine, and the INT4 reader-parity gate. It is resumable: a rerun with `--resume <root>` skips
+finished executions and recorded examples. The report renders Table 4 locally, refuses a run
+without the causal gate, and renders the one pre-fix final run only with `--pre-fix`:
 
 ```bash
 # On the pod, detached. Progress goes to /workspace/dgkv-data/diagnostics/final-run.status:
@@ -122,12 +125,13 @@ uv run python scripts/report_final_run.py <final-run-root> --formal-root <formal
   --markdown report.md --csv-dir results/
 ```
 
-The pinned vLLM's FA4 path ignores the per-request causal flag (upstream fix vllm#46659), so
-prefill and canvas commits run bidirectionally in the full-attention layers. The attention
-diagnostic reruns the final run's `bf16-eager` on Triton attention, which applies the flag, over
-every fourth GSM8K example and every second HumanEval task. It is copied to the pod beside
-`run_final_benchmarks.py`, whose code it reuses, and started by the same driver. The report
-pairs it with the final run's FA4 control:
+The pinned vLLM's FA4 path ignored the per-request causal flag, so prefill and canvas commits ran
+bidirectionally; patch `0006` and the FA4 overlay fix it (see `AGENTS.md`). The attention
+diagnostic that found it reruns a final run's `bf16-eager` on Triton attention, which applies the
+flag, over every fourth GSM8K example and every second HumanEval task. It is copied to the pod
+beside `run_final_benchmarks.py`, whose code it reuses, and started by the same driver. Its
+2026-09-24 run is the reference a fixed final run's FA4 `bf16-eager` must reproduce; the report
+pairs the two:
 
 ```bash
 # On the pod. Progress goes to /workspace/dgkv-data/diagnostics/attention-causality.status:
@@ -149,17 +153,29 @@ python3 -m dgkv.int4_runtime.failure_inspection --artifact-root <artifact-root>
 
 ### The vLLM runtime lives in patches, not in the tree
 
-The INT4 cache path is implemented partly in `src/dgkv/int4_runtime/` and partly as five ordered
+The INT4 cache path is implemented partly in `src/dgkv/int4_runtime/` and partly as six ordered
 overlays in `patches/vllm/`, applied at image build to vLLM `0.24.0` pinned at commit
 `ee0da84ab9e04ac7610e28580af62c365e898389`. `0001` telemetry, `0002` cache contract, `0003` EOS and
-scheduler metadata, `0004` minimum-output contract, `0005` profile breakdown.
+scheduler metadata, `0004` minimum-output contract, `0005` profile breakdown, `0006` upstream fixes
+for the per-request causal flag (vllm#46659, vllm#51994) and the stopping rule's argmax check
+(vLLM b136cc2). Patch `0006` changes both cache paths, so it also rewrites
+`vllm/v1/attention/backends/flash_attn.py`, which the image verifies and installs like the others.
 
 **To change patched code, do not hand-edit the `.patch` files.** Apply the series to a pinned
 checkout as git commits, edit the relevant layer, `cherry-pick` the later layers so their context
 rebases, then regenerate each file with
-`git diff --src-prefix=i/ --dst-prefix=w/ <prev> <cur>`. Patch `0002` carries a hand-written header
+`git diff --abbrev=9 --src-prefix=i/ --dst-prefix=w/ <prev> <cur>` (`--abbrev=9` reproduces the
+committed files byte for byte). Patch `0002` carries a hand-written header
 comment block above its first `diff --git` line that `git diff` will not reproduce — re-prepend it.
 A past commit had to repair malformed hunk headers from hand-editing.
+
+FlashAttention-4 is not in vLLM's tree: vLLM builds its CuTe DSL Python sources from
+vllm-project/flash-attention at the `GIT_TAG` in `cmake/external_projects/vllm_flash_attn.cmake`
+(`803020a8…` for the pin) and installs them as `vllm/vllm_flash_attn/cute/`, rewriting every
+`flash_attn.cute` to `vllm.vllm_flash_attn.cute`. `patches/flash-attention/0001` is upstream
+flash-attention#154 against that commit. The image proves the installed `mask.py` equals the
+rewritten pinned source, applies the patch to a clone, and installs the rewritten result; CI checks
+that it applies. No CUDA is recompiled: FA4 compiles its kernels in-process.
 
 The patches inject strict `raise RuntimeError` invariants into vLLM's hot request lifecycle. vLLM
 drives those same hooks with synthetic batches — `warmup_kernels` issues `_warmup_`-prefixed

@@ -14,13 +14,24 @@ All three force vLLM's Triton MoE kernel, so each pairwise comparison changes
 one factor: default against eager isolates the execution mode, and BF16 eager
 against INT4 isolates the cache format.
 
-A gate runs first.  The formal gates proved the INT4 reader only up to the
-pinned 5,120-token context, so ``int4-validate`` runs
-``INT4_DEQUANT_BF16_VALIDATE`` on the PG-19 prompt extended to the longest
-context used here, comparing the timed rebuilt reader with the materialized
-reference at every forward and layer.  If it fails, the run stops.
+Two gates run first, and if either fails, the run stops:
 
-The engine is the experiment worker's (``_initialize_engine``) on the unchanged
+- ``attention-gate`` proves FlashAttention-4 honors DiffusionGemma's
+  per-request causal flag with the exact arguments both caches pass, and that
+  the image carries the four fixes behind that (vllm#46659, vllm#51994,
+  flash-attention#154, and the stopping rule's argmax check, vLLM b136cc2).
+  The pinned vLLM ignored the flag, so every prompt prefill and canvas commit
+  attended bidirectionally; it starts no engine.
+- ``int4-validate``: the formal gates proved the INT4 reader only up to the
+  pinned 5,120-token context, so this runs ``INT4_DEQUANT_BF16_VALIDATE`` on the
+  PG-19 prompt extended to the longest context used here, comparing the timed
+  rebuilt reader with the materialized reference at every forward and layer.
+
+Each benchmark execution also checks, after its first examples, that a full
+canvas takes the few denoising steps an honored flag gives, not the many an
+ignored one did.
+
+The engine is the experiment worker's (``_initialize_engine``) on the release
 image; the pinned configuration file is never edited.  Every departure from
 it -- context length, output lengths, MoE kernel, graph policy -- is applied
 here and recorded in ``run.json`` and in each execution's capture.
@@ -55,8 +66,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
-CONFIG = Path("/opt/dgkv/configs/h100_fp8_int4.yaml")
-IMAGE_SOURCE = "/opt/dgkv/src"
+IMAGE_ROOT = Path("/opt/dgkv")
+CONFIG = IMAGE_ROOT / "configs" / "h100_fp8_int4.yaml"
+IMAGE_SOURCE = str(IMAGE_ROOT / "src")
 
 CACHE_MODE_BF16 = "KV_BF16"
 CACHE_MODE_DIRECT = "INT4_CANVAS256"
@@ -90,6 +102,20 @@ CHILD_POLL_SECONDS = 30
 GPU_RELEASE_TIMEOUT_SECONDS = 180
 TELEMETRY_TIMEOUT_SECONDS = 30.0
 
+CANVAS_TOKENS = 256
+# The fixes this run's image carries: patches/vllm/0006 and the FA4 overlay.
+ATTENTION_FIXES = (
+    {"id": "vllm#46659", "fix": "global layers call FA4 in its causal mode, the one that reads the per-request flag"},
+    {"id": "flash-attention#154", "fix": "FA4's local (sliding-window) mask reads the per-request flag"},
+    {"id": "vllm#51994", "fix": "the flag is an int32 buffer updated in place, so FULL CUDA graphs read it live"},
+    {"id": "vllm b136cc2", "fix": "adaptive stopping also requires the argmax to repeat (Algorithm 1, line 18)"},
+)
+# With the flag honored, a full canvas took about 11 denoising steps in the
+# Triton diagnostic; with it ignored, about 26.  A mean above this over an
+# attempt's first examples means the fix is not in effect.
+STEP_GUARD_EXAMPLES = 32
+STEP_GUARD_MAX_STEPS = 16.0
+
 
 class Execution(NamedTuple):
     name: str
@@ -99,10 +125,14 @@ class Execution(NamedTuple):
     timeout_seconds: int
 
 
+ATTENTION_GATE = "attention-gate"
+ATTENTION_GATE_MODE = "FA4_DYNAMIC_CAUSAL"
 GATE = "int4-validate"
-# The gate first; then the configuration whose graphs have never been captured
+GATES = (ATTENTION_GATE, GATE)
+# The gates first; then the configuration whose graphs have never been captured
 # at this context length; then the slowest one, so a late failure costs least.
 EXECUTIONS = (
+    Execution(ATTENTION_GATE, ATTENTION_GATE_MODE, graphs=False, benchmarks=False, timeout_seconds=30 * 60),
     Execution(GATE, CACHE_MODE_VALIDATE, graphs=False, benchmarks=False, timeout_seconds=45 * 60),
     Execution("bf16-default", CACHE_MODE_BF16, graphs=True, benchmarks=True, timeout_seconds=3 * 3600),
     Execution("int4-eager", CACHE_MODE_DIRECT, graphs=False, benchmarks=True, timeout_seconds=6 * 3600),
@@ -138,6 +168,14 @@ def protocol() -> dict[str, Any]:
         },
         "quality": {"min_tokens": 0, "max_tokens": QUALITY_MAX_TOKENS, "benchmarks": list(BENCHMARKS)},
         "telemetry": {"profile_cuda": True, "profile_components": False},
+        "attention": {
+            "fixes": [dict(fix) for fix in ATTENTION_FIXES],
+            "gate": ATTENTION_GATE,
+            "step_guard": {
+                "examples": STEP_GUARD_EXAMPLES,
+                "max_mean_steps_per_full_canvas": STEP_GUARD_MAX_STEPS,
+            },
+        },
         "executions": [execution._asdict() for execution in EXECUTIONS],
     }
 
@@ -421,6 +459,37 @@ def _e2e_seconds(telemetry: dict[str, Any]) -> float:
     return float(telemetry["request_wall_seconds"]) - float(prefill)
 
 
+def full_canvas_steps(telemetry: dict[str, Any]) -> list[int]:
+    """Denoising steps of each canvas that committed all 256 of its tokens.
+
+    Read from each commit step's ``step_in_canvas``.  A request without
+    per-step telemetry contributes nothing; the report refuses such rows.
+    """
+    return [
+        int(step["step_in_canvas"])
+        for step in telemetry.get("steps") or ()
+        if step["phase"] == "causal_append" and int(step["finalized_tokens"]) == CANVAS_TOKENS
+    ]
+
+
+def check_step_guard(guard: Counter[str]) -> None:
+    """Stop an execution whose canvases take as many steps as the unfixed image.
+
+    Called once, after an attempt's first ``STEP_GUARD_EXAMPLES`` examples.
+    """
+    canvases = guard["full_canvases"]
+    if not canvases:
+        print(f"[step-guard] no full canvas in the first {STEP_GUARD_EXAMPLES} examples; not judged", flush=True)
+        return
+    mean = guard["full_canvas_steps"] / canvases
+    print(f"[step-guard] {mean:.1f} denoising steps per full canvas over {canvases} canvases", flush=True)
+    if mean > STEP_GUARD_MAX_STEPS:
+        raise FinalRunError(
+            f"the first {STEP_GUARD_EXAMPLES} examples took {mean:.1f} denoising steps per full canvas, "
+            f"more than {STEP_GUARD_MAX_STEPS:g}: FA4 is not honoring the per-request causal flag"
+        )
+
+
 def _score(
     benchmark: str,
     worker: Any,
@@ -602,6 +671,12 @@ def _run_benchmark(
             raise FinalRunError(
                 f"none of the first {THINKING_GUARD_EXAMPLES} answers opened a thought channel"
             )
+        if guard["examples"] <= STEP_GUARD_EXAMPLES:
+            steps = full_canvas_steps(telemetry)
+            guard["full_canvases"] += len(steps)
+            guard["full_canvas_steps"] += sum(steps)
+            if guard["examples"] == STEP_GUARD_EXAMPLES:
+                check_step_guard(guard)
         now = time.monotonic()
         if position % PROGRESS_INTERVAL == 0 or position == len(pending) or now - last_print >= HEARTBEAT_SECONDS:
             last_print = now
@@ -662,7 +737,47 @@ def _pg19(
             )
 
 
+def _attention_gate(root: Path, script_commit: str, attempt: int) -> None:
+    """Prove FA4 honors the per-request causal flag, before any engine starts."""
+    sys.path.insert(0, IMAGE_SOURCE)
+    from dgkv.int4_runtime.causal_gate import run_causal_gate
+    from dgkv.int4_runtime.config import load_h100_int4_config
+
+    directory = root / ATTENTION_GATE
+    directory.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    result = run_causal_gate(load_h100_int4_config(CONFIG))
+    result.update(
+        {
+            "attempt": attempt,
+            "script_commit": script_commit,
+            "wall_seconds": time.monotonic() - started,
+            "completed_at_utc": datetime.now(UTC).isoformat(),
+        }
+    )
+    # Evidence first: the verdict is judged only after it is on disk.
+    _write_json(directory / f"attention_gate_attempt_{attempt:02d}.json", result)
+    missing = [item["fix"] for item in result["image"]["fixes"] if not item["present"]]
+    print(
+        f"[attention-gate] {len(result['cases'])} cases, {result['failed_cases']} failed, "
+        f"worst {result['max_tolerance_ratio']:.2f}x tolerance, image fixes missing: {missing or 'none'}",
+        flush=True,
+    )
+    if not result["passed"]:
+        failed = [
+            f"layer {case['layer_index']} {case['form']} prefix {case['prefix_tokens']} "
+            f"causal={case['causal']} splits={case['num_splits']}"
+            for case in result["cases"]
+            if not case["passed"]
+        ]
+        raise FinalRunError(f"the FA4 causal gate failed: missing fixes {missing}, failed cases {failed}")
+    _write_json(directory / "complete", {"attempt": attempt, "completed_at_utc": result["completed_at_utc"]})
+
+
 def _measure(execution: Execution, root: Path, script_commit: str, attempt: int) -> None:
+    if execution.name == ATTENTION_GATE:
+        _attention_gate(root, script_commit, attempt)
+        return
     require_eager_for_int4(execution.mode, execution.graphs)
     sys.path.insert(0, IMAGE_SOURCE)
     directory = root / execution.name
@@ -888,9 +1003,11 @@ def run(
 ) -> bool:
     """Run each selected execution not yet complete; True when all succeeded.
 
-    A failed gate stops the run: nothing after it may use an INT4 reader
-    unproven at this context.  Any other failure is recorded and the next
-    execution still runs, since each is independent and resumable.
+    A failed gate stops the run: nothing after the attention gate may run on
+    an FA4 that ignores the causal flag, and nothing after the INT4 gate may
+    use an INT4 reader unproven at this context.  Any other failure is
+    recorded and the next execution still runs, since each is independent and
+    resumable.
     """
     run_path = root / "run.json"
     record = json.loads(run_path.read_text(encoding="utf-8"))
@@ -909,6 +1026,16 @@ def run(
             session["exits"][execution.name] = "already complete"
             _write_json(run_path, record)
             continue
+        if (
+            execution.name in BY_NAME
+            and execution.name != ATTENTION_GATE
+            and not (root / ATTENTION_GATE / "complete").is_file()
+        ):
+            # Every execution of this run; a diagnostic's own execution is exempt.
+            session["exits"][execution.name] = "not run: the attention gate has not passed"
+            _write_json(run_path, record)
+            succeeded = False
+            continue
         if execution.mode == CACHE_MODE_DIRECT and not (root / GATE / "complete").is_file():
             # Also when a resumed session selects INT4 without the gate.
             session["exits"][execution.name] = "not run: the INT4 gate has not passed"
@@ -924,13 +1051,24 @@ def run(
         _write_json(run_path, record)
         if returncode != 0:
             succeeded = False
-            if execution.name == GATE:
+            if execution.name in GATES:
                 break
     session["completed_at_utc"] = datetime.now(UTC).isoformat()
     _write_json(run_path, record)
     (root / "done").write_text(json.dumps(session["exits"]) + "\n", encoding="utf-8")
     write_checksums(root)
     return succeeded
+
+
+def image_patches(image_root: Path = IMAGE_ROOT) -> dict[str, Any]:
+    """The overlays baked into the image, by content, and the FA4 source commit."""
+    patches = image_root / "patches"
+    files = sorted(patches.rglob("*.patch")) if patches.is_dir() else []
+    commit = image_root / "FLASH_ATTENTION_COMMIT"
+    return {
+        "patches": {path.relative_to(patches).as_posix(): sha256_path(path) for path in files},
+        "flash_attention_commit": commit.read_text(encoding="utf-8").strip() if commit.is_file() else None,
+    }
 
 
 def _new_run(root: Path, script_commit: str) -> None:
@@ -945,6 +1083,7 @@ def _new_run(root: Path, script_commit: str) -> None:
             "script_sha256": sha256_path(Path(__file__).resolve()),
             "image_reference": os.environ.get("DGKV_IMAGE_REFERENCE"),
             "source_commit": os.environ.get("DGKV_SOURCE_COMMIT"),
+            "image_patches": image_patches(),
             "gpu": _gpu_identity(),
             "protocol": protocol(),
         },
